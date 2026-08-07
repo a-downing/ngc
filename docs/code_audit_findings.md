@@ -4,31 +4,33 @@ Audit date: 2026-08-07
 
 ## Executive summary
 
-The highest-impact code defect is in the optional Huanyang spindle path: a
-failed serial stop can be reported as a successful safe stop. The checked-in
-configuration currently disables the spindle, so this is dormant until
+The optional Huanyang spindle path had a defect where a failed serial stop
+could be reported as a successful safe stop. Finding 1 records its resolution.
+The checked-in configuration continues to disable the spindle pending
 commissioning.
 
 The most serious defect reachable in the default Simulation path is that a
 backend fault cannot be recovered through the advertised power cycle.
 
-## Finding 1: spindle safe-stop false acknowledgment
+## Finding 1 (resolved): spindle safe-stop false acknowledgment
 
-`SpindleWorker` marks the spindle `SafeStopped` after calling
+The audited implementation marked the spindle `SafeStopped` after calling
 `SpindleHardware::safeStop()`, without receiving a success result. The
-Huanyang implementation ignores the result of its `CONTROL_STOP` transaction.
-`PhysicalExecutorIo` then waits for and accepts that state as safe output.
+Huanyang implementation ignored the result of its `CONTROL_STOP` transaction,
+and `PhysicalExecutorIo` then waited for and accepted that state as safe
+output.
 
 Evidence:
 
-- [`SpindleHardware.cpp`](../src/SpindleHardware.cpp#L107) calls the hardware
-  stop and unconditionally transitions to `SafeStopped`.
-- [`SpindleHardware.h`](../src/include/machine/SpindleHardware.h#L41) defines
-  `safeStop()` with no success/failure result.
-- [`HuanyangSpindleHardware.cpp`](../src/physical/HuanyangSpindleHardware.cpp#L230)
-  discards the result of `writeControl(CONTROL_STOP)`.
-- [`PhysicalExecutorIo.cpp`](../src/PhysicalExecutorIo.cpp#L56) waits for the
-  worker's safe-stop state and returns.
+- The prior [`SpindleHardware.cpp`](../src/SpindleHardware.cpp) implementation
+  called the hardware stop and unconditionally transitioned to `SafeStopped`.
+- The prior [`SpindleHardware.h`](../src/include/machine/SpindleHardware.h)
+  interface defined `safeStop()` with no success/failure result.
+- The prior
+  [`HuanyangSpindleHardware.cpp`](../src/physical/HuanyangSpindleHardware.cpp)
+  implementation discarded the result of `writeControl(CONTROL_STOP)`.
+- [`PhysicalExecutorIo.cpp`](../src/PhysicalExecutorIo.cpp) waited for the
+  worker's false safe-stop acknowledgment.
 - [`physical_backend.toml`](../physical_backend.toml#L168) currently keeps the
   spindle disabled pending commissioning.
 
@@ -36,14 +38,24 @@ If serial communication fails while the VFD is running, the stop packet may
 never reach the VFD while NGC believes the spindle is stopped. This can leave a
 running spindle behind an executor fault or shutdown.
 
-The stop operation should propagate failure and require a confirmed safe state.
-If serial confirmation is impossible, the physical design needs an independent
-hardware-safe fallback such as STO or a contactor; software must not report
-`SafeStopped` merely because the request was attempted.
+Resolution:
 
-The existing communication-failure test uses a fixture whose `safeStop()`
-always succeeds, so it does not cover a failed stop while the spindle is
-active. The Huanyang failure test starts from an already stopped state.
+- `SpindleHardware::safeStop()` now returns success or failure, and the
+  Huanyang implementation returns the checked `CONTROL_STOP` transaction
+  result.
+- `SpindleWorker` publishes distinct `StopSucceeded` and `StopFailed` terminal
+  states through one safe-stop completion path. Failure wakes waiters and
+  latches `SPINDLE_SAFE_STOP_FAULT`; only success permits rearming.
+- Runtime shutdown checks the physical I/O fault after its final safe-output
+  operation, so a failed stop remains visible as an executor host fault.
+- The physical-backend test fixture now covers a running spindle whose
+  safe-stop operation fails and verifies that it remains running while NGC
+  reports `SPINDLE_SAFE_STOP_FAULT` rather than successful completion.
+
+A successful serial transaction confirms that the VFD acknowledged the stop
+command; it does not prove physical zero speed or removal of energy. Physical
+commissioning still requires the independent STO, contactor, or equivalent
+hardware-safe behavior described by the architecture documentation.
 
 ## Finding 2: Simulation backend faults cannot be recovered by power cycling
 
@@ -84,3 +96,11 @@ requested non-faulted state.
 - Linux-only physical-backend tests could not be executed in this Windows
   environment.
 - No source files were modified as part of the audit.
+
+Resolution verification on Linux:
+
+- `ngc_physical_backend_tests` passed.
+- `ngc_production_executor_tests` passed.
+- `ngc_tests` passed when launched from the repository root.
+- `ngc_huanyang_spindle_diagnostic` built successfully.
+- `git diff --check` passed.

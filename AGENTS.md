@@ -144,7 +144,8 @@ and applies the fixed-size output state afterward through an injected I/O
 boundary. After its servo thread quiesces, runtime stop faults any executor
 that remains enabled and synchronously establishes the composed I/O safe state;
 Mesa commits a final zero-output cyclic exchange and the spindle worker
-acknowledges its safe stop before shutdown returns. The physical Mesa
+reports either acknowledged safe stop or a latched stop failure before
+shutdown returns. The physical Mesa
 integration slice exposes unmodified board input levels through globally
 unique bare field-input names and executes an
 NRT-compiled, fixed-capacity double-register program. In addition to Boolean
@@ -223,11 +224,13 @@ current Huanyang spindle role is typed and
 validated but disabled. `PhysicalExecutorIo` composes motion I/O with
 an optional `SpindleHardware` behind a bounded RT-to-NRT `SpindleWorker`;
 serial communication never runs in the servo cycle, and worker shutdown or a
-latched spindle communication fault establishes the spindle safe stop. Safety
-stops bypass and discard the ordinary ordered spindle-command queue, and the
-worker rejects further commands until the executor explicitly rearms it with
-a complete desired state. One atomic safety state owns request, safe-stop
-acknowledgement, and rearm; compound hardware commands recheck it between
+latched spindle communication fault requests the spindle safe stop. The worker
+publishes success only when the hardware acknowledges that request and latches
+a distinct fault on failure. Safety stops bypass and discard the ordinary
+ordered spindle-command queue, and the worker rejects further commands until a
+successful stop and explicit executor rearm with a complete desired state. One
+atomic safety state owns request, safe-stop success or failure, and rearm;
+compound hardware commands recheck it between
 serial transactions so a superseded frequency write cannot be followed by Run.
 The Huanyang spindle hardware uses an NRT Linux serial transport with bounded
 transaction timeouts and the device's proprietary RTU packet shape and Modbus

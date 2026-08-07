@@ -57,7 +57,7 @@ namespace ngc {
         m_motion->establishSafeOutputs();
         if (m_spindle) {
             m_spindle->establishSafeStop();
-            m_spindle->waitForSafeStop();
+            static_cast<void>(m_spindle->waitForSafeStop());
             m_lastSpindle.reset();
         }
     }

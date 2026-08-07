@@ -55,12 +55,15 @@ namespace ngc {
             std::memory_order_acq_rel));
     }
 
-    void SpindleWorker::waitForSafeStop() const noexcept {
+    bool SpindleWorker::waitForSafeStop() const noexcept {
         auto state = m_safety.load(std::memory_order_acquire);
-        while (state != SpindleSafetyState::SafeStopped) {
+        while (state == SpindleSafetyState::Armed
+               || state == SpindleSafetyState::StopRequested) {
             m_safety.wait(state, std::memory_order_acquire);
             state = m_safety.load(std::memory_order_acquire);
         }
+
+        return state == SpindleSafetyState::StopSucceeded;
     }
 
     bool SpindleWorker::tryRearmAndCommand(
@@ -68,7 +71,7 @@ namespace ngc {
         if (m_faultCode.load(std::memory_order_acquire) != 0) {
             return false;
         }
-        auto safety = SpindleSafetyState::SafeStopped;
+        auto safety = SpindleSafetyState::StopSucceeded;
         if (!m_safety.compare_exchange_strong(
                 safety, SpindleSafetyState::Armed,
                 std::memory_order_acq_rel)
@@ -104,19 +107,28 @@ namespace ngc {
         };
     }
 
+    void SpindleWorker::completeSafeStop() noexcept {
+        auto abandoned = SpindleEvent{};
+        while (m_commands.tryPop(abandoned)) { }
+
+        const auto stopped = m_hardware->safeStop();
+        if (!stopped) {
+            latchFault(SPINDLE_SAFE_STOP_FAULT);
+        }
+        m_safety.store(
+            stopped
+                ? SpindleSafetyState::StopSucceeded
+                : SpindleSafetyState::StopFailed,
+            std::memory_order_release);
+        m_safety.notify_all();
+    }
+
     void SpindleWorker::run() noexcept {
         while (!m_stopping.load(std::memory_order_acquire)) {
             auto desired = SpindleEvent{};
             if (m_safety.load(std::memory_order_acquire)
                 == SpindleSafetyState::StopRequested) {
-                while (m_commands.tryPop(desired)) { }
-                m_hardware->safeStop();
-                auto expected = SpindleSafetyState::StopRequested;
-                if (m_safety.compare_exchange_strong(
-                    expected, SpindleSafetyState::SafeStopped,
-                    std::memory_order_acq_rel)) {
-                    m_safety.notify_all();
-                }
+                completeSafeStop();
             }
             if (faultCode() != 0) {
                 break;
@@ -172,11 +184,10 @@ namespace ngc {
             std::this_thread::sleep_for(m_pollingPeriod);
         }
 
-        m_hardware->safeStop();
-        m_safety.store(
-            SpindleSafetyState::SafeStopped,
-            std::memory_order_release);
-        m_safety.notify_all();
+        if (m_safety.load(std::memory_order_acquire)
+            == SpindleSafetyState::StopRequested) {
+            completeSafeStop();
+        }
         m_communicationHealthy.store(
             false, std::memory_order_release);
         m_atSpeed.store(false, std::memory_order_release);

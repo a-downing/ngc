@@ -264,7 +264,7 @@ namespace {
         const auto completed = sampleFor(
             hardware, options, phase, options.commandDuration);
         if (!completed) {
-            hardware.safeStop();
+            static_cast<void>(hardware.safeStop());
 
             return false;
         }

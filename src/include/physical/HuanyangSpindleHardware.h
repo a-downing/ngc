@@ -40,7 +40,7 @@ namespace ngc::physical {
             const std::atomic<SpindleSafetyState> &safety) noexcept override;
         [[nodiscard]] bool pollStatus(
             SpindleHardwareStatus &status) noexcept override;
-        void safeStop() noexcept override;
+        [[nodiscard]] bool safeStop() noexcept override;
         [[nodiscard]] const HuanyangSpindleSetup &setup()
             const noexcept;
 

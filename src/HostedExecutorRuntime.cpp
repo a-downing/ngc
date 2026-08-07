@@ -190,14 +190,16 @@ namespace ngc {
         }
         m_servoThread.join();
 
-        if (m_core->outputState().executorEnabled) {
-            const auto ioFault = m_io->faultCode();
+        const auto executorWasEnabled =
+            m_core->outputState().executorEnabled;
+        m_io->establishSafeOutputs();
+        const auto ioFault = m_io->faultCode();
+        if (executorWasEnabled || ioFault != 0) {
             m_core->latchEmergencyStop(
                 ioFault != 0
                     ? ioFault
                     : PRODUCTION_EXECUTOR_RUNTIME_STOP_FAULT);
         }
-        m_io->establishSafeOutputs();
 
         std::scoped_lock lock(m_lifecycleMutex);
         m_started = false;

@@ -14,6 +14,8 @@ namespace ngc {
         SPINDLE_COMMAND_BACKPRESSURE_FAULT = 0x53500001;
     inline constexpr std::uint32_t
         SPINDLE_COMMUNICATION_FAULT = 0x53500002;
+    inline constexpr std::uint32_t
+        SPINDLE_SAFE_STOP_FAULT = 0x53500003;
 
     struct SpindleHardwareStatus {
         bool communicationHealthy = false;
@@ -26,7 +28,8 @@ namespace ngc {
     enum class SpindleSafetyState : std::uint8_t {
         Armed,
         StopRequested,
-        SafeStopped,
+        StopSucceeded,
+        StopFailed,
     };
 
     class SpindleHardware {
@@ -38,7 +41,7 @@ namespace ngc {
             const std::atomic<SpindleSafetyState> &safety) noexcept = 0;
         [[nodiscard]] virtual bool pollStatus(
             SpindleHardwareStatus &status) noexcept = 0;
-        virtual void safeStop() noexcept = 0;
+        [[nodiscard]] virtual bool safeStop() noexcept = 0;
     };
 
     class SpindleWorker {
@@ -54,13 +57,14 @@ namespace ngc {
         void start();
         void stop() noexcept;
         void establishSafeStop() noexcept;
-        void waitForSafeStop() const noexcept;
+        [[nodiscard]] bool waitForSafeStop() const noexcept;
         [[nodiscard]] bool tryRearmAndCommand(
             const SpindleEvent &desired) noexcept;
         [[nodiscard]] std::uint32_t faultCode() const noexcept;
         [[nodiscard]] SpindleHardwareStatus status() const noexcept;
 
     private:
+        void completeSafeStop() noexcept;
         void run() noexcept;
         void latchFault(std::uint32_t fault) noexcept;
 

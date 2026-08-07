@@ -56,9 +56,11 @@ namespace {
     public:
         explicit ObservedSpindle(
             std::shared_ptr<SpindleObservation> observation,
-            const bool failCommands = false)
+            const bool failCommands = false,
+            const bool failSafeStop = false)
             : m_observation(std::move(observation)),
-              m_failCommands(failCommands) { }
+              m_failCommands(failCommands),
+              m_failSafeStop(failSafeStop) { }
 
         bool applyDesired(
             const ngc::SpindleEvent &desired,
@@ -104,16 +106,22 @@ namespace {
             return true;
         }
 
-        void safeStop() noexcept override {
-            m_observation->enabled.store(
-                false, std::memory_order_release);
+        bool safeStop() noexcept override {
             m_observation->stops.fetch_add(
                 1, std::memory_order_release);
+            if (m_failSafeStop) {
+                return false;
+            }
+            m_observation->enabled.store(
+                false, std::memory_order_release);
+
+            return true;
         }
 
     private:
         std::shared_ptr<SpindleObservation> m_observation;
         bool m_failCommands = false;
+        bool m_failSafeStop = false;
     };
 
     class NullMotionIo final : public ngc::ProductionExecutorIo {
@@ -493,7 +501,9 @@ namespace {
         observation->releaseCommand.store(
             true, std::memory_order_release);
         observation->releaseCommand.notify_one();
-        worker.waitForSafeStop();
+        require(
+            worker.waitForSafeStop(),
+            "spindle worker rejected an acknowledged safe stop");
         require(
             observation->stops.load(
                     std::memory_order_acquire) != 0
@@ -621,6 +631,40 @@ namespace {
             !observation->enabled.load(
                 std::memory_order_acquire),
             "faulted spindle did not retain safe state");
+    }
+
+    void testSpindleSafeStopFailureIsNotAcknowledged() {
+        auto observation =
+            std::make_shared<SpindleObservation>();
+        auto io = ngc::PhysicalExecutorIo(
+            std::make_unique<NullMotionIo>(),
+            std::make_unique<ObservedSpindle>(
+                observation, false, true));
+        auto outputs =
+            ngc::ProductionExecutorOutputState{};
+        outputs.executorEnabled = true;
+        outputs.safeOutputsRequired = false;
+        outputs.spindle = {
+            .enabled = true,
+            .direction = ngc::Direction::CW,
+            .speed = 12000.0,
+        };
+        io.applyOutputs(outputs);
+        waitFor(
+            [&] {
+                return observation->enabled.load(
+                    std::memory_order_acquire);
+            },
+            "safe-stop failure fixture did not start its spindle");
+
+        io.establishSafeOutputs();
+
+        require(
+            io.faultCode() == ngc::SPINDLE_SAFE_STOP_FAULT,
+            "failed spindle safe stop was not reported as a fault");
+        require(
+            observation->enabled.load(std::memory_order_acquire),
+            "failed spindle safe stop was reported as successful");
     }
 
     ngc::physical::HuanyangSpindleConfiguration
@@ -754,7 +798,9 @@ namespace {
             "Huanyang spindle accepted the wrong selector echo");
         observation->corruptEcho = false;
         observation->failExchange = true;
-        (*hardware)->safeStop();
+        require(
+            !(*hardware)->safeStop(),
+            "Huanyang safe stop accepted a failed exchange");
         require(
             observation->control == 0x08,
             "failed Huanyang safe stop changed prior safe state");
@@ -903,6 +949,7 @@ int main() {
         testSpindleSafeStopSupersedesQueuedCommands();
         testSpindleBackpressureDiscardsQueuedCommands();
         testSpindleCommunicationFailureEstablishesSafeStop();
+        testSpindleSafeStopFailureIsNotAcknowledged();
         testHuanyangSafeStopSuppressesRunAfterFrequency();
         testHuanyangCrcAndProtocolScaling();
         testHuanyangRejectsInvalidResponsesAndCommands();

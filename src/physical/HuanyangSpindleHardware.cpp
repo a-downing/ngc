@@ -66,7 +66,7 @@ namespace ngc::physical {
             new HuanyangSpindleHardware(
                 configuration, std::move(transport)));
         if (!result->initialize()) {
-            result->safeStop();
+            static_cast<void>(result->safeStop());
 
             return std::unexpected(
                 "Huanyang spindle initialization failed");
@@ -82,7 +82,7 @@ namespace ngc::physical {
           m_transport(std::move(transport)) { }
 
     HuanyangSpindleHardware::~HuanyangSpindleHardware() {
-        safeStop();
+        static_cast<void>(safeStop());
     }
 
     bool HuanyangSpindleHardware::initialize() noexcept {
@@ -227,9 +227,13 @@ namespace ngc::physical {
         return true;
     }
 
-    void HuanyangSpindleHardware::safeStop() noexcept {
-        static_cast<void>(writeControl(CONTROL_STOP));
+    bool HuanyangSpindleHardware::safeStop() noexcept {
+        if (!writeControl(CONTROL_STOP)) {
+            return false;
+        }
         m_desired = {};
+
+        return true;
     }
 
     const HuanyangSpindleSetup &
