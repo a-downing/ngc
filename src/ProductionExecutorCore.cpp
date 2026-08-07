@@ -521,10 +521,7 @@ namespace ngc {
             return;
         }
 
-        m_snapshot.state = BackendState::Disabled;
-        m_snapshot.faultCode = 0;
-        m_outputState = {};
-        m_faultEventEmitted = false;
+        resetExecutionState(BackendState::Disabled, m_snapshot.epoch);
         publishSnapshot();
     }
 
@@ -1043,33 +1040,19 @@ namespace ngc {
             } else if constexpr (std::same_as<T, ResetRequest>) {
                 const auto enabled =
                     m_snapshot.state != BackendState::Disabled;
-                if (m_jog.has_value()) {
-                    abandonJog(JogStopReason::Aborted);
-                }
-                discardExecution();
-                const auto commanded = m_snapshot.commanded;
-                const auto feedback = m_snapshot.feedback;
-                const auto commandedJoints = m_snapshot.commandedJoints;
-                const auto feedbackJoints = m_snapshot.feedbackJoints;
-                m_snapshot = {};
-                m_snapshot.state = enabled
-                    ? BackendState::Held : BackendState::Disabled;
-                m_snapshot.epoch = value.nextEpoch;
-                m_snapshot.commanded = commanded;
-                m_snapshot.feedback = feedback;
-                m_snapshot.commandedJoints = commandedJoints;
-                m_snapshot.feedbackJoints = feedbackJoints;
-                if (m_demandEstablished) {
-                    m_snapshot.acknowledgedDemandGeneration =
-                        m_demand.generation;
-                    m_snapshot.demandedMode = m_demand.mode;
-                    m_snapshot.demandAccepted = true;
-                }
-                m_planStop.reset();
-                m_controlledStoppedEpoch = 0;
-                m_outputState = {};
-                m_faultEventEmitted = false;
+                resetExecutionState(
+                    enabled ? BackendState::Held : BackendState::Disabled,
+                    value.nextEpoch);
                 success = value.nextEpoch != 0;
+            } else if constexpr (std::same_as<T, FaultResetRequest>) {
+                success = m_snapshot.state == BackendState::Faulted
+                    && m_demandEstablished
+                    && m_demand.mode == ExecutorDemandMode::Disabled;
+                if (success) {
+                    discardIngress();
+                    resetExecutionState(
+                        BackendState::Disabled, m_snapshot.epoch);
+                }
             } else if constexpr (std::same_as<T, SetJointPositionRequest>) {
                 constexpr auto validJointMask =
                     static_cast<JointMask>(
@@ -2837,6 +2820,37 @@ namespace ngc {
         if (!m_faultEventEmitted) {
             m_faultEventEmitted = m_events.tryPush(BackendFault{code});
         }
+    }
+
+    void ProductionExecutorCore::resetExecutionState(
+        const BackendState state, const EpochId epoch) noexcept {
+        discardExecution();
+        if (m_jog.has_value()) {
+            abandonJog(JogStopReason::Aborted);
+        }
+        const auto commanded = m_snapshot.commanded;
+        const auto feedback = m_snapshot.feedback;
+        const auto commandedJoints = m_snapshot.commandedJoints;
+        const auto feedbackJoints = m_snapshot.feedbackJoints;
+        const auto acknowledgedDemandGeneration =
+            m_snapshot.acknowledgedDemandGeneration;
+        const auto demandedMode = m_snapshot.demandedMode;
+        const auto demandAccepted = m_snapshot.demandAccepted;
+        m_snapshot = {};
+        m_snapshot.state = state;
+        m_snapshot.epoch = epoch;
+        m_snapshot.commanded = commanded;
+        m_snapshot.feedback = feedback;
+        m_snapshot.commandedJoints = commandedJoints;
+        m_snapshot.feedbackJoints = feedbackJoints;
+        m_snapshot.acknowledgedDemandGeneration =
+            acknowledgedDemandGeneration;
+        m_snapshot.demandedMode = demandedMode;
+        m_snapshot.demandAccepted = demandAccepted;
+        m_planStop.reset();
+        m_controlledStoppedEpoch = 0;
+        m_outputState = {};
+        m_faultEventEmitted = false;
     }
 
     void ProductionExecutorCore::discardExecution() noexcept {

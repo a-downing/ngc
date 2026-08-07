@@ -337,6 +337,7 @@ namespace ngc {
         void emit(const ExecutionEvent &event) noexcept;
         void faultSoftLimit() noexcept;
         void fault(std::uint32_t code) noexcept;
+        void resetExecutionState(BackendState state, EpochId epoch) noexcept;
         void discardExecution() noexcept;
         void discardIngress() noexcept;
         void release(std::uint8_t index) noexcept;

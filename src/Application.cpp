@@ -2163,13 +2163,14 @@ public:
         ImGui::PopStyleColor(2);
         ImGui::SameLine();
         const auto powerOn = simulation.powerState == ngc::MachinePowerState::Off;
-        const auto powerAvailable = emergencyStopLatched
+        const auto backendFaulted = simulation.powerState
+            == ngc::MachinePowerState::Faulted;
+        const auto powerAvailable = emergencyStopLatched || backendFaulted
             || controls.canPowerOn || controls.canPowerOff;
-        const auto powerLabel = emergencyStopLatched ? "Reset"
+        const auto powerLabel = emergencyStopLatched || backendFaulted ? "Reset"
             : powerOn ? "On"
             : simulation.powerState == ngc::MachinePowerState::Starting ? "Starting..."
             : simulation.powerState == ngc::MachinePowerState::Stopping ? "Stopping..."
-            : simulation.powerState == ngc::MachinePowerState::Faulted ? "Faulted"
             : "Off";
         ImGui::BeginDisabled(!powerAvailable);
         if (ImGui::Button(powerLabel)) {
@@ -2178,6 +2179,16 @@ public:
                 if (!reset) {
                     m_errorMessage = std::format(
                         "Emergency-stop reset was rejected because {}.",
+                        reset.error());
+                } else {
+                    m_errorMessage.clear();
+                }
+            } else if (backendFaulted) {
+                const auto reset =
+                    m_simulation.resetBackendFault(m_controlAuthority);
+                if (!reset) {
+                    m_errorMessage = std::format(
+                        "Backend fault reset was rejected because {}.",
                         reset.error());
                 } else {
                     m_errorMessage.clear();
@@ -2200,7 +2211,9 @@ public:
             unavailableTooltip(true, "The controlled machine power transition is in progress.");
         } else if (simulation.powerState == ngc::MachinePowerState::Faulted) {
             unavailableTooltip(
-                true, "Clear every E-stop source, then press Reset.");
+                true, emergencyStopLatched
+                    ? "Clear every E-stop source, then press Reset."
+                    : "Press Reset to clear the backend fault and return Off.");
         } else {
             unavailableTooltip(!powerAvailable,
                 "Stop the active operation before powering off the controlled machine.");

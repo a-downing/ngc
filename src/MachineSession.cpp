@@ -171,6 +171,7 @@ namespace ngc {
           m_runtime(runtime),
           m_backend(runtime.endpoint()),
           m_executorDemand(m_backend),
+          m_backendLifecycle(runtime, m_executorDemand),
           m_driver(m_backend, m_executorDemand, m_geometryForward,
                    m_geometryFeedback, m_geometryCancelled, limits),
           m_programExecution(m_executorDemand, m_driver,
@@ -189,20 +190,7 @@ namespace ngc {
             return false;
         }
 
-        try {
-            m_runtime.start();
-            if (!m_executorDemand.request(
-                    m_nextEpoch, ExecutorDemandMode::Idle)) {
-                m_runtime.stop();
-                m_coordinator.fault();
-
-                return false;
-            }
-            m_runtime.serviceImmediate();
-        } catch (...) {
-            try {
-                m_runtime.stop();
-            } catch (...) { }
+        if (!m_backendLifecycle.startAndEnable(m_nextEpoch)) {
             m_coordinator.fault();
 
             return false;
@@ -224,16 +212,7 @@ namespace ngc {
             return false;
         }
 
-        try {
-            if (!m_executorDemand.request(
-                    0, ExecutorDemandMode::Disabled)) {
-                m_coordinator.fault();
-
-                return false;
-            }
-            m_runtime.serviceImmediate();
-            m_runtime.stop();
-        } catch (...) {
+        if (!m_backendLifecycle.disableAndStop()) {
             m_coordinator.fault();
 
             return false;
@@ -242,6 +221,52 @@ namespace ngc {
         m_coordinator.completePowerOff();
 
         return true;
+    }
+
+    void MachineSession::fault() noexcept {
+        m_coordinator.commands().clear();
+        m_coordinator.fault();
+    }
+
+    std::expected<void, std::string> MachineSession::resetBackendFault() {
+        if (m_coordinator.powerState() != MachinePowerState::Faulted) {
+            return std::unexpected("the session is not backend faulted");
+        }
+        if (executionEpochActive() || servicedMotionOwned()) {
+            return std::unexpected(
+                "the faulted operation has not finished shutting down");
+        }
+        if (auto reset = m_backendLifecycle.resetFaultAndStop(); !reset) {
+            return reset;
+        }
+        if (!m_coordinator.resetFaultToOff()) {
+            return std::unexpected(
+                "the session left its faulted state during reset");
+        }
+
+        return {};
+    }
+
+    std::expected<void, std::string>
+    MachineSession::resetEmergencyStop(
+        const std::optional<EmergencyStopSource> sourceToRelease) {
+        if (m_coordinator.powerState() != MachinePowerState::Faulted) {
+            return std::unexpected("the session is not backend faulted");
+        }
+        if (executionEpochActive() || servicedMotionOwned()) {
+            return std::unexpected(
+                "the faulted operation has not finished shutting down");
+        }
+        if (auto reset = m_backendLifecycle.resetEmergencyStopAndStop(
+                sourceToRelease); !reset) {
+            return reset;
+        }
+        if (!m_coordinator.resetFaultToOff()) {
+            return std::unexpected(
+                "the session left its faulted state during reset");
+        }
+
+        return {};
     }
 
     bool MachineSession::queueProgram(StartProgram start) {
@@ -763,7 +788,7 @@ namespace ngc {
                 m_runtime.stop();
             },
             .faultSession = [&] {
-                m_coordinator.fault();
+                fault();
             },
             .observe = [&](const HomingObservation &observation) {
                 std::scoped_lock lock(m_serviceObservationMutex);
@@ -859,7 +884,7 @@ namespace ngc {
                 m_runtime.stop();
             },
             .faultSession = [&] {
-                m_coordinator.fault();
+                fault();
             },
             .observe = [&](const JoggingObservation &observation) {
                 std::scoped_lock lock(m_serviceObservationMutex);

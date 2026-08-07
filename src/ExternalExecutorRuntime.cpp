@@ -117,7 +117,8 @@ namespace ngc {
                 } else if (const auto *resume = std::get_if<ResumeRequest>(&request)) {
                     m_owner.m_activeEpoch = resume->epoch;
                 } else if (std::holds_alternative<AbortRequest>(request)
-                           || std::holds_alternative<ResetRequest>(request)) {
+                           || std::holds_alternative<ResetRequest>(request)
+                           || std::holds_alternative<FaultResetRequest>(request)) {
                     m_owner.m_activeEpoch = 0;
                 }
 

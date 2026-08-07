@@ -399,10 +399,11 @@ namespace ngc {
     struct ResumeRequest { RequestId id = 0; EpochId epoch = 0; };
     struct AbortRequest { RequestId id = 0; };
     struct ResetRequest { RequestId id = 0; EpochId nextEpoch = 0; };
+    struct FaultResetRequest { RequestId id = 0; };
     struct SetJointPositionRequest { RequestId id = 0; JointMask joints = 0; JointVector position{}; };
     using ControlRequest = std::variant<EnableRequest, DisableRequest, StartRequest,
                                         FeedHoldRequest, ControlledStopRequest, ResumeRequest,
-                                        AbortRequest, ResetRequest,
+                                        AbortRequest, ResetRequest, FaultResetRequest,
                                         SetJointPositionRequest, StartContinuousJogRequest,
                                         StartIncrementalJogRequest, RenewJogLeaseRequest,
                                         SetContinuousJogVelocityRequest, StopJogRequest>;

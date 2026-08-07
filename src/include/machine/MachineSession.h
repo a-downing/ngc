@@ -19,6 +19,7 @@
 #include <vector>
 
 #include "evaluator/InterpreterSession.h"
+#include "machine/BackendLifecycleController.h"
 #include "machine/BackendRuntime.h"
 #include "machine/ExecutorDemandController.h"
 #include "machine/GeometryStreamProducer.h"
@@ -209,6 +210,10 @@ namespace ngc {
 
         [[nodiscard]] bool powerOn() noexcept;
         [[nodiscard]] bool powerOff() noexcept;
+        void fault() noexcept;
+        [[nodiscard]] std::expected<void, std::string> resetBackendFault();
+        [[nodiscard]] std::expected<void, std::string>
+        resetEmergencyStop(std::optional<EmergencyStopSource> sourceToRelease);
         [[nodiscard]] bool queueProgram(StartProgram start);
         [[nodiscard]] bool queueHoming();
         [[nodiscard]] bool queueJog(ControlRequest request);
@@ -396,6 +401,7 @@ namespace ngc {
         // thread prepares data only and must never use backend ingress.
         MotionBackend &m_backend;
         ExecutorDemandController m_executorDemand;
+        BackendLifecycleController m_backendLifecycle;
         PreparedTrajectoryExecutionDriver m_driver;
         PresentationTracker m_presentationTracker;
         ExecutionCoordinator m_coordinator;

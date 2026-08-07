@@ -114,10 +114,14 @@ namespace {
             return true;
         }
 
-        void serviceImmediate() override { }
+        void serviceImmediate() override {
+            m_backend.advance(0.0);
+        }
 
         [[nodiscard]] std::uint64_t advanceServiceMotionPeriod() override {
-            return 0;
+            static_cast<void>(m_backend.advanceTick(0.001, true));
+
+            return 1;
         }
 
         void waitForServiceMotion() override { }
@@ -985,8 +989,28 @@ final_move_together = true
         require(session.powerOn() && runtime.started && runtime.startCalls == 2
                     && &runtime.endpoint() == endpoint,
                 "a later power cycle should reuse and restart the same backend runtime");
-        require(session.powerOff() && runtime.stopCalls == 2,
-                "the later power cycle should stop the reused runtime");
+        runtime.m_backend.latchEmergencyStop();
+        session.fault();
+        require(session.coordinator().powerState()
+                    == ngc::MachinePowerState::Faulted,
+                "a backend fault should fault the owning machine session");
+        const auto reset = session.resetBackendFault();
+        require(reset.has_value(), reset ? "" : reset.error());
+        require(session.coordinator().powerState() == ngc::MachinePowerState::Off
+                    && !runtime.started && runtime.stopCalls == 2,
+                "backend fault reset should stop the runtime and leave the session off");
+        require(session.powerOn()
+                    && session.coordinator().powerState()
+                        == ngc::MachinePowerState::On,
+                "a verified power on should succeed after backend fault reset");
+        require(session.queueProgram(ngc::StartProgram {
+                    .programs = {{"G1 F1 X0.1\n", "recovered-motion.ngc"}},
+                }),
+                "the recovered session should admit a new motion operation");
+        session.coordinator().commands().clear();
+        session.coordinator().finishActivity();
+        require(session.powerOff() && runtime.stopCalls == 3,
+                "the recovered session should complete a later power cycle");
 
         CountingBackendRuntime failingRuntime(true);
         ngc::MachineSession failingSession(

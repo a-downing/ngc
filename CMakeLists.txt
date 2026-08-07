@@ -43,6 +43,7 @@ ngc_target_defaults(ngc_configuration)
 
 add_library(ngc_core STATIC
         src/ArcInterpolation.cpp
+        src/BackendLifecycleController.cpp
         src/DigitalIoProgram.cpp
         src/EmergencyStop.cpp
         src/ExecutionItemOperations.cpp

@@ -327,6 +327,19 @@ class MachineSessionHost {
         return authority == m_controlAuthority;
     }
 
+    void publishFaultResetSnapshot() {
+        m_snapshot.powerState = ngc::MachinePowerState::Off;
+        m_snapshot.machineActivity = ngc::MachineActivity::Idle;
+        m_snapshot.status = ngc::SimulationStatus::Stopped;
+        m_snapshot.activity = ngc::SimulationActivity::Idle;
+        m_snapshot.programOperation = ngc::ProgramOperationPresentation::Failed;
+        m_snapshot.trajectoryBackendState = ngc::BackendState::Disabled;
+        m_snapshot.trajectoryBackendFaultCode = 0;
+        m_snapshot.emergencyStopActiveSources = 0;
+        m_snapshot.emergencyStopLatchedSources = 0;
+        m_snapshot.error.clear();
+    }
+
 public:
     explicit MachineSessionHost(const ngc::Machine::Unit unit = ngc::Machine::Unit::Inch,
                               const ngc::TrajectoryLimits limits = {},
@@ -483,8 +496,7 @@ public:
         }
 
         m_runtime.requestEmergencyStop(ngc::EmergencyStopSource::Gui);
-        m_machineSession.coordinator().commands().clear();
-        m_machineSession.coordinator().fault();
+        m_machineSession.fault();
         m_snapshot.powerState = ngc::MachinePowerState::Faulted;
         m_snapshot.machineActivity = ngc::MachineActivity::Faulted;
         m_snapshot.status = ngc::SimulationStatus::Error;
@@ -515,65 +527,44 @@ public:
             (m_snapshot.emergencyStopLatchedSources & guiSource) != 0;
 
         lock.unlock();
-
-        const auto deadline = std::chrono::steady_clock::now()
-            + std::chrono::seconds(2);
-        auto status = ngc::EmergencyStopStatus{};
-        if (guiEmergencyStop) {
-            while (std::chrono::steady_clock::now() < deadline) {
-                status = m_runtime.emergencyStopStatus();
-                if ((status.latchedSources & guiSource) != 0) {
-                    break;
-                }
-                std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            }
-            if ((status.latchedSources & guiSource) == 0) {
-                return std::unexpected(
-                    "the executor did not acknowledge the GUI emergency stop");
-            }
-            m_runtime.releaseEmergencyStop(ngc::EmergencyStopSource::Gui);
+        const auto sourceToRelease = guiEmergencyStop
+            ? std::optional{ngc::EmergencyStopSource::Gui}
+            : std::nullopt;
+        if (auto reset = m_machineSession.resetEmergencyStop(sourceToRelease);
+            !reset) {
+            return reset;
         }
-
-        const auto resetGeneration = m_runtime.requestEmergencyStopReset();
-        while (std::chrono::steady_clock::now() < deadline) {
-            status = m_runtime.emergencyStopStatus();
-            if (status.acknowledgedResetGeneration == resetGeneration) {
-                break;
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        }
-        if (resetGeneration == 0
-            || status.acknowledgedResetGeneration != resetGeneration) {
-            return std::unexpected(
-                "the executor did not acknowledge emergency-stop reset");
-        }
-        if (status.resetResult
-                == ngc::EmergencyStopResetResult::BlockedByActiveSource) {
-            return std::unexpected(
-                "an emergency-stop source is still active");
-        }
-        if (status.resetResult != ngc::EmergencyStopResetResult::Cleared) {
-            return std::unexpected(
-                "the executor did not clear its emergency-stop latch");
-        }
-
-        m_runtime.stop();
 
         lock.lock();
-        if (!m_machineSession.coordinator().resetFaultToOff()) {
+        publishFaultResetSnapshot();
+
+        return {};
+    }
+
+    std::expected<void, std::string> resetBackendFault(
+            const MachineControlAuthority authority) {
+        std::unique_lock lock(m_mutex);
+        if (!hasControlAuthorityLocked(authority)) {
             return std::unexpected(
-                "the session left its faulted state during reset");
+                "control has transferred or the request targets another session");
         }
-        m_snapshot.powerState = ngc::MachinePowerState::Off;
-        m_snapshot.machineActivity = ngc::MachineActivity::Idle;
-        m_snapshot.status = ngc::SimulationStatus::Stopped;
-        m_snapshot.activity = ngc::SimulationActivity::Idle;
-        m_snapshot.programOperation = ngc::ProgramOperationPresentation::Failed;
-        m_snapshot.trajectoryBackendState = ngc::BackendState::Disabled;
-        m_snapshot.trajectoryBackendFaultCode = 0;
-        m_snapshot.emergencyStopActiveSources = 0;
-        m_snapshot.emergencyStopLatchedSources = 0;
-        m_snapshot.error.clear();
+        if (m_machineSession.coordinator().powerState()
+                != ngc::MachinePowerState::Faulted) {
+            return std::unexpected("the session is not backend faulted");
+        }
+        if (m_running || m_machineSession.executionEpochActive()
+            || m_machineSession.servicedMotionOwned()) {
+            return std::unexpected(
+                "the faulted operation has not finished shutting down");
+        }
+
+        lock.unlock();
+        if (auto reset = m_machineSession.resetBackendFault(); !reset) {
+            return reset;
+        }
+
+        lock.lock();
+        publishFaultResetSnapshot();
 
         return {};
     }
@@ -1623,8 +1614,7 @@ private:
             if (emergencyStop.latchedSources != 0
                 && m_machineSession.coordinator().powerState()
                     == ngc::MachinePowerState::On) {
-                m_machineSession.coordinator().commands().clear();
-                m_machineSession.coordinator().fault();
+                m_machineSession.fault();
                 m_snapshot.powerState = ngc::MachinePowerState::Faulted;
                 m_snapshot.machineActivity = ngc::MachineActivity::Faulted;
                 m_snapshot.status = ngc::SimulationStatus::Error;
@@ -1799,6 +1789,8 @@ private:
                     backendObservation.state = m_snapshot.trajectoryBackendState;
                     backendObservation.commanded.position = m_snapshot.machinePosition;
                 }
+                auto backendFaulted = backendObservation.state
+                    == ngc::BackendState::Faulted;
                 const auto joining = m_join;
                 const auto backendWorkAllowed = !m_runtime.executorBatchActive();
                 struct NrtRefillGuard {
@@ -1830,6 +1822,8 @@ private:
                         updatePresentation();
                     },
                     [&](const auto &event) {
+                        backendFaulted = backendFaulted
+                            || std::holds_alternative<ngc::BackendFault>(event);
                         observeBackendEvent(event);
                     },
                     [&](const auto &command, const auto &chunk,
@@ -1847,6 +1841,9 @@ private:
                 m_snapshot.programOperation =
                     m_machineSession.programExecution().presentation();
                 if (operation.state == ngc::ProgramOperationState::Error) {
+                    if (backendFaulted) {
+                        m_machineSession.fault();
+                    }
                     m_snapshot.activity = ngc::SimulationActivity::Idle;
                     m_snapshot.programOperation =
                         ngc::ProgramOperationPresentation::Failed;
@@ -2254,6 +2251,12 @@ public:
     SessionCommandResult powerOff(const MachineControlAuthority authority) {
         return delegateControlled(authority, staleSessionCommand(),
             &detail::MachineSessionHost::powerOff);
+    }
+
+    std::expected<void, std::string> resetBackendFault(
+            const MachineControlAuthority authority) {
+        return delegateControlled(authority, staleControlAuthority(),
+            &detail::MachineSessionHost::resetBackendFault);
     }
 
     bool emergencyStop() {

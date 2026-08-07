@@ -690,6 +690,53 @@ namespace {
                 "emergency-stop reset did not leave the executor disabled");
     }
 
+    void testDemandOwnedFaultResetRequiresDisabledDemand() {
+        ngc::ProductionExecutorCore core(0.001);
+        require(core.publishDemand({
+                    .generation = 1,
+                    .epoch = 1,
+                    .mode = ngc::ExecutorDemandMode::Idle,
+                }) == ngc::DemandPublishResult::Published,
+                "fault-reset fixture did not publish idle demand");
+        core.serviceImmediate();
+        static_cast<void>(takeEvents(core));
+        static_cast<void>(latestSnapshot(core));
+
+        core.reportHostFault(0x1020'3040);
+        static_cast<void>(takeEvents(core));
+        static_cast<void>(latestSnapshot(core));
+        require(core.trySubmit(ngc::FaultResetRequest{1})
+                    == ngc::SubmitResult::Submitted,
+                "fault reset did not fit before disabled demand");
+        core.serviceImmediate();
+        auto events = takeEvents(core);
+        auto completed = selectEvents<ngc::RequestCompleted>(events);
+        require(completed.size() == 1 && completed[0].request == 1
+                    && !completed[0].succeeded,
+                "fault reset succeeded without disabled demand");
+
+        require(core.publishDemand({
+                    .generation = 2,
+                    .mode = ngc::ExecutorDemandMode::Disabled,
+                }) == ngc::DemandPublishResult::Published,
+                "fault-reset fixture did not publish disabled demand");
+        require(core.trySubmit(ngc::FaultResetRequest{2})
+                    == ngc::SubmitResult::Submitted,
+                "fault reset did not fit after disabled demand");
+        core.serviceImmediate();
+        events = takeEvents(core);
+        completed = selectEvents<ngc::RequestCompleted>(events);
+        const auto snapshot = latestSnapshot(core);
+        require(completed.size() == 1 && completed[0].request == 2
+                    && completed[0].succeeded
+                    && snapshot.state == ngc::BackendState::Disabled
+                    && snapshot.faultCode == 0
+                    && snapshot.demandedMode
+                        == ngc::ExecutorDemandMode::Disabled
+                    && snapshot.acknowledgedDemandGeneration == 2,
+                "disabled demand did not permit a safe fault reset");
+    }
+
     JogRun runJogUntilHeld(ngc::ProductionExecutorCore &core,
                            const std::size_t maximumTicks = 4'000) {
         JogRun result;
@@ -3324,6 +3371,7 @@ int main() {
         testPublishesFixedExecutorIoState();
         testAxisMotionSoftLimitGuardFaultsBeforeCommit();
         testEmergencyStopFaultsSafelyAndResetsDisabled();
+        testDemandOwnedFaultResetRequiresDisabledDemand();
         testFixedTickExecutionAndAccounting();
         testAxisSpacePlanUpdatesMappedJoints();
         testEnabledResetRetainsPoweredHeldState();

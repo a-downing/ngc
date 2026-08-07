@@ -9,8 +9,8 @@ could be reported as a successful safe stop. Finding 1 records its resolution.
 The checked-in configuration continues to disable the spindle pending
 commissioning.
 
-The most serious defect reachable in the default Simulation path is that a
-backend fault cannot be recovered through the advertised power cycle.
+The default Simulation backend-fault recovery defect recorded in Finding 2 is
+also resolved.
 
 ## Finding 1 (resolved): spindle safe-stop false acknowledgment
 
@@ -57,7 +57,7 @@ command; it does not prove physical zero speed or removal of energy. Physical
 commissioning still requires the independent STO, contactor, or equivalent
 hardware-safe behavior described by the architecture documentation.
 
-## Finding 2: Simulation backend faults cannot be recovered by power cycling
+## Finding 2 (resolved): Simulation backend faults could not be recovered
 
 When a timed program encounters a backend fault, the manager records a failed
 program operation but does not fault the session coordinator:
@@ -88,6 +88,26 @@ provide an explicit backend-fault reset that actually resets the retained
 executor. Power-on should not report success unless the backend reaches its
 requested non-faulted state.
 
+Resolution:
+
+- `BackendLifecycleController` now owns runtime start/stop, lifecycle-demand
+  convergence, and backend-fault reset instead of leaving those transitions in
+  individual operation paths.
+- Timed-program backend faults transition the session coordinator to
+  `Faulted`.
+- `FaultResetRequest` is an acknowledged ordered control accepted only after
+  the executor has consumed persistent disabled demand. It clears the retained
+  faulted execution state to `Disabled` while preserving stationary commanded
+  and feedback coordinates.
+- Backend reset stops the runtime and leaves the session `Off`. The GUI exposes
+  Reset for ordinary backend faults as well as emergency-stop faults, and a
+  separate On action is required afterward.
+- Power On and Power Off now report success only after the backend snapshot
+  acknowledges the requested demand and reaches the corresponding held or
+  disabled state.
+- Emergency-stop recovery uses the same disabled-demand finalization, preventing
+  a prior persistent Run demand from re-enabling the executor during reset.
+
 ## Verification
 
 - The Windows build completed successfully.
@@ -103,4 +123,14 @@ Resolution verification on Linux:
 - `ngc_production_executor_tests` passed.
 - `ngc_tests` passed when launched from the repository root.
 - `ngc_huanyang_spindle_diagnostic` built successfully.
+- `git diff --check` passed.
+
+Finding 2 resolution verification on Linux:
+
+- The complete configured build succeeded, including the application, external
+  IPC peer, physical backend, and diagnostic executables.
+- All 17 CTest-compatible suites other than the repository-root fixture passed.
+- `ngc_tests` passed when launched from the repository root.
+- The focused emergency-stop, production-executor, and IPC suites passed again
+  after the final lifecycle cleanup.
 - `git diff --check` passed.
