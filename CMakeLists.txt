@@ -186,6 +186,8 @@ target_include_directories(ngc_tests PRIVATE src)
 target_link_libraries(ngc_tests PRIVATE ngc_core glm::glm-header-only PathTempo::PathTempo)
 ngc_target_defaults(ngc_tests)
 add_test(NAME ngc_tests COMMAND ngc_tests)
+set_tests_properties(ngc_tests PROPERTIES
+    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(ngc_machine_configuration_tests
     src/MachineConfigurationTests.cpp
