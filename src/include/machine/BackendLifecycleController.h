@@ -19,6 +19,9 @@ namespace ngc {
         [[nodiscard]] std::expected<void, std::string> resetFaultAndStop();
         [[nodiscard]] std::expected<void, std::string> resetEmergencyStopAndStop(
             std::optional<EmergencyStopSource> sourceToRelease);
+        [[nodiscard]] std::optional<ExecutionSnapshot> latestSnapshot() const noexcept {
+            return m_latestSnapshot;
+        }
 
     private:
         [[nodiscard]] std::optional<ExecutionSnapshot> waitForDemand(
@@ -35,6 +38,7 @@ namespace ngc {
         BackendRuntime &m_runtime;
         MotionBackend &m_backend;
         ExecutorDemandController &m_demand;
+        std::optional<ExecutionSnapshot> m_latestSnapshot;
         RequestId m_nextRequest = 1;
     };
 }

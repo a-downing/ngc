@@ -239,6 +239,9 @@ namespace ngc {
         if (auto reset = m_backendLifecycle.resetFaultAndStop(); !reset) {
             return reset;
         }
+        if (auto reset = resetInterpreterAfterBackendRecovery(); !reset) {
+            return reset;
+        }
         if (!m_coordinator.resetFaultToOff()) {
             return std::unexpected(
                 "the session left its faulted state during reset");
@@ -261,9 +264,35 @@ namespace ngc {
                 sourceToRelease); !reset) {
             return reset;
         }
+        if (auto reset = resetInterpreterAfterBackendRecovery(); !reset) {
+            return reset;
+        }
         if (!m_coordinator.resetFaultToOff()) {
             return std::unexpected(
                 "the session left its faulted state during reset");
+        }
+
+        return {};
+    }
+
+    std::expected<void, std::string>
+    MachineSession::resetInterpreterAfterBackendRecovery() {
+        const auto backend = m_backendLifecycle.latestSnapshot();
+        if (!backend || backend->state != BackendState::Disabled
+            || backend->faultCode != 0) {
+            return std::unexpected(
+                "the recovered backend did not publish a stationary disabled state");
+        }
+
+        try {
+            m_interpreter.machine().beginProgramRun();
+            m_interpreter.machine().synchronizePosition(
+                backend->commanded.position);
+            m_presentationTracker.reset();
+        } catch (const std::exception &error) {
+            return std::unexpected(
+                std::format("failed to reset interpreter recovery state: {}",
+                            error.what()));
         }
 
         return {};

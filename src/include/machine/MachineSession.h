@@ -385,6 +385,8 @@ namespace ngc {
 
     private:
         [[nodiscard]] ProgramOperationUpdate programOperationUpdate() const;
+        [[nodiscard]] std::expected<void, std::string>
+        resetInterpreterAfterBackendRecovery();
         [[nodiscard]] std::expected<void, std::string> persistToolTableAtBoundary();
 
         Machine::Unit m_unit;

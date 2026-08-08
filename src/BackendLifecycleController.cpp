@@ -173,6 +173,7 @@ namespace ngc {
             std::optional<ExecutionSnapshot> latest;
             while (m_backend.tryTakeSnapshot(snapshot)) {
                 latest = snapshot;
+                m_latestSnapshot = snapshot;
             }
             if (latest
                 && latest->acknowledgedDemandGeneration >= generation
@@ -213,6 +214,7 @@ namespace ngc {
             }
             ExecutionSnapshot snapshot;
             while (m_backend.tryTakeSnapshot(snapshot)) {
+                m_latestSnapshot = snapshot;
                 disabled = snapshot.state == BackendState::Disabled
                     && snapshot.faultCode == 0
                     && snapshot.acknowledgedDemandGeneration

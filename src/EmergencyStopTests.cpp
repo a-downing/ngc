@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "machine/EmergencyStop.h"
+#include "machine/MachineConfiguration.h"
 #include "machine/MachineSessionManager.h"
 
 namespace {
@@ -86,12 +87,123 @@ namespace {
         require(manager.powerOff(authority),
                 "emergency-stop fixture could not power Simulation off");
     }
+
+    void testSimulationEmergencyStopThenHoming() {
+        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        require(configuration.has_value(),
+                configuration ? "" : configuration.error());
+        ngc::MachineSessionManager manager(*configuration);
+        const auto authority = manager.state().authority;
+        require(manager.powerOn(authority),
+                "homing-after-reset fixture could not power Simulation on");
+        manager.setTickMultiplier(1000);
+        require(manager.start(
+                    authority,
+                    {{"G53 G1 F60 Z-1\nG53 G1 F60 Z-2\n",
+                      "homing-after-reset.ngc"}},
+                    {}, true),
+                "homing-after-reset fixture could not start motion");
+        auto snapshot = manager.snapshot();
+        for (auto attempt = 0; attempt < 2'000
+             && snapshot.status != ngc::SimulationStatus::Error
+             && snapshot.machinePosition.z > -0.1; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            snapshot = manager.snapshot();
+        }
+        require(manager.emergencyStop(),
+                "homing-after-reset fixture emergency stop was rejected");
+        auto reset = manager.resetEmergencyStop();
+        for (auto attempt = 0; !reset && attempt < 2'000; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            reset = manager.resetEmergencyStop();
+        }
+        require(reset.has_value(), reset ? "" : reset.error());
+        require(manager.powerOn(authority),
+                "homing-after-reset fixture could not power back on");
+        require(manager.home(authority),
+                "homing-after-reset fixture could not start homing");
+        snapshot = manager.snapshot();
+        for (auto attempt = 0; attempt < 5'000
+             && snapshot.status != ngc::SimulationStatus::Completed
+             && snapshot.status != ngc::SimulationStatus::Error; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            snapshot = manager.snapshot();
+        }
+        require(snapshot.status == ngc::SimulationStatus::Completed,
+                snapshot.error.empty() ? "homing-after-reset failed"
+                                        : snapshot.error);
+        manager.join();
+    }
+
+    void testSimulationEmergencyStopClearsInterruptedToolCompensation() {
+        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        require(configuration.has_value(),
+                configuration ? "" : configuration.error());
+        ngc::MachineSessionManager manager(*configuration);
+        const auto authority = manager.state().authority;
+        ngc::ToolTable tools;
+        tools.set(2, {.number = 2, .x = 0.0, .y = 0.0, .z = 2.0,
+                      .a = 0.0, .b = 0.0, .c = 0.0, .diameter = 0.25,
+                      .comment = "adaptive test"});
+        require(manager.powerOn(authority),
+                "adaptive-origin fixture could not power Simulation on");
+        manager.setTickMultiplier(1000);
+        constexpr std::string_view source =
+            "G10 L2 P1 Z-3\n"
+            "G53 G0 Z0\n"
+            "G43 H2 Z0\n"
+            "G1 F60 Z-1\n"
+            "G1 F1 Z-2\n";
+        require(manager.start(authority,
+                              {{std::string(source), "adaptive-origin.ngc"}},
+                              tools, true),
+                "adaptive-origin fixture could not start motion");
+        auto snapshot = manager.snapshot();
+        for (auto attempt = 0; attempt < 2'000
+             && snapshot.status != ngc::SimulationStatus::Error
+             && (!snapshot.hasActiveMotion || snapshot.machinePosition.z > -0.2);
+             ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            snapshot = manager.snapshot();
+        }
+        require(snapshot.status != ngc::SimulationStatus::Error,
+                snapshot.error.empty() ? "adaptive-origin fixture failed"
+                                        : snapshot.error);
+        require(manager.emergencyStop(),
+                "adaptive-origin fixture emergency stop was rejected");
+        auto reset = manager.resetEmergencyStop();
+        for (auto attempt = 0; !reset && attempt < 5'000; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            reset = manager.resetEmergencyStop();
+        }
+        require(reset.has_value(), reset ? "" : reset.error());
+        require(manager.powerOn(authority),
+                "adaptive-origin fixture could not power back on");
+        require(manager.start(
+                    authority,
+                    {{std::string(source), "adaptive-origin-restart.ngc"}},
+                    tools, true),
+                "adaptive-origin restart could not start motion");
+        snapshot = manager.snapshot();
+        for (auto attempt = 0; attempt < 5'000
+             && snapshot.status != ngc::SimulationStatus::Error
+             && snapshot.status != ngc::SimulationStatus::Completed; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            snapshot = manager.snapshot();
+        }
+        require(snapshot.status != ngc::SimulationStatus::Error,
+                snapshot.error.empty() ? "adaptive-origin restart failed"
+                                        : snapshot.error);
+        manager.join();
+    }
 }
 
 int main() {
     try {
         testSharedLatchAndResetHandshake();
         testSimulationSessionRecoveryRequiresPowerOn();
+        testSimulationEmergencyStopThenHoming();
+        testSimulationEmergencyStopClearsInterruptedToolCompensation();
     } catch (const std::exception &error) {
         std::cerr << "Emergency-stop test failure: " << error.what() << '\n';
 
