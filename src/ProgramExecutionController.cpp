@@ -38,6 +38,13 @@ namespace ngc {
             return;
         }
 
+        if (snapshot.state == BackendState::Faulted) {
+            m_error = m_error.value_or(std::format("motion backend fault {}", snapshot.faultCode));
+            m_state = ProgramExecutionState::Error;
+
+            return;
+        }
+
         if (snapshot.acknowledgedDemandGeneration
                 == m_demand.lastGeneration()
             && !snapshot.demandAccepted) {
@@ -115,20 +122,12 @@ namespace ngc {
             snapshot.state == BackendState::Held
             && snapshot.commanded.velocity.length() <= 1e-10
             && snapshot.commanded.acceleration.length() <= 1e-10;
-        if (m_error) {
-            if (snapshot.state == BackendState::Faulted
-                || snapshot.state == BackendState::Disabled) {
-                m_state = ProgramExecutionState::Error;
+        if (m_error && (snapshot.state == BackendState::Disabled
+                        || m_failureStopComplete || alreadyStationary)) {
+            m_stoppedPosition = snapshot.commanded.position;
+            m_state = ProgramExecutionState::Error;
 
-                return;
-            }
-            if (m_failureStopComplete || alreadyStationary) {
-                m_failureStopComplete = true;
-                m_stoppedPosition = snapshot.commanded.position;
-                m_state = ProgramExecutionState::Error;
-
-                return;
-            }
+            return;
         } else if (m_programPaused || alreadyStationary) {
             m_stoppedPosition = snapshot.commanded.position;
             m_state = ProgramExecutionState::StopComplete;
