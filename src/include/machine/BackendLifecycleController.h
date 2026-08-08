@@ -28,8 +28,6 @@ namespace ngc {
             BackendState state);
         [[nodiscard]] std::expected<ExecutionSnapshot, std::string> waitForFaultReset(
             RequestId request);
-        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
-        disableAndStopAfterReset();
         void stopAfterFailure() noexcept;
 
         static constexpr auto CONVERGENCE_TIMEOUT =

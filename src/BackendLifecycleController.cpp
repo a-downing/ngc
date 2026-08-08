@@ -114,6 +114,11 @@ namespace ngc {
             m_runtime.releaseEmergencyStop(*sourceToRelease);
         }
 
+        if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
+            return std::unexpected(
+                "motion backend rejected emergency-stop reset demand");
+        }
+        const auto disabledGeneration = m_demand.lastGeneration();
         const auto resetGeneration = m_runtime.requestEmergencyStopReset();
         auto status = m_runtime.emergencyStopStatus();
         while (status.acknowledgedResetGeneration != resetGeneration
@@ -137,28 +142,19 @@ namespace ngc {
                 "the executor did not clear its emergency-stop latch");
         }
 
-        return disableAndStopAfterReset();
-    }
-
-    std::expected<ExecutionSnapshot, std::string>
-    BackendLifecycleController::disableAndStopAfterReset() {
-        if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
-            return std::unexpected(
-                "motion backend rejected post-reset disabled demand");
-        }
         const auto recovered = waitForDemand(
-            m_demand.lastGeneration(), ExecutorDemandMode::Disabled,
+            disabledGeneration, ExecutorDemandMode::Disabled,
             BackendState::Disabled);
         if (!recovered) {
             return std::unexpected(
-                "motion backend did not reach disabled after fault reset");
+                "motion backend did not reach disabled after emergency-stop reset");
         }
 
         try {
             m_runtime.stop();
         } catch (...) {
             return std::unexpected(
-                "motion backend failed to stop after fault reset");
+                "motion backend failed to stop after emergency-stop reset");
         }
 
         return *recovered;

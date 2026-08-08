@@ -669,9 +669,12 @@ namespace {
 
     void testEmergencyStopFaultsSafelyAndResetsDisabled() {
         ngc::ProductionExecutorCore core(0.001);
-        require(core.trySubmit(ngc::EnableRequest{1})
-                    == ngc::SubmitResult::Submitted,
-                "emergency-stop fixture did not accept enable");
+        require(core.publishDemand({
+                    .generation = 1,
+                    .epoch = 1,
+                    .mode = ngc::ExecutorDemandMode::Run,
+                }) == ngc::DemandPublishResult::Published,
+                "emergency-stop fixture did not accept run demand");
         core.serviceImmediate();
         static_cast<void>(takeEvents(core));
 
@@ -682,12 +685,23 @@ namespace {
                     && !core.outputState().executorEnabled,
                 "emergency stop did not fault the executor with safe outputs");
 
+        require(core.tryPublish(linearChunk(
+                    1, 1, 0, 1, 1, 0.0, 1.0, 1.0))
+                    == ngc::PublishResult::Published,
+                "emergency-stop fixture did not accept late ingress");
+        require(core.publishDemand({
+                    .generation = 2,
+                    .mode = ngc::ExecutorDemandMode::Disabled,
+                }) == ngc::DemandPublishResult::Published,
+                "emergency-stop fixture did not accept disabled demand");
         core.resetEmergencyStop();
+        core.servoTick();
         const auto reset = latestSnapshot(core);
         require(reset.state == ngc::BackendState::Disabled
                     && reset.faultCode == 0
+                    && reset.commanded.position.x == 0.0
                     && !core.outputState().executorEnabled,
-                "emergency-stop reset did not leave the executor disabled");
+                "disabled demand allowed late ingress to restart after emergency-stop reset");
     }
 
     void testDemandOwnedFaultResetRequiresDisabledDemand() {
