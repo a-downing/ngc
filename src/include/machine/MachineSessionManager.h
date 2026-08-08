@@ -1359,10 +1359,11 @@ private:
         m_machineSession.presentationTracker().clearTracking();
     }
 
-    void observeCommand(const ngc::MachineCommand &command, const ngc::ExecutionItem &item,
-                        const ngc::TrajectoryCommandPresentation &captured,
-                        const ngc::ExecutionMarkerId) {
-        if(std::holds_alternative<ngc::ProbeMove>(command)) {
+    void prepareSyntheticInput(const ngc::MachineCommand &command,
+                               const ngc::ExecutionItem &item,
+                               const ngc::TrajectoryCommandPresentation &captured,
+                               const ngc::ExecutionMarkerId) {
+        if (std::holds_alternative<ngc::ProbeMove>(command)) {
             const auto &move = std::get<ngc::TriggeredMove>(item);
             const auto contact = move.target + captured.tool.offset
                 - captured.activeToolOffset;
@@ -1803,7 +1804,7 @@ private:
                 } nrtRefillGuard{
                     m_runtime, backendWorkAllowed && m_runtime.tickMultiplier() > 1};
                 lock.unlock();
-                const auto operation = m_machineSession.serviceProgramOperation(
+                auto serviceResult = m_machineSession.serviceProgramOperation(
                     backendObservation, joining, 64,
                     [&] {
                         return !m_runtime.executorBatchActive();
@@ -1812,23 +1813,25 @@ private:
                         std::scoped_lock presentationLock(m_mutex);
                         updatePresentation();
                     },
-                    [&](const auto &event) {
-                        backendFaulted = backendFaulted
-                            || std::holds_alternative<ngc::BackendFault>(event);
-                        observeBackendEvent(event);
-                    },
                     [&](const auto &command, const auto &chunk,
                         const auto &presentation,
                         const ngc::ExecutionMarkerId activationMarker) {
-                        observeCommand(command, chunk, presentation, activationMarker);
-                    },
-                    [&](const auto &status) {
-                        m_snapshot.statusMessages.push_back(status);
-                        if (status.kind == ngc::InterpreterStatusKind::Alert) {
-                            m_snapshot.operatorAlert = status.text;
-                        }
+                        prepareSyntheticInput(
+                            command, chunk, presentation, activationMarker);
                     });
                 lock.lock();
+                for (const auto &event : serviceResult.effects.backendEvents) {
+                    backendFaulted = backendFaulted
+                        || std::holds_alternative<ngc::BackendFault>(event);
+                    observeBackendEvent(event);
+                }
+                for (auto &status : serviceResult.effects.statusMessages) {
+                    if (status.kind == ngc::InterpreterStatusKind::Alert) {
+                        m_snapshot.operatorAlert = status.text;
+                    }
+                    m_snapshot.statusMessages.push_back(std::move(status));
+                }
+                const auto &operation = serviceResult.update;
                 m_snapshot.programOperation =
                     m_machineSession.programExecution().presentation();
                 if (operation.state == ngc::ProgramOperationState::Error) {

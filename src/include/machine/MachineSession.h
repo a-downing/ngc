@@ -63,6 +63,16 @@ namespace ngc {
         std::optional<std::string> error;
     };
 
+    struct ProgramOperationEffects {
+        std::vector<ExecutionEvent> backendEvents;
+        std::vector<InterpreterStatusMessage> statusMessages;
+    };
+
+    struct ProgramOperationServiceResult {
+        ProgramOperationUpdate update;
+        ProgramOperationEffects effects;
+    };
+
     enum class ExecutionEpochOutcome {
         Abandoned,
         Completed,
@@ -264,30 +274,32 @@ namespace ngc {
         [[nodiscard]] bool applyProgramPresentationUpdate();
         void completeProgramPresentation();
 
-        template<typename BackendWorkAllowed, typename WithPresentationLock, typename ObserveEvent,
-                 typename ObserveCommand, typename ObserveStatus>
-        ProgramOperationUpdate serviceProgramOperation(
+        template<typename BackendWorkAllowed, typename WithPresentationLock,
+                 typename PrepareCommand>
+        ProgramOperationServiceResult serviceProgramOperation(
             const ExecutionSnapshot &snapshot, const bool shutdownRequested,
             const std::size_t pumpLimit, BackendWorkAllowed &&backendWorkAllowed,
             WithPresentationLock &&withPresentationLock,
-            ObserveEvent &&observeEvent, ObserveCommand &&observeCommand,
-            ObserveStatus &&observeStatus) {
+            PrepareCommand &&prepareCommand) {
+            ProgramOperationServiceResult result;
             m_programExecution.service(snapshot, shutdownRequested);
-            auto update = programOperationUpdate();
+            result.update = programOperationUpdate();
+            auto &update = result.update;
             if (update.state == ProgramOperationState::Paused
                 || update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Completed
                 || update.state == ProgramOperationState::Error) {
-                return update;
+                return result;
             }
             if (!backendWorkAllowed()) {
                 update.workDeferred = true;
 
-                return update;
+                return result;
             }
 
             m_driver.serviceBackend([&](const ExecutionEvent &event) {
                 m_programExecution.observeBackendEvent(event);
+                result.effects.backendEvents.push_back(event);
                 withPresentationLock([&] {
                     if (const auto *accepted = std::get_if<ChunkAccepted>(&event)) {
                         m_presentationTracker.observeChunkAccepted(*accepted);
@@ -297,7 +309,6 @@ namespace ngc {
                     } else if (const auto *retired = std::get_if<ChunkRetired>(&event)) {
                         m_presentationTracker.observeChunkRetired(*retired);
                     }
-                    observeEvent(event);
                 });
             });
             withPresentationLock([&] {
@@ -309,12 +320,12 @@ namespace ngc {
                 || update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Completed
                 || update.state == ProgramOperationState::Error) {
-                return update;
+                return result;
             }
             if (!backendWorkAllowed()) {
                 update.workDeferred = true;
 
-                return update;
+                return result;
             }
             for (std::size_t fill = 0; fill < pumpLimit; ++fill) {
                 if (!backendWorkAllowed()) {
@@ -326,8 +337,8 @@ namespace ngc {
                         const TrajectoryPlanningMetadata &,
                         const TrajectoryCommandPresentation &presentation,
                         const ExecutionMarkerId activationMarker) {
+                        prepareCommand(command, item, presentation, activationMarker);
                         withPresentationLock([&] {
-                            observeCommand(command, item, presentation, activationMarker);
                             m_presentationTracker.observeCommand(
                                 command, item, presentation, activationMarker);
                         });
@@ -338,9 +349,7 @@ namespace ngc {
                         });
                     },
                     [&](const InterpreterStatusMessage &status) {
-                        withPresentationLock([&] {
-                            observeStatus(status);
-                        });
+                        result.effects.statusMessages.push_back(status);
                     });
                 withPresentationLock([&] {
                     (void)applyProgramPresentationUpdate();
@@ -357,11 +366,13 @@ namespace ngc {
             }
 
             m_programExecution.observeDriverState();
-            auto finalUpdate = programOperationUpdate();
-            finalUpdate.pumped = update.pumped;
-            finalUpdate.workDeferred = update.workDeferred;
+            const auto pumped = update.pumped;
+            const auto workDeferred = update.workDeferred;
+            update = programOperationUpdate();
+            update.pumped = pumped;
+            update.workDeferred = workDeferred;
 
-            return finalUpdate;
+            return result;
         }
 
         template<typename Self> auto &interpreter(this Self &&self) {

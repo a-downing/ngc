@@ -932,11 +932,9 @@ final_move_together = true
             [](auto &&updatePresentation) {
                 updatePresentation();
             },
-            [](const auto &) {},
-            [](const auto &, const auto &, const auto &, const auto) {},
-            [](const auto &) {});
-        require(deferred.state == ngc::ProgramOperationState::Running
-                    && deferred.workDeferred && deferred.pumped == 0,
+            [](const auto &, const auto &, const auto &, const auto) {});
+        require(deferred.update.state == ngc::ProgramOperationState::Running
+                    && deferred.update.workDeferred && deferred.update.pumped == 0,
                 "session program servicing should defer backend work at its runtime boundary");
         require(session.coordinator().commands().tryPush(ngc::Stop {}),
                 "the active session should accept a queued program Stop");
@@ -948,12 +946,10 @@ final_move_together = true
             [](auto &&updatePresentation) {
                 updatePresentation();
             },
-            [](const auto &) {},
-            [](const auto &, const auto &, const auto &, const auto) {},
-            [](const auto &) {});
-        require(operation.state == ngc::ProgramOperationState::StopComplete
-                    && operation.stoppedPosition
-                    && operation.stoppedPosition->x == 0.25,
+            [](const auto &, const auto &, const auto &, const auto) {});
+        require(operation.update.state == ngc::ProgramOperationState::StopComplete
+                    && operation.update.stoppedPosition
+                    && operation.update.stoppedPosition->x == 0.25,
                 "session-owned program servicing should complete Stop from a stationary backend");
         require(session.coordinator().activity() == ngc::MachineActivity::Mdi,
                 "MachineSession should expose the active MDI operation");

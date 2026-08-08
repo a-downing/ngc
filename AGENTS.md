@@ -340,8 +340,12 @@ state. The program
 controller owns queued Feed Hold, Resume, and Stop translation plus backend
 acknowledgement and held-state transitions; `MachineSession` routes timed
 backend events and presentation-aware bounded driver pumping through one
-backend-neutral program operation service step and reports normalized running,
-held, stopped, completed, or failed outcomes. It admits and dispatches queued
+backend-neutral program operation service step and returns both normalized
+running, held, stopped, completed, or failed outcomes and owned host-publication
+effects. `MachineSessionHost` applies those backend events and interpreter
+status messages to its shared snapshot only while holding the host mutex;
+session-owned presentation updates use the explicit presentation-lock callback.
+It admits and dispatches queued
 program, MDI, homing, and
 jogging starts, validates their activity ownership, and releases Program/MDI
 activity when the execution epoch finishes. `MachineSessionManager` owns
