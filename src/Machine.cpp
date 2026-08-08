@@ -43,6 +43,18 @@ namespace ngc {
 
         std::optional<PendingProbe> m_pendingProbe;
 
+        void resetProgramState() {
+            m_memory.resetProgramStorage();
+            m_pos = {};
+            m_workOffset = {};
+            m_toolOffset = {};
+            m_pendingProbe.reset();
+            m_state = GCodeState::makeDefault();
+            const auto num = static_cast<int>(m_memory.read(Var::COORDSYS));
+            m_state.affectState(coordsys(num));
+            m_workOffset = offset(*m_state.modeCoordSys);
+        }
+
     public:
         explicit Impl(Unit unit) {
             m_unit = unit;
@@ -51,16 +63,13 @@ namespace ngc {
         }
 
         void beginProgramRun() {
-            m_memory.resetProgramStorage();
-            m_pos = {};
-            m_workOffset = {};
-            m_toolOffset = {};
+            resetProgramState();
             m_physicalToolNumber = 0;
-            m_pendingProbe.reset();
-            m_state = GCodeState::makeDefault();
-            const auto num = static_cast<int>(m_memory.read(Var::COORDSYS));
-            m_state.affectState(coordsys(num));
-            m_workOffset = offset(*m_state.modeCoordSys);
+        }
+
+        void resetAfterProgramAbort(const position_t &position) {
+            resetProgramState();
+            synchronizePosition(position);
         }
 
         void synchronizePosition(const position_t &position) {
@@ -900,6 +909,9 @@ namespace ngc {
     Machine &Machine::operator=(Machine &&) noexcept = default;
 
     void Machine::beginProgramRun() { m_impl->beginProgramRun(); }
+    void Machine::resetAfterProgramAbort(const position_t &position) {
+        m_impl->resetAfterProgramAbort(position);
+    }
     void Machine::synchronizePosition(const position_t &position) {
         m_impl->synchronizePosition(position);
     }

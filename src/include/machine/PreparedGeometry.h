@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -39,6 +40,20 @@ namespace ngc {
         std::vector<std::string> modalGCodes;
         std::vector<BlockExecution> activeBlocks;
     };
+
+    inline TrajectoryCommandPresentation captureMachinePresentation(
+            const Machine &machine, std::vector<BlockExecution> activeBlocks = {}) {
+        return {
+            .tool = machine.toolGeometry(),
+            .activeToolOffset = machine.toolOffset(),
+            .workCoordinateSystem = WorkCoordinateSystem {
+                std::string(name(*machine.state().modeCoordSys)),
+                machine.workOffset(),
+            },
+            .modalGCodes = machine.activeModalGCodes(),
+            .activeBlocks = std::move(activeBlocks),
+        };
+    }
 
     inline bool sameProtectedTrajectoryPresentation(
             const TrajectoryCommandPresentation &left,

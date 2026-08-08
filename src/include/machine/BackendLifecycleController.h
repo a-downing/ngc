@@ -16,20 +16,20 @@ namespace ngc {
 
         [[nodiscard]] std::expected<void, std::string> startAndEnable(EpochId epoch);
         [[nodiscard]] std::expected<void, std::string> disableAndStop();
-        [[nodiscard]] std::expected<void, std::string> resetFaultAndStop();
-        [[nodiscard]] std::expected<void, std::string> resetEmergencyStopAndStop(
+        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
+        resetFaultAndStop();
+        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
+        resetEmergencyStopAndStop(
             std::optional<EmergencyStopSource> sourceToRelease);
-        [[nodiscard]] std::optional<ExecutionSnapshot> latestSnapshot() const noexcept {
-            return m_latestSnapshot;
-        }
 
     private:
         [[nodiscard]] std::optional<ExecutionSnapshot> waitForDemand(
             DemandGeneration generation, ExecutorDemandMode mode,
             BackendState state);
-        [[nodiscard]] std::expected<void, std::string> waitForFaultReset(
+        [[nodiscard]] std::expected<ExecutionSnapshot, std::string> waitForFaultReset(
             RequestId request);
-        [[nodiscard]] std::expected<void, std::string> disableAndStopAfterReset();
+        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
+        disableAndStopAfterReset();
         void stopAfterFailure() noexcept;
 
         static constexpr auto CONVERGENCE_TIMEOUT =
@@ -38,7 +38,6 @@ namespace ngc {
         BackendRuntime &m_runtime;
         MotionBackend &m_backend;
         ExecutorDemandController &m_demand;
-        std::optional<ExecutionSnapshot> m_latestSnapshot;
         RequestId m_nextRequest = 1;
     };
 }

@@ -4792,6 +4792,35 @@ G1 F60 X2
         requireNear(move->to().x, 10.0, "second run must apply the retained G54 offset");
     }
 
+    void testProgramAbortResetPreservesPhysicalTool() {
+        ngc::Machine machine(UNIT);
+        ngc::ToolTable tools;
+        tools.set(2, {.number = 2, .x = 0.0, .y = 0.0, .z = 2.0,
+                      .a = 0.0, .b = 0.0, .c = 0.0, .diameter = 0.25,
+                      .comment = "recovery tool"});
+        machine.toolTable() = tools;
+        machine.prepareToolChange(2);
+        static_cast<void>(execute(machine, "G55\nG43 H2\nG91\n"));
+
+        const ngc::position_t recoveredPosition {
+            1.0, 2.0, 3.0, 4.0, 5.0, 6.0,
+        };
+        machine.resetAfterProgramAbort(recoveredPosition);
+        const auto checkpoint = machine.checkpoint();
+
+        require(checkpoint.physicalToolNumber == 2,
+                "program-abort reset must retain the physically mounted tool");
+        require((checkpoint.position - recoveredPosition).length() <= 1e-12,
+                "program-abort reset must use the recovered backend position");
+        require(machine.toolOffset().length() <= 1e-12,
+                "program-abort reset must clear tool compensation");
+        require(machine.state().modeToolOffset == ngc::GCTLen::G49
+                    && machine.state().modeDistance == ngc::GCDist::G90,
+                "program-abort reset must restore transient modal defaults");
+        require(machine.state().modeCoordSys == ngc::GCCoord::G55,
+                "program-abort reset must retain the persistent active WCS");
+    }
+
     void testLinearUnitConversion() {
         struct Case {
             ngc::Machine::Unit machineUnit;
@@ -9251,6 +9280,7 @@ int main() {
         testArcCenterDistanceModes();
         testIncrementalMove();
         testBeginProgramRunResetsRuntimeState();
+        testProgramAbortResetPreservesPhysicalTool();
         testLinearUnitConversion();
         testToolLengthCompensation();
         testG10L11CalibratesToolAgainstG593();

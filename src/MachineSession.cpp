@@ -236,10 +236,11 @@ namespace ngc {
             return std::unexpected(
                 "the faulted operation has not finished shutting down");
         }
-        if (auto reset = m_backendLifecycle.resetFaultAndStop(); !reset) {
-            return reset;
+        const auto recovered = m_backendLifecycle.resetFaultAndStop();
+        if (!recovered) {
+            return std::unexpected(recovered.error());
         }
-        if (auto reset = resetInterpreterAfterBackendRecovery(); !reset) {
+        if (auto reset = resetInterpreterAfterBackendRecovery(*recovered); !reset) {
             return reset;
         }
         if (!m_coordinator.resetFaultToOff()) {
@@ -260,11 +261,12 @@ namespace ngc {
             return std::unexpected(
                 "the faulted operation has not finished shutting down");
         }
-        if (auto reset = m_backendLifecycle.resetEmergencyStopAndStop(
-                sourceToRelease); !reset) {
-            return reset;
+        const auto recovered = m_backendLifecycle.resetEmergencyStopAndStop(
+            sourceToRelease);
+        if (!recovered) {
+            return std::unexpected(recovered.error());
         }
-        if (auto reset = resetInterpreterAfterBackendRecovery(); !reset) {
+        if (auto reset = resetInterpreterAfterBackendRecovery(*recovered); !reset) {
             return reset;
         }
         if (!m_coordinator.resetFaultToOff()) {
@@ -276,19 +278,19 @@ namespace ngc {
     }
 
     std::expected<void, std::string>
-    MachineSession::resetInterpreterAfterBackendRecovery() {
-        const auto backend = m_backendLifecycle.latestSnapshot();
-        if (!backend || backend->state != BackendState::Disabled
-            || backend->faultCode != 0) {
+    MachineSession::resetInterpreterAfterBackendRecovery(
+        const ExecutionSnapshot &backend) {
+        if (backend.state != BackendState::Disabled
+            || backend.faultCode != 0) {
             return std::unexpected(
                 "the recovered backend did not publish a stationary disabled state");
         }
 
         try {
-            m_interpreter.machine().beginProgramRun();
-            m_interpreter.machine().synchronizePosition(
-                backend->commanded.position);
-            m_presentationTracker.reset();
+            m_interpreter.machine().resetAfterProgramAbort(
+                backend.commanded.position);
+            m_presentationTracker.reset(captureMachinePresentation(
+                m_interpreter.machine()));
         } catch (const std::exception &error) {
             return std::unexpected(
                 std::format("failed to reset interpreter recovery state: {}",

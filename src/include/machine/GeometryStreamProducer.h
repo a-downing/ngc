@@ -289,15 +289,8 @@ namespace ngc {
         }
 
         TrajectoryCommandPresentation capturePresentation() const {
-            TrajectoryCommandPresentation presentation;
-            presentation.tool = m_session.machine().toolGeometry();
-            presentation.activeToolOffset = m_session.machine().toolOffset();
-            presentation.workCoordinateSystem = WorkCoordinateSystem {
-                std::string(name(*m_session.machine().state().modeCoordSys)),
-                m_session.machine().workOffset() };
-            presentation.modalGCodes = m_session.machine().activeModalGCodes();
-            presentation.activeBlocks = m_activeBlocks;
-            return presentation;
+            return captureMachinePresentation(
+                m_session.machine(), m_activeBlocks);
         }
 
         PreparedCommandRecord makeRecord(MachineCommand command) {

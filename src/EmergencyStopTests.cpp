@@ -110,6 +110,11 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             snapshot = manager.snapshot();
         }
+        require(snapshot.status != ngc::SimulationStatus::Error
+                    && snapshot.machinePosition.z <= -0.1,
+                snapshot.error.empty()
+                    ? "homing-after-reset fixture did not begin motion"
+                    : snapshot.error);
         require(manager.emergencyStop(),
                 "homing-after-reset fixture emergency stop was rejected");
         auto reset = manager.resetEmergencyStop();
@@ -149,11 +154,13 @@ namespace {
                 "adaptive-origin fixture could not power Simulation on");
         manager.setTickMultiplier(1000);
         constexpr std::string_view source =
+            "sub _tool_change[#tool] { return 1 }\n"
             "G10 L2 P1 Z-3\n"
             "G53 G0 Z0\n"
+            "T2 M6\n"
             "G43 H2 Z0\n"
             "G1 F60 Z-1\n"
-            "G1 F1 Z-2\n";
+            "G1 F0.1 Z-2\n";
         require(manager.start(authority,
                               {{std::string(source), "adaptive-origin.ngc"}},
                               tools, true),
@@ -166,9 +173,12 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             snapshot = manager.snapshot();
         }
-        require(snapshot.status != ngc::SimulationStatus::Error,
-                snapshot.error.empty() ? "adaptive-origin fixture failed"
-                                        : snapshot.error);
+        require(snapshot.status != ngc::SimulationStatus::Error
+                    && snapshot.hasActiveMotion
+                    && snapshot.machinePosition.z <= -0.2,
+                snapshot.error.empty()
+                    ? "adaptive-origin fixture did not reach interrupted motion"
+                    : snapshot.error);
         require(manager.emergencyStop(),
                 "adaptive-origin fixture emergency stop was rejected");
         auto reset = manager.resetEmergencyStop();
@@ -177,6 +187,11 @@ namespace {
             reset = manager.resetEmergencyStop();
         }
         require(reset.has_value(), reset ? "" : reset.error());
+        snapshot = manager.snapshot();
+        require(snapshot.activePresentation.tool.number == 2,
+                "emergency-stop recovery forgot the mounted tool");
+        require(snapshot.activePresentation.activeToolOffset.z == 0.0,
+                "emergency-stop recovery retained interrupted tool compensation");
         require(manager.powerOn(authority),
                 "adaptive-origin fixture could not power back on");
         require(manager.start(
@@ -191,9 +206,10 @@ namespace {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             snapshot = manager.snapshot();
         }
-        require(snapshot.status != ngc::SimulationStatus::Error,
-                snapshot.error.empty() ? "adaptive-origin restart failed"
-                                        : snapshot.error);
+        require(snapshot.status == ngc::SimulationStatus::Completed,
+                snapshot.error.empty()
+                    ? "adaptive-origin restart did not complete"
+                    : snapshot.error);
         manager.join();
     }
 }

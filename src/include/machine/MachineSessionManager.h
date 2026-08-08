@@ -1460,17 +1460,8 @@ private:
     }
 
     ngc::TrajectoryCommandPresentation sessionPresentation() const {
-        return {
-            .tool = m_machineSession.interpreter().machine().toolGeometry(),
-            .activeToolOffset = m_machineSession.interpreter().machine().toolOffset(),
-            .workCoordinateSystem = ngc::WorkCoordinateSystem {
-                std::string(ngc::name(
-                    *m_machineSession.interpreter().machine().state().modeCoordSys)),
-                m_machineSession.interpreter().machine().workOffset(),
-            },
-            .modalGCodes = m_machineSession.interpreter().machine().activeModalGCodes(),
-            .activeBlocks = {},
-        };
+        return ngc::captureMachinePresentation(
+            m_machineSession.interpreter().machine());
     }
 
     void clearActiveTool() {

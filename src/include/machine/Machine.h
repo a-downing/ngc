@@ -52,6 +52,7 @@ namespace ngc {
         Machine &operator=(Machine &&) noexcept;
 
         void beginProgramRun();
+        void resetAfterProgramAbort(const position_t &position);
         void synchronizePosition(const position_t &position);
         const position_t &workOffset() const;
         void setActiveWorkOffset(Axis axis, double value);

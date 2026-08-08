@@ -63,7 +63,7 @@ namespace ngc {
         return {};
     }
 
-    std::expected<void, std::string>
+    std::expected<ExecutionSnapshot, std::string>
     BackendLifecycleController::resetFaultAndStop() {
         m_backend.discardPendingOutput();
         if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
@@ -78,8 +78,9 @@ namespace ngc {
             return std::unexpected(
                 "motion backend rejected fault reset");
         }
-        if (auto reset = waitForFaultReset(request); !reset) {
-            return reset;
+        const auto recovered = waitForFaultReset(request);
+        if (!recovered) {
+            return std::unexpected(recovered.error());
         }
 
         try {
@@ -89,10 +90,10 @@ namespace ngc {
                 "motion backend failed to stop after fault reset");
         }
 
-        return {};
+        return *recovered;
     }
 
-    std::expected<void, std::string>
+    std::expected<ExecutionSnapshot, std::string>
     BackendLifecycleController::resetEmergencyStopAndStop(
         const std::optional<EmergencyStopSource> sourceToRelease) {
         const auto deadline = std::chrono::steady_clock::now()
@@ -139,15 +140,16 @@ namespace ngc {
         return disableAndStopAfterReset();
     }
 
-    std::expected<void, std::string>
+    std::expected<ExecutionSnapshot, std::string>
     BackendLifecycleController::disableAndStopAfterReset() {
         if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
             return std::unexpected(
                 "motion backend rejected post-reset disabled demand");
         }
-        if (!waitForDemand(
-                m_demand.lastGeneration(), ExecutorDemandMode::Disabled,
-                BackendState::Disabled)) {
+        const auto recovered = waitForDemand(
+            m_demand.lastGeneration(), ExecutorDemandMode::Disabled,
+            BackendState::Disabled);
+        if (!recovered) {
             return std::unexpected(
                 "motion backend did not reach disabled after fault reset");
         }
@@ -159,7 +161,7 @@ namespace ngc {
                 "motion backend failed to stop after fault reset");
         }
 
-        return {};
+        return *recovered;
     }
 
     std::optional<ExecutionSnapshot> BackendLifecycleController::waitForDemand(
@@ -173,7 +175,6 @@ namespace ngc {
             std::optional<ExecutionSnapshot> latest;
             while (m_backend.tryTakeSnapshot(snapshot)) {
                 latest = snapshot;
-                m_latestSnapshot = snapshot;
             }
             if (latest
                 && latest->acknowledgedDemandGeneration >= generation
@@ -192,12 +193,12 @@ namespace ngc {
         return std::nullopt;
     }
 
-    std::expected<void, std::string>
+    std::expected<ExecutionSnapshot, std::string>
     BackendLifecycleController::waitForFaultReset(const RequestId request) {
         const auto deadline = std::chrono::steady_clock::now()
             + CONVERGENCE_TIMEOUT;
         auto requestAcknowledged = false;
-        auto disabled = false;
+        std::optional<ExecutionSnapshot> disabled;
         do {
             m_runtime.serviceImmediate();
             ExecutionEvent event;
@@ -214,17 +215,20 @@ namespace ngc {
             }
             ExecutionSnapshot snapshot;
             while (m_backend.tryTakeSnapshot(snapshot)) {
-                m_latestSnapshot = snapshot;
-                disabled = snapshot.state == BackendState::Disabled
+                if (snapshot.state == BackendState::Disabled
                     && snapshot.faultCode == 0
                     && snapshot.acknowledgedDemandGeneration
                         >= m_demand.lastGeneration()
                     && snapshot.demandedMode
                         == ExecutorDemandMode::Disabled
-                    && snapshot.demandAccepted;
+                    && snapshot.demandAccepted) {
+                    disabled = snapshot;
+                } else {
+                    disabled.reset();
+                }
             }
             if (requestAcknowledged && disabled) {
-                return {};
+                return *disabled;
             }
             m_runtime.waitForServiceMotion();
         } while (std::chrono::steady_clock::now() < deadline);

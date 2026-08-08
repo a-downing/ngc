@@ -94,14 +94,14 @@ session. Reset first establishes persistent disabled demand, submits an
 acknowledged ordered fault-reset transaction, stops the runtime, and leaves the
 session Off; out-of-band emergency-stop reset converges through the same
 disabled finalization. Successful fault and emergency-stop recovery also resets
-the interpreter's transient modal state while synchronizing its canonical
-position from the recovered stationary backend snapshot; backend coordinates
-are never replaced with frontend state. Stationary coordinate transactions and
-token-matched jog updates and stops remain acknowledged ordered controls.
-Exactly one NRT
-thread at a time owns publication, demand publication, and transactional
-control submission; ownership can transfer only after the prior owner has
-quiesced. Emergency stop remains out of band.
+the interpreter's transient modal state while retaining the physically mounted
+tool and synchronizing its canonical position from the exact recovered
+stationary backend snapshot returned by lifecycle convergence; backend
+coordinates are never replaced with frontend state. Stationary coordinate
+transactions and token-matched jog updates and stops remain acknowledged
+ordered controls. Exactly one NRT thread at a time owns publication, demand
+publication, and transactional control submission; ownership can transfer
+only after the prior owner has quiesced. Emergency stop remains out of band.
 Scheduled output events activate exactly once before their indexed normal
 execution span. Feed hold retains the event cursor, Resume does not replay
 applied events, and
