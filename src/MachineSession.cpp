@@ -120,7 +120,8 @@ namespace ngc {
             return false;
         }
         if (activity == MachineActivity::Idle || activity == MachineActivity::Faulted
-            || activity == MachineActivity::Stopping) {
+            || activity == MachineActivity::Stopping
+            || activity == MachineActivity::Unavailable) {
             return false;
         }
 
@@ -139,8 +140,18 @@ namespace ngc {
     }
 
     void ExecutionCoordinator::fault() noexcept {
+        if (m_powerState.load() == MachinePowerState::Unavailable) {
+            return;
+        }
+
         m_powerState.store(MachinePowerState::Faulted);
         m_activity.store(MachineActivity::Faulted);
+    }
+
+    void ExecutionCoordinator::unavailable() noexcept {
+        m_commands.clear();
+        m_powerState.store(MachinePowerState::Unavailable);
+        m_activity.store(MachineActivity::Unavailable);
     }
 
     bool ExecutionCoordinator::resetFaultToOff() noexcept {
@@ -191,7 +202,7 @@ namespace ngc {
         }
 
         if (!m_backendLifecycle.startAndEnable(m_nextEpoch)) {
-            m_coordinator.fault();
+            m_coordinator.unavailable();
 
             return false;
         }
@@ -213,7 +224,7 @@ namespace ngc {
         }
 
         if (!m_backendLifecycle.disableAndStop()) {
-            m_coordinator.fault();
+            m_coordinator.unavailable();
 
             return false;
         }
@@ -226,6 +237,10 @@ namespace ngc {
     void MachineSession::fault() noexcept {
         m_coordinator.commands().clear();
         m_coordinator.fault();
+    }
+
+    void MachineSession::unavailable() noexcept {
+        m_coordinator.unavailable();
     }
 
     std::expected<void, std::string> MachineSession::resetBackendFault() {
@@ -821,6 +836,9 @@ namespace ngc {
             .faultSession = [&] {
                 fault();
             },
+            .unavailableSession = [&] {
+                unavailable();
+            },
             .observe = [&](const HomingObservation &observation) {
                 std::scoped_lock lock(m_serviceObservationMutex);
                 m_homingObservation = observation;
@@ -834,7 +852,9 @@ namespace ngc {
                 m_interpreter.machine().synchronizePosition(
                     observation->machinePosition);
             }
-            m_coordinator.fault();
+            if (m_coordinator.powerState() != MachinePowerState::Unavailable) {
+                m_coordinator.fault();
+            }
 
             return homing;
         }
@@ -916,6 +936,9 @@ namespace ngc {
             },
             .faultSession = [&] {
                 fault();
+            },
+            .unavailableSession = [&] {
+                unavailable();
             },
             .observe = [&](const JoggingObservation &observation) {
                 std::scoped_lock lock(m_serviceObservationMutex);

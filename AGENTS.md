@@ -89,11 +89,16 @@ session, program, homing, and jogging code cannot construct or replay raw
 lifecycle demand. `BackendLifecycleController` owns runtime start/stop,
 power-demand convergence, and backend-fault reset for each session. Power On
 succeeds only after the backend acknowledges the requested idle demand and
-reaches its non-faulted held state. A timed-program backend fault faults the
-session. Reset first establishes persistent disabled demand, submits an
+reaches its non-faulted held state. A timed-program backend fault from a live
+executor faults the session. Reset first establishes persistent disabled demand, submits an
 acknowledged ordered fault-reset transaction, stops the runtime, and leaves the
 session Off; out-of-band emergency-stop reset converges through the same
-disabled finalization. Successful fault and emergency-stop recovery also resets
+disabled finalization. External executor process loss and any startup or
+power-off failure whose safe backend state cannot be verified instead place the
+session in terminal Unavailable state. Unavailable is not resettable or
+powerable within that session; it requires application/session reconstruction,
+and it must never be relabeled Off or Faulted. Successful live fault and
+emergency-stop recovery also resets
 the interpreter's transient modal state while retaining the physically mounted
 tool and synchronizing its canonical position from the exact recovered
 stationary backend snapshot returned by lifecycle convergence; backend

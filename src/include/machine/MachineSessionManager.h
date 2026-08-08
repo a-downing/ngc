@@ -340,6 +340,16 @@ class MachineSessionHost {
         m_snapshot.error.clear();
     }
 
+    void publishUnavailableSnapshot(const std::string_view error) {
+        m_snapshot.powerState = ngc::MachinePowerState::Unavailable;
+        m_snapshot.machineActivity = ngc::MachineActivity::Unavailable;
+        m_snapshot.status = ngc::SimulationStatus::Error;
+        m_snapshot.activity = ngc::SimulationActivity::Idle;
+        m_snapshot.programOperation = ngc::ProgramOperationPresentation::Failed;
+        m_snapshot.hasActiveMotion = false;
+        m_snapshot.error = error;
+    }
+
 public:
     explicit MachineSessionHost(const ngc::Machine::Unit unit = ngc::Machine::Unit::Inch,
                               const ngc::TrajectoryLimits limits = {},
@@ -491,7 +501,8 @@ public:
     bool emergencyStop() {
         std::scoped_lock lock(m_mutex);
         const auto state = m_machineSession.coordinator().powerState();
-        if (state == ngc::MachinePowerState::Off) {
+        if (state == ngc::MachinePowerState::Off
+            || state == ngc::MachinePowerState::Unavailable) {
             return false;
         }
 
@@ -995,6 +1006,8 @@ public:
         }
         if (result.powerState == ngc::MachinePowerState::Stopping) {
             result.machineActivity = ngc::MachineActivity::Stopping;
+        } else if (result.powerState == ngc::MachinePowerState::Unavailable) {
+            result.machineActivity = ngc::MachineActivity::Unavailable;
         } else if (result.powerState == ngc::MachinePowerState::Faulted
                    || result.status == ngc::SimulationStatus::Error) {
             result.machineActivity = ngc::MachineActivity::Faulted;
@@ -1234,11 +1247,14 @@ public:
                     == ngc::MachinePowerState::Faulted) {
                 m_runtime.stop();
                 (void)m_machineSession.coordinator().resetFaultToOff();
+            } else if (m_machineSession.coordinator().powerState()
+                    == ngc::MachinePowerState::Unavailable) {
+                m_runtime.stop();
             } else {
                 (void)m_machineSession.powerOff();
             }
             m_snapshot.powerState = m_machineSession.coordinator().powerState();
-            m_snapshot.machineActivity = ngc::MachineActivity::Idle;
+            m_snapshot.machineActivity = m_machineSession.coordinator().activity();
             m_cv.notify_all();
         }
     }
@@ -1386,6 +1402,24 @@ private:
                 m_snapshot.trajectoryBackendVelocity = 0.0;
                 m_snapshot.trajectoryBackendAcceleration = 0.0;
                 m_snapshot.hasActiveMotion = false;
+            }
+        }
+    }
+
+    void observeIdleBackendEvents() {
+        ngc::ExecutionEvent event;
+        while (m_runtime.endpoint().tryTakeEvent(event)) {
+            if (std::holds_alternative<ngc::BackendUnavailable>(event)) {
+                m_machineSession.unavailable();
+                publishUnavailableSnapshot(
+                    "Machine executor process was lost; restart is required");
+            } else if (const auto *fault = std::get_if<ngc::BackendFault>(&event)) {
+                m_machineSession.fault();
+                m_snapshot.powerState = ngc::MachinePowerState::Faulted;
+                m_snapshot.machineActivity = ngc::MachineActivity::Faulted;
+                m_snapshot.status = ngc::SimulationStatus::Error;
+                m_snapshot.error = "motion backend fault "
+                    + std::to_string(fault->code);
             }
         }
     }
@@ -1621,6 +1655,7 @@ private:
             }
             if (!m_pendingPowerOperation
                 && m_machineSession.coordinator().commands().empty()) {
+                observeIdleBackendEvents();
                 continue;
             }
             if (m_pendingPowerOperation) {
@@ -1637,9 +1672,15 @@ private:
                 m_powerResultReady = true;
                 if (!succeeded) {
                     m_snapshot.status = ngc::SimulationStatus::Error;
-                    m_snapshot.error = operation == PowerOperation::On
-                        ? "Simulation session failed to power on"
-                        : "Simulation session failed to power off";
+                    if (m_machineSession.coordinator().powerState()
+                            == ngc::MachinePowerState::Unavailable) {
+                        publishUnavailableSnapshot(
+                            "Executor availability could not be verified; restart is required");
+                    } else {
+                        m_snapshot.error = operation == PowerOperation::On
+                            ? "Session failed to power on"
+                            : "Session failed to power off";
+                    }
                 }
                 m_cv.notify_all();
                 continue;
@@ -1783,6 +1824,7 @@ private:
                 }
                 auto backendFaulted = backendObservation.state
                     == ngc::BackendState::Faulted;
+                auto backendUnavailable = false;
                 const auto joining = m_join;
                 const auto backendWorkAllowed = !m_runtime.executorBatchActive();
                 struct NrtRefillGuard {
@@ -1823,6 +1865,8 @@ private:
                 for (const auto &event : serviceResult.effects.backendEvents) {
                     backendFaulted = backendFaulted
                         || std::holds_alternative<ngc::BackendFault>(event);
+                    backendUnavailable = backendUnavailable
+                        || std::holds_alternative<ngc::BackendUnavailable>(event);
                     observeBackendEvent(event);
                 }
                 for (auto &status : serviceResult.effects.statusMessages) {
@@ -1835,7 +1879,9 @@ private:
                 m_snapshot.programOperation =
                     m_machineSession.programExecution().presentation();
                 if (operation.state == ngc::ProgramOperationState::Error) {
-                    if (backendFaulted) {
+                    if (backendUnavailable) {
+                        m_machineSession.unavailable();
+                    } else if (backendFaulted) {
                         m_machineSession.fault();
                     }
                     m_snapshot.activity = ngc::SimulationActivity::Idle;
@@ -1843,6 +1889,10 @@ private:
                         ngc::ProgramOperationPresentation::Failed;
                     m_snapshot.error = operation.error.value_or(
                         "machine-session program execution failed");
+                    if (backendUnavailable) {
+                        publishUnavailableSnapshot(
+                            "Machine executor process was lost; restart is required");
+                    }
                     m_running = false;
                     m_programRunning = false;
                 }

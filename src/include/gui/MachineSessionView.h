@@ -191,6 +191,7 @@ namespace ngc::gui {
             case MachinePowerState::On: return "On";
             case MachinePowerState::Stopping: return "Stopping";
             case MachinePowerState::Faulted: return "Faulted";
+            case MachinePowerState::Unavailable: return "Unavailable";
         }
 
         return "Unknown";
@@ -206,6 +207,7 @@ namespace ngc::gui {
             case MachineActivity::Holding: return "Holding";
             case MachineActivity::Stopping: return "Stopping";
             case MachineActivity::Faulted: return "Faulted";
+            case MachineActivity::Unavailable: return "Unavailable";
         }
 
         return "Unknown";
@@ -324,6 +326,9 @@ namespace ngc::gui {
     inline std::string_view unavailableMotionReason(
             const SimulationSnapshot &snapshot) noexcept {
         if (snapshot.powerState != MachinePowerState::On) {
+            if (snapshot.powerState == MachinePowerState::Unavailable) {
+                return "The Machine executor is unavailable; restart is required.";
+            }
             return "The Simulation session is not powered on.";
         }
         if (snapshot.machineActivity == MachineActivity::Faulted
@@ -354,6 +359,8 @@ namespace ngc::gui {
                 return "The Simulation session is stopping.";
             case MachineActivity::Faulted:
                 return "The Simulation session is faulted.";
+            case MachineActivity::Unavailable:
+                return "The executor is unavailable; restart is required.";
             case MachineActivity::Idle:
                 return "The Simulation session is completing a queued operation.";
         }

@@ -390,6 +390,8 @@ namespace ngc {
                     (void)releaseSynchronizationIfHeld();
                 } else if(const auto *fault = std::get_if<BackendFault>(&event)) {
                     fail("motion backend fault " + std::to_string(fault->code));
+                } else if (std::holds_alternative<BackendUnavailable>(event)) {
+                    fail("motion backend became unavailable");
                 } else if(const auto *rejected = std::get_if<ChunkRejected>(&event)) {
                     if(rejected->epoch == m_epoch)
                         fail("motion backend rejected chunk " + std::to_string(rejected->chunk));

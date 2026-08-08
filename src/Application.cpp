@@ -2165,9 +2165,12 @@ public:
         const auto powerOn = simulation.powerState == ngc::MachinePowerState::Off;
         const auto backendFaulted = simulation.powerState
             == ngc::MachinePowerState::Faulted;
+        const auto backendUnavailable = simulation.powerState
+            == ngc::MachinePowerState::Unavailable;
         const auto powerAvailable = emergencyStopLatched || backendFaulted
             || controls.canPowerOn || controls.canPowerOff;
         const auto powerLabel = emergencyStopLatched || backendFaulted ? "Reset"
+            : backendUnavailable ? "Unavailable"
             : powerOn ? "On"
             : simulation.powerState == ngc::MachinePowerState::Starting ? "Starting..."
             : simulation.powerState == ngc::MachinePowerState::Stopping ? "Stopping..."
@@ -2214,6 +2217,9 @@ public:
                 true, emergencyStopLatched
                     ? "Clear every E-stop source, then press Reset."
                     : "Press Reset to clear the backend fault and return Off.");
+        } else if (backendUnavailable) {
+            unavailableTooltip(
+                true, "The executor process is unavailable. Restart the application before operating the machine.");
         } else {
             unavailableTooltip(!powerAvailable,
                 "Stop the active operation before powering off the controlled machine.");
@@ -2813,7 +2819,9 @@ public:
         ImGui::Begin("##status_bar", nullptr, flags);
 
         const auto faulted = simulation.powerState == ngc::MachinePowerState::Faulted
+            || simulation.powerState == ngc::MachinePowerState::Unavailable
             || simulation.machineActivity == ngc::MachineActivity::Faulted
+            || simulation.machineActivity == ngc::MachineActivity::Unavailable
             || simulation.status == ngc::SimulationStatus::Error;
         const auto summary = std::format("SIMULATION | {} | {} | {}",
             ngc::gui::powerStateName(simulation.powerState),

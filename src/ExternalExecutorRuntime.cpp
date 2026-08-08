@@ -15,8 +15,6 @@
 
 namespace ngc {
     namespace {
-        constexpr std::uint32_t IPC_PEER_LOST_FAULT = 0x49504301;
-
         bool emptyIdentity(const IpcIdentity &identity) noexcept {
             return identity.configurationFingerprint == 0
                 && identity.sessionGeneration == 0
@@ -138,7 +136,9 @@ namespace ngc {
                     return true;
                 }
                 if (m_owner.m_peerLossEventPending) {
-                    event = BackendFault{IPC_PEER_LOST_FAULT};
+                    event = BackendUnavailable{
+                        BackendUnavailableReason::PeerLost,
+                    };
                     m_owner.m_peerLossEventPending = false;
 
                     return true;

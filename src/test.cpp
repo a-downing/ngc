@@ -1013,12 +1013,16 @@ final_move_together = true
             UNIT, ngc::InterpretationMode::Simulation, failingRuntime, {});
         require(!failingSession.powerOn()
                     && failingSession.coordinator().powerState()
-                        == ngc::MachinePowerState::Faulted
+                        == ngc::MachinePowerState::Unavailable
                     && failingSession.coordinator().activity()
-                        == ngc::MachineActivity::Faulted,
-                "a runtime start failure should fault the machine session");
+                        == ngc::MachineActivity::Unavailable,
+                "an unverifiable runtime start failure should make the session unavailable");
         require(failingRuntime.startCalls == 1 && failingRuntime.stopCalls == 1,
                 "a runtime start failure should attempt runtime cleanup exactly once");
+        require(!failingSession.resetBackendFault().has_value()
+                    && !failingSession.powerOn()
+                    && !failingSession.powerOff(),
+                "an unavailable session should reject Reset and later power transitions");
     }
 
     void testMachineSessionOwnsControllerDataPersistence() {
@@ -1870,6 +1874,16 @@ final_move_together = true
                     && ngc::gui::powerStateName(snapshot.powerState) == "Stopping",
                 "a stopping session should inhibit competing power and motion commands");
 
+        snapshot.powerState = ngc::MachinePowerState::Unavailable;
+        snapshot.machineActivity = ngc::MachineActivity::Unavailable;
+        controls = ngc::gui::machineSessionControls(snapshot, true);
+        require(!controls.canPowerOn && !controls.canPowerOff && !controls.canStart
+                    && !controls.canHome && !controls.canJog
+                    && ngc::gui::powerStateName(snapshot.powerState) == "Unavailable"
+                    && ngc::gui::machineActivityName(snapshot.machineActivity)
+                        == "Unavailable",
+                "an unavailable session should expose a terminal inhibited state");
+
         snapshot.powerState = ngc::MachinePowerState::On;
         snapshot.machineActivity = ngc::MachineActivity::Idle;
         controls = ngc::gui::machineSessionControls(snapshot, true);
@@ -2376,6 +2390,7 @@ final_move_together = true
                 runtime.stop();
             },
             .faultSession = [] { },
+            .unavailableSession = [] { },
             .observe = {},
         };
         const ngc::position_t startingPosition {
@@ -2472,6 +2487,7 @@ final_move_together = true
                 runtime.stop();
             },
             .faultSession = [] { },
+            .unavailableSession = [] { },
             .observe = {},
         };
 
@@ -2563,6 +2579,7 @@ final_move_together = true
             .faultSession = [&] {
                 sessionFaulted = true;
             },
+            .unavailableSession = [] { },
             .observe = [&](const ngc::JoggingObservation &value) {
                 observation = value;
             },
@@ -2636,6 +2653,7 @@ final_move_together = true
             .faultSession = [&] {
                 sessionFaulted = true;
             },
+            .unavailableSession = [] { },
             .observe = [&](const ngc::HomingObservation &value) {
                 observation = value;
             },
@@ -2690,6 +2708,7 @@ final_move_together = true
                 runtime.stop();
             },
             .faultSession = [] { },
+            .unavailableSession = [] { },
             .observe = {},
         };
         const ngc::position_t startingPosition {

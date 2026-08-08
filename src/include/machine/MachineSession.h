@@ -34,7 +34,7 @@
 namespace ngc {
     using ParameterSnapshot = std::unordered_map<Var, double>;
 
-    enum class MachinePowerState { Off, Starting, On, Stopping, Faulted };
+    enum class MachinePowerState { Off, Starting, On, Stopping, Faulted, Unavailable };
     enum class MachineActivity {
         Idle,
         Program,
@@ -44,6 +44,7 @@ namespace ngc {
         Holding,
         Stopping,
         Faulted,
+        Unavailable,
     };
 
     enum class ProgramOperationState {
@@ -196,6 +197,7 @@ namespace ngc {
         [[nodiscard]] bool beginActivity(MachineActivity activity) noexcept;
         void finishActivity() noexcept;
         void fault() noexcept;
+        void unavailable() noexcept;
         [[nodiscard]] bool resetFaultToOff() noexcept;
 
         [[nodiscard]] MachinePowerState powerState() const noexcept;
@@ -221,6 +223,7 @@ namespace ngc {
         [[nodiscard]] bool powerOn() noexcept;
         [[nodiscard]] bool powerOff() noexcept;
         void fault() noexcept;
+        void unavailable() noexcept;
         [[nodiscard]] std::expected<void, std::string> resetBackendFault();
         [[nodiscard]] std::expected<void, std::string>
         resetEmergencyStop(std::optional<EmergencyStopSource> sourceToRelease);

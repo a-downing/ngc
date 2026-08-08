@@ -105,6 +105,12 @@ namespace ngc {
         reportFault();
     }
 
+    void ServicedMotionOperation::observeUnavailable() {
+        m_terminalObserved = true;
+        m_motionMayBeActive = false;
+        reportUnavailable();
+    }
+
     void ServicedMotionOperation::drainSnapshots() {
         ExecutionSnapshot snapshot;
         while (m_backend.tryTakeSnapshot(snapshot)) {
@@ -180,6 +186,11 @@ namespace ngc {
 
                     return {};
                 }
+                if (std::holds_alternative<BackendUnavailable>(event)) {
+                    observeUnavailable();
+
+                    return {};
+                }
             }
 
             m_servoTicks += m_callbacks.advanceServiceMotionPeriod();
@@ -215,6 +226,13 @@ namespace ngc {
         if (!m_faultReported && m_callbacks.faultSession) {
             m_callbacks.faultSession();
             m_faultReported = true;
+        }
+    }
+
+    void ServicedMotionOperation::reportUnavailable() {
+        if (!m_unavailableReported && m_callbacks.unavailableSession) {
+            m_callbacks.unavailableSession();
+            m_unavailableReported = true;
         }
     }
 }

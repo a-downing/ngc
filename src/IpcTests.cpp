@@ -1151,8 +1151,8 @@ sub _tool_change[#tool_number] {
                 "peer should acknowledge start before exiting");
 
         const auto loss = waitForEvent(runtime);
-        require(std::holds_alternative<ngc::BackendFault>(loss),
-                "peer death should become a bounded backend fault");
+        require(std::holds_alternative<ngc::BackendUnavailable>(loss),
+                "peer death should become bounded backend unavailability");
         require(runtime.endpoint().tryPublish(ngc::PlanChunk{})
                     == ngc::PublishResult::Invalid,
                 "peer death should reject later execution publication");
@@ -1167,6 +1167,73 @@ sub _tool_change[#tool_number] {
                     && !std::get<ngc::RequestCompleted>(refused).succeeded,
                 "an interrupted epoch must not resume after peer restart");
         runtime.stop();
+    }
+
+    void testPeerLossMakesMachineSessionTerminallyUnavailable(
+        const std::filesystem::path &peer) {
+        auto options = configuration(peer);
+        options.peerArguments.insert(
+            options.peerArguments.end(),
+            {"--exit-after-controls", "1"});
+        ngc::ExternalExecutorRuntime runtime(std::move(options));
+        ngc::MachineSession session(
+            ngc::Machine::Unit::Inch,
+            ngc::InterpretationMode::MachineRun,
+            runtime, {});
+        require(session.powerOn(),
+                "Machine session should power on before the peer-loss fixture exits");
+        require(runtime.endpoint().trySubmit(ngc::EnableRequest{91})
+                    == ngc::SubmitResult::Submitted,
+                "peer-loss fixture should accept its exit-triggering control");
+
+        ngc::ExecutionEvent event;
+        const auto deadline = std::chrono::steady_clock::now() + 2s;
+        auto unavailable = false;
+        while (!unavailable && std::chrono::steady_clock::now() < deadline) {
+            if (runtime.endpoint().tryTakeEvent(event)) {
+                unavailable = std::holds_alternative<ngc::BackendUnavailable>(event);
+            } else {
+                std::this_thread::sleep_for(1ms);
+            }
+        }
+        require(unavailable,
+                "external peer loss should publish backend unavailability");
+
+        session.unavailable();
+        require(session.coordinator().powerState()
+                    == ngc::MachinePowerState::Unavailable
+                    && session.coordinator().activity()
+                        == ngc::MachineActivity::Unavailable,
+                "peer loss should place the Machine session in terminal Unavailable state");
+        require(!session.resetBackendFault().has_value(),
+                "Unavailable Machine session must reject live-backend Reset");
+        require(!session.powerOn() && !session.powerOff(),
+                "Unavailable Machine session must reject further power transitions");
+        require(!session.queueProgram(ngc::StartProgram{
+                    .programs = {{"G0 X1\n", "unavailable.ngc"}},
+                }),
+                "Unavailable Machine session must reject motion admission");
+    }
+
+    void testExternalStartupFailureMakesSessionUnavailable() {
+        ngc::ExternalExecutorRuntimeConfiguration options;
+        options.peerExecutable =
+            "/definitely/not/a/real/ngc-executor";
+        options.identity = identity();
+        options.peerExpectedIdentity = identity();
+        options.handshakeTimeout = 100ms;
+        ngc::ExternalExecutorRuntime runtime(std::move(options));
+        ngc::MachineSession session(
+            ngc::Machine::Unit::Inch,
+            ngc::InterpretationMode::MachineRun,
+            runtime, {});
+
+        require(!session.powerOn()
+                    && session.coordinator().powerState()
+                        == ngc::MachinePowerState::Unavailable,
+                "unverifiable external startup failure should be terminally unavailable");
+        require(!session.resetBackendFault().has_value(),
+                "startup unavailability must not enter the live fault-reset protocol");
     }
 }
 
@@ -1202,6 +1269,8 @@ int main(const int argc, char **argv) {
         testExternalRuntimeRejectsInvalidExecutorConfiguration(peer);
         testExternalRuntimeReportsBackpressure(peer);
         testPeerLossAndInterruptedEpochRefusal(peer);
+        testPeerLossMakesMachineSessionTerminallyUnavailable(peer);
+        testExternalStartupFailureMakesSessionUnavailable();
         std::cout << "ngc_ipc_tests passed\n";
 
         return 0;

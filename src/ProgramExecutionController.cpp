@@ -189,6 +189,13 @@ namespace ngc {
             return;
         }
 
+        if (std::holds_alternative<BackendUnavailable>(event)) {
+            m_error = "motion backend became unavailable";
+            m_state = ProgramExecutionState::Error;
+
+            return;
+        }
+
         if (std::holds_alternative<TriggeredMoveCompleted>(event)) {
             if (m_feedHoldInProgress) {
                 m_feedHoldInProgress = false;

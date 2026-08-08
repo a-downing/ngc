@@ -43,6 +43,7 @@ namespace ngc {
         std::function<void()> waitForServiceMotion;
         std::function<void()> stopRuntime;
         std::function<void()> faultSession;
+        std::function<void()> unavailableSession;
         std::function<void(const HomingObservation &)> observe;
     };
 

@@ -63,6 +63,7 @@ namespace ngc {
                 },
                 .stopRuntime = callbacks.stopRuntime,
                 .faultSession = callbacks.faultSession,
+                .unavailableSession = callbacks.unavailableSession,
             });
 
         JointMask allJoints = 0;

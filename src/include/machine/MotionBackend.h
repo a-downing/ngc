@@ -479,10 +479,12 @@ namespace ngc {
     enum class BackendHoldReason : std::uint8_t { StopBranch, FeedHold, ControlledStop };
     struct BackendHeld { EpochId epoch; MotionState state; BackendHoldReason reason; };
     struct BackendFault { std::uint32_t code; };
+    enum class BackendUnavailableReason : std::uint8_t { PeerLost };
+    struct BackendUnavailable { BackendUnavailableReason reason; };
     using ExecutionEvent = std::variant<ChunkAccepted, ChunkRejected, ChunkRetired, BranchSelected,
                                         TriggeredMoveCompleted, TriggeredJointMoveCompleted,
                                         JogStopped, RequestCompleted, ExecutionMarkerReached,
-                                        BackendHeld, BackendFault>;
+                                        BackendHeld, BackendFault, BackendUnavailable>;
     static_assert(std::is_trivially_copyable_v<ExecutionEvent>);
 
     struct ExecutionSnapshot {

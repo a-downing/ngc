@@ -107,6 +107,12 @@ Resolution:
   disabled state.
 - Emergency-stop recovery uses the same disabled-demand finalization, preventing
   a prior persistent Run demand from re-enabling the executor during reset.
+- External executor process loss and unverifiable runtime startup or shutdown
+  are not live executor faults. They transition the session to terminal
+  `Unavailable`, reject Reset and further power or motion commands, and require
+  application/session reconstruction. This preserves the invariant that `Off`
+  is reached only after an executor acknowledges Disabled and avoids pretending
+  that a dead peer supplied a stationary recovery snapshot.
 
 ## Verification
 

@@ -18,6 +18,7 @@ namespace ngc {
         std::function<void(const ExecutionSnapshot &, std::uint64_t)> observeSnapshot;
         std::function<void()> stopRuntime;
         std::function<void()> faultSession;
+        std::function<void()> unavailableSession;
     };
 
     class ServicedMotionOperation {
@@ -64,6 +65,12 @@ namespace ngc {
                         return std::unexpected(
                             "motion backend fault " + std::to_string(fault->code));
                     }
+                    if (std::holds_alternative<BackendUnavailable>(event)) {
+                        observeUnavailable();
+
+                        return std::unexpected(
+                            "motion backend became unavailable");
+                    }
                 }
 
                 m_servoTicks += m_callbacks.advanceServiceMotionPeriod();
@@ -108,12 +115,14 @@ namespace ngc {
     private:
         void observeTerminalSnapshot(const ExecutionSnapshot &snapshot);
         void observeFault(std::uint32_t code);
+        void observeUnavailable();
         void drainSnapshots();
         [[nodiscard]] std::optional<std::string> observedTerminalFailure() const;
         [[nodiscard]] bool stationaryAfterStop() const noexcept;
         [[nodiscard]] std::expected<void, std::string> stopAndQuiesce();
         [[nodiscard]] std::string stopRuntimeFallback(const std::string &error);
         void reportFault();
+        void reportUnavailable();
 
         MotionBackend &m_backend;
         ExecutorDemandController &m_demand;
@@ -126,5 +135,6 @@ namespace ngc {
         bool m_motionMayBeActive = false;
         bool m_terminalObserved = false;
         bool m_faultReported = false;
+        bool m_unavailableReported = false;
     };
 }
