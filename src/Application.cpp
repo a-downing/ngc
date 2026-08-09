@@ -2142,6 +2142,7 @@ public:
         ImGui::SeparatorEx(ImGuiSeparatorFlags_Vertical);
         ImGui::SameLine();
         const auto emergencyStopLatched = managerState.guiEmergencyStopLatched
+            || managerState.pendantEmergencyStopLatched
             || (sessions.simulation
                 && sessions.simulation->emergencyStopLatchedSources != 0)
             || (sessions.machine
@@ -3266,6 +3267,10 @@ public:
                 m_errorMessage = std::format(
                     "VistaCNC P2-S display update failed: {}", failed->error.message);
             for(const auto &intent : m_pendantProfile.consume(event)) {
+                if (const auto *emergencyStop =
+                        std::get_if<ngc::pendant::EmergencyStopSwitchChanged>(&intent)) {
+                    m_simulation.setPendantEmergencyStop(emergencyStop->active);
+                }
                 m_operatorJogController.consume(intent);
                 m_pendantTouchOffController.consume(intent);
             }

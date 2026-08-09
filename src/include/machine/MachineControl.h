@@ -20,5 +20,6 @@ namespace ngc {
         bool simulationAvailable = true;
         bool machineAvailable = false;
         bool guiEmergencyStopLatched = false;
+        bool pendantEmergencyStopLatched = false;
     };
 }

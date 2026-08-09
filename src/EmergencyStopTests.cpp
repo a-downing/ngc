@@ -88,6 +88,63 @@ namespace {
                 "emergency-stop fixture could not power Simulation off");
     }
 
+    void testPendantEmergencyStopUsesSharedLatch() {
+        ngc::MachineSessionManager manager;
+        const auto authority = manager.state().authority;
+        require(manager.powerOn(authority),
+                "pendant emergency-stop fixture could not power Simulation on");
+        manager.setTickMultiplier(1);
+        require(manager.start(
+                    authority, {{"G1 F60 X10\n", "<MDI>"}}, {}, true),
+                "pendant emergency-stop fixture could not start Simulation motion");
+
+        manager.setPendantEmergencyStop(true);
+        const auto pendantSource = ngc::emergencyStopSourceMask(
+            ngc::EmergencyStopSource::Pendant);
+        auto faulted = manager.snapshot();
+        for (auto attempt = 0; attempt < 2'000
+             && ((faulted.emergencyStopActiveSources & pendantSource) == 0
+                 || (faulted.emergencyStopLatchedSources & pendantSource) == 0);
+             ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            faulted = manager.snapshot();
+        }
+        require(faulted.powerState == ngc::MachinePowerState::Faulted
+                    && (faulted.emergencyStopActiveSources & pendantSource) != 0
+                    && (faulted.emergencyStopLatchedSources & pendantSource) != 0,
+                "pendant emergency stop did not fault and latch the Simulation session");
+        require(manager.state().pendantEmergencyStopLatched,
+                "the manager did not retain the pendant emergency-stop latch");
+        require(!manager.resetEmergencyStop(),
+                "Reset cleared an active pendant emergency-stop switch");
+
+        manager.setPendantEmergencyStop(false);
+        require(manager.state().pendantEmergencyStopLatched,
+                "releasing the pendant switch cleared its emergency-stop latch");
+        require(!manager.powerOn(authority),
+                "releasing the pendant switch allowed power on without Reset");
+
+        auto reset = manager.resetEmergencyStop();
+        for (auto attempt = 0; !reset && attempt < 2'000; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            reset = manager.resetEmergencyStop();
+        }
+        require(reset.has_value(), reset ? "" : reset.error());
+        require(manager.powerOn(authority),
+                "Simulation did not power on after pendant emergency-stop Reset");
+        require(manager.powerOff(authority),
+                "pendant emergency-stop fixture could not power Simulation off");
+
+        manager.setPendantEmergencyStop(true);
+        manager.setPendantEmergencyStop(false);
+        require(manager.state().pendantEmergencyStopLatched,
+                "an Off-session pendant press did not latch emergency stop");
+        require(!manager.powerOn(authority),
+                "an Off-session pendant emergency-stop latch allowed power on");
+        require(manager.resetEmergencyStop().has_value(),
+                "an inactive Off-session pendant latch could not be reset");
+    }
+
     void testSimulationEmergencyStopThenHoming() {
         auto configuration = ngc::loadMachineConfiguration("machine.toml");
         require(configuration.has_value(),
@@ -218,6 +275,7 @@ int main() {
     try {
         testSharedLatchAndResetHandshake();
         testSimulationSessionRecoveryRequiresPowerOn();
+        testPendantEmergencyStopUsesSharedLatch();
         testSimulationEmergencyStopThenHoming();
         testSimulationEmergencyStopClearsInterruptedToolCompensation();
     } catch (const std::exception &error) {

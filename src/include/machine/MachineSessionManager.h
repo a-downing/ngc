@@ -498,7 +498,7 @@ public:
         return result;
     }
 
-    bool emergencyStop() {
+    bool emergencyStop(const ngc::EmergencyStopSource source) {
         std::scoped_lock lock(m_mutex);
         const auto state = m_machineSession.coordinator().powerState();
         if (state == ngc::MachinePowerState::Off
@@ -506,19 +506,26 @@ public:
             return false;
         }
 
-        m_runtime.requestEmergencyStop(ngc::EmergencyStopSource::Gui);
+        m_runtime.requestEmergencyStop(source);
         m_machineSession.fault();
         m_snapshot.powerState = ngc::MachinePowerState::Faulted;
         m_snapshot.machineActivity = ngc::MachineActivity::Faulted;
         m_snapshot.status = ngc::SimulationStatus::Error;
-        m_snapshot.error = "GUI emergency stop is latched";
-        m_snapshot.emergencyStopActiveSources |= emergencyStopSourceMask(
-            ngc::EmergencyStopSource::Gui);
-        m_snapshot.emergencyStopLatchedSources |= emergencyStopSourceMask(
-            ngc::EmergencyStopSource::Gui);
+        m_snapshot.error = source == ngc::EmergencyStopSource::Pendant
+            ? "Pendant emergency stop is latched"
+            : "GUI emergency stop is latched";
+        m_snapshot.emergencyStopActiveSources |= emergencyStopSourceMask(source);
+        m_snapshot.emergencyStopLatchedSources |= emergencyStopSourceMask(source);
         m_cv.notify_all();
 
         return true;
+    }
+
+    void releaseEmergencyStop(const ngc::EmergencyStopSource source) {
+        std::scoped_lock lock(m_mutex);
+        m_runtime.releaseEmergencyStop(source);
+        m_snapshot.emergencyStopActiveSources &= ~emergencyStopSourceMask(source);
+        m_cv.notify_all();
     }
 
     std::expected<void, std::string> resetEmergencyStop() {
@@ -2078,6 +2085,8 @@ private:
         .generation = 1,
     };
     bool m_guiEmergencyStopLatched = false;
+    bool m_pendantEmergencyStopActive = false;
+    bool m_pendantEmergencyStopLatched = false;
 
     [[nodiscard]] detail::MachineSessionHost *sessionLocked(
             const MachineControlTarget target) {
@@ -2206,6 +2215,7 @@ public:
             .simulationAvailable = m_simulation != nullptr,
             .machineAvailable = m_machine != nullptr,
             .guiEmergencyStopLatched = m_guiEmergencyStopLatched,
+            .pendantEmergencyStopLatched = m_pendantEmergencyStopLatched,
         };
     }
 
@@ -2282,7 +2292,7 @@ public:
 
     SessionCommandResult powerOn(const MachineControlAuthority authority) {
         std::scoped_lock lock(m_mutex);
-        if (m_guiEmergencyStopLatched) {
+        if (m_guiEmergencyStopLatched || m_pendantEmergencyStopLatched) {
             return {SessionCommandRejection::CommandUnavailable};
         }
         auto *session = controlledSessionLocked(authority);
@@ -2307,17 +2317,43 @@ public:
         std::scoped_lock lock(m_mutex);
         m_guiEmergencyStopLatched = true;
         if (m_simulation) {
-            static_cast<void>(m_simulation->emergencyStop());
+            static_cast<void>(m_simulation->emergencyStop(
+                ngc::EmergencyStopSource::Gui));
         }
         if (m_machine) {
-            static_cast<void>(m_machine->emergencyStop());
+            static_cast<void>(m_machine->emergencyStop(
+                ngc::EmergencyStopSource::Gui));
         }
 
         return true;
     }
 
+    void setPendantEmergencyStop(const bool active) {
+        std::scoped_lock lock(m_mutex);
+        m_pendantEmergencyStopActive = active;
+        if (active) {
+            m_pendantEmergencyStopLatched = true;
+        }
+        for (auto *session : {m_simulation.get(), m_machine.get()}) {
+            if (!session) {
+                continue;
+            }
+            if (active) {
+                static_cast<void>(session->emergencyStop(
+                    ngc::EmergencyStopSource::Pendant));
+            } else {
+                session->releaseEmergencyStop(
+                    ngc::EmergencyStopSource::Pendant);
+            }
+        }
+    }
+
     std::expected<void, std::string> resetEmergencyStop() {
         std::scoped_lock lock(m_mutex);
+        if (m_pendantEmergencyStopActive) {
+            return std::unexpected(
+                "the pendant emergency-stop switch is still active");
+        }
         for (auto *session : {m_simulation.get(), m_machine.get()}) {
             if (!session
                 || session->snapshot().powerState
@@ -2329,6 +2365,7 @@ public:
             }
         }
         m_guiEmergencyStopLatched = false;
+        m_pendantEmergencyStopLatched = false;
 
         return {};
     }
