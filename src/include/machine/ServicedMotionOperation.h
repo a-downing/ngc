@@ -8,6 +8,7 @@
 #include <utility>
 
 #include "machine/ExecutorDemandController.h"
+#include "machine/BackendRuntime.h"
 #include "machine/MotionBackend.h"
 
 namespace ngc {
@@ -16,7 +17,7 @@ namespace ngc {
         std::function<std::uint64_t()> advanceServiceMotionPeriod;
         std::function<void()> waitForServiceMotion;
         std::function<void(const ExecutionSnapshot &, std::uint64_t)> observeSnapshot;
-        std::function<void()> stopRuntime;
+        std::function<BackendStopResult()> stopRuntime;
         std::function<void()> faultSession;
         std::function<void()> unavailableSession;
     };

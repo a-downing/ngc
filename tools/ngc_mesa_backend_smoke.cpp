@@ -272,7 +272,7 @@ namespace {
                 throw std::runtime_error(
                     "external-enable fault retained commanded motion");
             }
-            runtime.stop();
+            static_cast<void>(runtime.stop());
             std::println(
                 "Mesa external-enable loss passed: "
                 "fault=0x{:08X} commanded joint velocity and "
@@ -286,7 +286,7 @@ namespace {
             runtime, ngc::DisableRequest{3}, 3);
         static_cast<void>(waitForState(
             runtime, ngc::BackendState::Disabled));
-        runtime.stop();
+        static_cast<void>(runtime.stop());
 
         std::println(
             "Mesa physical backend zero-motion smoke passed: "

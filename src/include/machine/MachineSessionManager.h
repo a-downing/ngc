@@ -138,8 +138,8 @@ public:
         m_runtime->start();
     }
 
-    void stop() override {
-        m_runtime->stop();
+    [[nodiscard]] ngc::BackendStopResult stop() noexcept override {
+        return m_runtime->stop();
     }
 
     [[nodiscard]] ngc::BackendCapabilities capabilities() const noexcept override {
@@ -1245,11 +1245,11 @@ public:
             m_machineSession.coordinator().finishActivity();
             if (m_machineSession.coordinator().powerState()
                     == ngc::MachinePowerState::Faulted) {
-                m_runtime.stop();
+                static_cast<void>(m_runtime.stop());
                 (void)m_machineSession.coordinator().resetFaultToOff();
             } else if (m_machineSession.coordinator().powerState()
                     == ngc::MachinePowerState::Unavailable) {
-                m_runtime.stop();
+                static_cast<void>(m_runtime.stop());
             } else {
                 (void)m_machineSession.powerOff();
             }

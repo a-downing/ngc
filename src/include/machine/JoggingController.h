@@ -36,7 +36,7 @@ namespace ngc {
         std::function<void()> serviceImmediate;
         std::function<std::uint64_t()> advanceServiceMotionPeriod;
         std::function<void()> waitForServiceMotion;
-        std::function<void()> stopRuntime;
+        std::function<BackendStopResult()> stopRuntime;
         std::function<void()> faultSession;
         std::function<void()> unavailableSession;
         std::function<void(const JoggingObservation &)> observe;

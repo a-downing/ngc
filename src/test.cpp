@@ -100,9 +100,14 @@ namespace {
             started = true;
         }
 
-        void stop() override {
+        ngc::BackendStopResult stop() noexcept override {
             ++stopCalls;
             started = false;
+            m_backend.advance(0.0);
+            auto snapshot = ngc::ExecutionSnapshot{};
+            while (m_backend.tryTakeSnapshot(snapshot)) { }
+
+            return snapshot;
         }
 
         [[nodiscard]] ngc::BackendCapabilities capabilities() const noexcept override {
@@ -146,7 +151,13 @@ namespace {
         }
 
         void start() override { }
-        void stop() override { }
+        ngc::BackendStopResult stop() noexcept override {
+            m_executor.serviceImmediate();
+            auto snapshot = ngc::ExecutionSnapshot{};
+            while (m_executor.tryTakeSnapshot(snapshot)) { }
+
+            return snapshot;
+        }
 
         [[nodiscard]] ngc::BackendCapabilities capabilities() const noexcept override {
             return {};
@@ -248,7 +259,9 @@ namespace {
         void applyOutputs(
             const ngc::ProductionExecutorOutputState &) noexcept override { }
 
-        void establishSafeOutputs() noexcept override { }
+        std::uint32_t establishSafeOutputs() noexcept override {
+            return 0;
+        }
 
         [[nodiscard]] bool prepareTriggeredJointMove(
             const ngc::TriggeredJointMove &move) noexcept override {
@@ -279,8 +292,9 @@ namespace {
         : public ngc::ProductionExecutorIo {
     public:
         explicit ObservingProductionExecutorIo(
-            const std::uint32_t fault = 0) noexcept
-            : m_fault(fault) { }
+            const std::uint32_t fault = 0,
+            const std::uint32_t safeOutputFault = 0) noexcept
+            : m_fault(fault), m_safeOutputFault(safeOutputFault) { }
 
         void sampleDigitalInputs(
             const ngc::ProductionExecutorMotionContext &,
@@ -293,9 +307,11 @@ namespace {
             lastOutputs = outputs;
         }
 
-        void establishSafeOutputs() noexcept override {
+        std::uint32_t establishSafeOutputs() noexcept override {
             lastOutputs = {};
             safeOutputsEstablished = true;
+
+            return m_safeOutputFault;
         }
 
         [[nodiscard]] bool executionReady() const noexcept override {
@@ -307,12 +323,14 @@ namespace {
         }
 
         static constexpr std::uint32_t TEST_FAULT = 0x1234'5678;
+        static constexpr std::uint32_t TEST_SAFE_OUTPUT_FAULT = 0x1234'5679;
         ngc::ProductionExecutorOutputState lastOutputs;
         bool safeOutputsEstablished = false;
         bool readyForExecution = true;
 
     private:
         std::uint32_t m_fault;
+        std::uint32_t m_safeOutputFault;
     };
 #endif
 
@@ -2022,7 +2040,7 @@ final_move_together = true
         require(second.servoTicks > 0,
                 "persistent Simulation scheduler should execute a later epoch");
         runtime.endTimedExecution();
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testInProcessSimulationServiceRequestsSerializeEmergencyStop() {
@@ -2053,7 +2071,7 @@ final_move_together = true
         require(servicedTicks
                     == runtime.servoTicksPerSchedulerPeriod() * 1000,
                 "started Simulation service motion should acknowledge its complete request");
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
 #ifdef __linux__
@@ -2078,7 +2096,7 @@ final_move_together = true
         require(!runtime.restoreStationaryState(stationary),
                 "running production executor runtime should reject state restoration");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
         const auto stoppedTicks = runtime.servoTicks();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         require(!runtime.started() && runtime.servoTicks() == stoppedTicks,
@@ -2127,7 +2145,7 @@ final_move_together = true
                     && executionSamples == timing.sampleCount,
                 "production timing histograms should account for every measured tick");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testHostedExecutorRuntimeReportsIoFault() {
@@ -2156,7 +2174,7 @@ final_move_together = true
                 "faulted executor shutdown should preserve the terminal fault state");
 
         runtime.start();
-        runtime.stop();
+        static_cast<void>(runtime.stop());
         require(observation->safeOutputsEstablished,
                 "faulted runtime stop did not establish safe physical outputs");
     }
@@ -2261,15 +2279,36 @@ final_move_together = true
                 "direct-stop fixture did not enable its executor outputs");
 
         runtime.start();
-        runtime.stop();
+        const auto stopped = runtime.stop();
 
-        while (backend.tryTakeSnapshot(snapshot)) { }
-        require(snapshot.state == ngc::BackendState::Faulted
-                    && snapshot.faultCode
+        require(stopped && stopped->state == ngc::BackendState::Faulted
+                    && stopped->faultCode
                         == ngc::PRODUCTION_EXECUTOR_RUNTIME_STOP_FAULT
                     && observation->safeOutputsEstablished
                     && !observation->lastOutputs.executorEnabled,
                 "direct runtime stop did not become terminal with safe outputs");
+    }
+
+    void testMachineSessionRejectsUnverifiedSafeShutdown() {
+        ngc::HostedExecutorRuntimeConfiguration configuration;
+        auto io = std::make_unique<ObservingProductionExecutorIo>(
+            0, ObservingProductionExecutorIo::TEST_SAFE_OUTPUT_FAULT);
+        const auto *observation = io.get();
+        ngc::HostedExecutorRuntime runtime(configuration, std::move(io));
+        ngc::MachineSession session(
+            UNIT, ngc::InterpretationMode::MachineRun, runtime, {});
+
+        require(session.powerOn(),
+                "safe-shutdown failure fixture did not power on");
+        require(!session.powerOff()
+                    && session.coordinator().powerState()
+                        == ngc::MachinePowerState::Unavailable
+                    && observation->safeOutputsEstablished,
+                "unverified physical safe shutdown was reported as Off");
+        const auto repeated = runtime.stop();
+        require(!repeated && repeated.error().reason
+                    == ngc::BackendStopFailureReason::SafeOutputsUnverified,
+                "repeated runtime stop lost its terminal safe-output failure");
     }
 
     void testProductionExecutorTimingBackpressureDoesNotBlockServo() {
@@ -2304,7 +2343,7 @@ final_move_together = true
         require(observedBackpressure,
                 "production timing should report failed nonblocking publications after recovery");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testFrontendLossDisablesRunningExecutorWithoutPlan() {
@@ -2387,7 +2426,7 @@ final_move_together = true
             },
             .waitForServiceMotion = [] { },
             .stopRuntime = [&] {
-                runtime.stop();
+                return runtime.stop();
             },
             .faultSession = [] { },
             .unavailableSession = [] { },
@@ -2484,7 +2523,7 @@ final_move_together = true
             },
             .waitForServiceMotion = [] { },
             .stopRuntime = [&] {
-                runtime.stop();
+                return runtime.stop();
             },
             .faultSession = [] { },
             .unavailableSession = [] { },
@@ -2574,7 +2613,7 @@ final_move_together = true
             .waitForServiceMotion = [] { },
             .stopRuntime = [&] {
                 runtimeStopped = true;
-                runtime.stop();
+                return runtime.stop();
             },
             .faultSession = [&] {
                 sessionFaulted = true;
@@ -2648,7 +2687,7 @@ final_move_together = true
             .waitForServiceMotion = [] { },
             .stopRuntime = [&] {
                 runtimeStopped = true;
-                runtime.stop();
+                return runtime.stop();
             },
             .faultSession = [&] {
                 sessionFaulted = true;
@@ -2705,7 +2744,7 @@ final_move_together = true
                 runtime.waitForServiceMotion();
             },
             .stopRuntime = [&] {
-                runtime.stop();
+                return runtime.stop();
             },
             .faultSession = [] { },
             .unavailableSession = [] { },
@@ -9216,6 +9255,7 @@ int main() {
         testHostedExecutorRuntimeReportsIoFault();
         testHostedExecutorRuntimeWaitsForIoExecutionReadiness();
         testHostedExecutorRuntimeMakesDirectStopTerminalAndSafe();
+        testMachineSessionRejectsUnverifiedSafeShutdown();
         testProductionExecutorTimingBackpressureDoesNotBlockServo();
 #endif
         testHomingControllerOwnsBackendNeutralSequence();

@@ -42,7 +42,7 @@ namespace ngc {
         MotionBackend &endpoint() noexcept override;
 
         void start() override;
-        void stop() override;
+        [[nodiscard]] BackendStopResult stop() noexcept override;
         [[nodiscard]] BackendCapabilities capabilities() const noexcept override;
         [[nodiscard]] bool restoreStationaryState(
             const StationaryBackendState &state) noexcept override;
@@ -120,6 +120,7 @@ namespace ngc {
         std::condition_variable m_schedulerCv;
         std::thread m_schedulerThread;
         bool m_started = false;
+        std::optional<BackendStopResult> m_lastStopResult;
         // The scheduler is the sole owner of executor state while started.
         std::optional<ServiceRequest> m_serviceRequest;
         std::uint64_t m_nextServiceRequest = 0;

@@ -426,9 +426,13 @@ namespace ngc::mesa {
         m_pendingOutputs = next;
     }
 
-    void MesaProductionExecutorIo::establishSafeOutputs() noexcept {
+    std::uint32_t MesaProductionExecutorIo::establishSafeOutputs() noexcept {
         applyOutputs({});
-        static_cast<void>(exchangePendingOutputs());
+        if (!exchangePendingOutputs()) {
+            return m_faultCode;
+        }
+
+        return 0;
     }
 
     bool MesaProductionExecutorIo::executionReady() const noexcept {

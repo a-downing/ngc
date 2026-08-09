@@ -21,7 +21,7 @@ namespace ngc {
             ProductionExecutorDigitalInputs &inputs) noexcept override;
         void applyOutputs(
             const ProductionExecutorOutputState &outputs) noexcept override;
-        void establishSafeOutputs() noexcept override;
+        [[nodiscard]] std::uint32_t establishSafeOutputs() noexcept override;
         [[nodiscard]] bool executionReady() const noexcept override;
         [[nodiscard]] std::uint32_t faultCode() const noexcept override;
         [[nodiscard]] ProductionExecutorIoFaultDiagnostic

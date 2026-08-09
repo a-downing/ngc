@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <thread>
 #include <type_traits>
@@ -48,7 +49,7 @@ namespace ngc {
             const ProductionExecutorOutputState &outputs) noexcept = 0;
         // Called after cyclic execution has quiesced. This must complete the
         // hardware-specific safe-output operation before returning.
-        virtual void establishSafeOutputs() noexcept = 0;
+        [[nodiscard]] virtual std::uint32_t establishSafeOutputs() noexcept = 0;
         // A false value retains fixed-period lifecycle and input servicing but
         // prevents execution from activating or advancing.
         [[nodiscard]] virtual bool executionReady() const noexcept {
@@ -100,7 +101,7 @@ namespace ngc {
 
         MotionBackend &endpoint() noexcept override;
         void start() override;
-        void stop() override;
+        [[nodiscard]] BackendStopResult stop() noexcept override;
         [[nodiscard]] BackendCapabilities capabilities() const noexcept override;
         [[nodiscard]] bool restoreStationaryState(
             const StationaryBackendState &state) noexcept override;
@@ -153,6 +154,7 @@ namespace ngc {
         mutable std::mutex m_lifecycleMutex;
         std::condition_variable m_lifecycleCv;
         std::thread m_servoThread;
+        std::optional<BackendStopResult> m_lastStopResult;
         bool m_started = false;
         bool m_startupComplete = false;
         bool m_ioFaultTimingPublished = false;

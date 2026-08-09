@@ -28,7 +28,7 @@ namespace ngc {
 
         MotionBackend &endpoint() noexcept override;
         void start() override;
-        void stop() override;
+        [[nodiscard]] BackendStopResult stop() noexcept override;
         [[nodiscard]] BackendCapabilities capabilities() const noexcept override;
         [[nodiscard]] bool restoreStationaryState(
             const StationaryBackendState &state) noexcept override;

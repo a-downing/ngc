@@ -45,6 +45,7 @@ namespace {
         std::optional<std::filesystem::path> machineConfiguration;
         std::optional<std::filesystem::path> backendConfiguration;
         bool nonRealtime = false;
+        bool failSafeOutputs = false;
         std::optional<SimulatedUdpConfiguration> simulatedUdp;
     };
 
@@ -72,6 +73,8 @@ namespace {
                 options.ipc.consume = false;
             } else if (option == "--non-realtime") {
                 options.nonRealtime = true;
+            } else if (option == "--fail-safe-outputs") {
+                options.failSafeOutputs = true;
             } else if (option == "--exit-after-controls") {
                 options.ipc.exitAfterControls =
                     ngc::parseUnsignedCommandLineValue(value());
@@ -344,8 +347,9 @@ namespace {
           public ngc::IpcExecutorPolicy {
     public:
         explicit TemporaryTriggeredInputs(
-            const std::optional<SimulatedUdpConfiguration> simulatedUdp =
-                std::nullopt) {
+            const std::optional<SimulatedUdpConfiguration> simulatedUdp = std::nullopt,
+            const bool failSafeOutputs = false)
+            : m_failSafeOutputs(failSafeOutputs) {
             if (simulatedUdp.has_value()) {
                 m_simulatedUdp =
                     std::make_unique<SimulatedUdpExchange>(*simulatedUdp);
@@ -369,7 +373,9 @@ namespace {
 
         void applyOutputs(const ngc::ProductionExecutorOutputState &) noexcept override { }
 
-        void establishSafeOutputs() noexcept override { }
+        std::uint32_t establishSafeOutputs() noexcept override {
+            return m_failSafeOutputs ? 0x4950'4301 : 0;
+        }
 
         std::uint32_t faultCode() const noexcept override {
             return m_faultCode.load(std::memory_order_acquire);
@@ -530,6 +536,7 @@ namespace {
         ngc::ChunkId m_chunk = 0;
         ngc::position_t m_axisTarget{};
         bool m_preparedInputsArmed = false;
+        bool m_failSafeOutputs = false;
         std::unique_ptr<SimulatedUdpExchange> m_simulatedUdp;
         std::atomic<std::uint32_t> m_faultCode{0};
     };
@@ -619,7 +626,8 @@ namespace {
             static_cast<void>(makeRuntime(
                 std::move(loaded.runtime),
                 std::make_unique<TemporaryTriggeredInputs>(
-                    options.simulatedUdp)));
+                    options.simulatedUdp,
+                    options.failSafeOutputs)));
 
             return 0;
         }
@@ -628,7 +636,8 @@ namespace {
             options.ipc, loaded.fingerprint, [&] {
                 auto triggeredInputs =
                     std::make_unique<TemporaryTriggeredInputs>(
-                        options.simulatedUdp);
+                        options.simulatedUdp,
+                        options.failSafeOutputs);
                 auto *policy = triggeredInputs.get();
 
                 return ngc::IpcExecutorPeerRuntime{

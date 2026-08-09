@@ -14,7 +14,7 @@
 
 namespace ngc {
     inline constexpr std::uint64_t IPC_MAGIC = 0x4e47435f49504331ULL;
-    inline constexpr std::uint32_t IPC_ABI_VERSION = 10;
+    inline constexpr std::uint32_t IPC_ABI_VERSION = 11;
     inline constexpr std::size_t IPC_EXECUTION_CAPACITY = 8;
     inline constexpr std::size_t IPC_CONTROL_CAPACITY = 16;
     inline constexpr std::size_t IPC_EVENT_CAPACITY = 64;
@@ -28,6 +28,7 @@ namespace ngc {
         Running,
         StopRequested,
         PeerStopped,
+        PeerStopFailed,
         Rejected,
         PeerLost,
     };
@@ -48,6 +49,19 @@ namespace ngc {
         std::uint64_t sessionGeneration = 0;
         std::uint64_t epochGeneration = 0;
         std::uint64_t authorityGeneration = 0;
+    };
+
+    enum class IpcStopStatus : std::uint32_t {
+        None,
+        Verified,
+        Unverified,
+    };
+
+    struct IpcStopReport {
+        ExecutionSnapshot snapshot{};
+        std::uint32_t failureReason = 0;
+        std::uint32_t faultCode = 0;
+        std::uint32_t status = 0;
     };
 
     template<typename T, std::size_t Capacity>
@@ -75,6 +89,7 @@ namespace ngc {
         std::uint32_t rejection = 0;
         std::uint32_t frontendProcessId = 0;
         std::uint32_t peerProcessId = 0;
+        IpcStopReport stopReport;
         EmergencyStopControlBlock emergencyStop;
         SharedLatestValueMailboxStorage<ExecutorDemand> demand;
         IpcRingStorage<ExecutionItem, IPC_EXECUTION_CAPACITY> executionItems;
@@ -108,6 +123,26 @@ namespace ngc {
     inline void setIpcRejection(IpcSharedRegion &region, const IpcRejection rejection) noexcept {
         std::atomic_ref(region.rejection).store(
             static_cast<std::uint32_t>(rejection), std::memory_order_release);
+    }
+
+    inline void publishIpcStopReport(IpcSharedRegion &region, const IpcStopReport &report) noexcept {
+        region.stopReport.snapshot = report.snapshot;
+        region.stopReport.failureReason = report.failureReason;
+        region.stopReport.faultCode = report.faultCode;
+        std::atomic_ref(region.stopReport.status).store(
+            report.status, std::memory_order_release);
+    }
+
+    inline IpcStopReport ipcStopReport(IpcSharedRegion &region) noexcept {
+        const auto status = std::atomic_ref(region.stopReport.status).load(
+            std::memory_order_acquire);
+
+        return {
+            .snapshot = region.stopReport.snapshot,
+            .failureReason = region.stopReport.failureReason,
+            .faultCode = region.stopReport.faultCode,
+            .status = status,
+        };
     }
 
     template<typename T, std::size_t Capacity>

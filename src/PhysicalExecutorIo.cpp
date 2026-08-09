@@ -53,13 +53,18 @@ namespace ngc {
         }
     }
 
-    void PhysicalExecutorIo::establishSafeOutputs() noexcept {
-        m_motion->establishSafeOutputs();
+    std::uint32_t PhysicalExecutorIo::establishSafeOutputs() noexcept {
+        const auto motionFault = m_motion->establishSafeOutputs();
+        auto spindleFault = std::uint32_t{0};
         if (m_spindle) {
             m_spindle->establishSafeStop();
-            static_cast<void>(m_spindle->waitForSafeStop());
+            if (!m_spindle->waitForSafeStop()) {
+                spindleFault = m_spindle->faultCode();
+            }
             m_lastSpindle.reset();
         }
+
+        return motionFault != 0 ? motionFault : spindleFault;
     }
 
     bool PhysicalExecutorIo::executionReady() const noexcept {

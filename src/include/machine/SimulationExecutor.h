@@ -32,6 +32,7 @@ namespace ngc {
         SubmitResult trySubmit(const ControlRequest &request) noexcept override;
         bool tryTakeEvent(ExecutionEvent &event) noexcept override;
         bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override;
+        [[nodiscard]] ExecutionSnapshot currentSnapshot() const noexcept;
 
         void restoreStationaryState(
             const StationaryBackendState &state) noexcept;

@@ -53,7 +53,12 @@ namespace ngc {
                 return std::unexpected(
                     "motion backend did not acknowledge power off");
             }
-            m_runtime.stop();
+            const auto stopped = m_runtime.stop();
+            if (!stopped || stopped->state != BackendState::Disabled
+                || stopped->faultCode != 0) {
+                return std::unexpected(
+                    "motion backend safe shutdown could not be verified");
+            }
         } catch (...) {
             stopAfterFailure();
 
@@ -63,37 +68,44 @@ namespace ngc {
         return {};
     }
 
-    std::expected<ExecutionSnapshot, std::string>
+    std::expected<ExecutionSnapshot, BackendRecoveryFailure>
     BackendLifecycleController::resetFaultAndStop() {
         m_backend.discardPendingOutput();
         if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
-            return std::unexpected(
-                "motion backend rejected fault-reset demand");
+            return std::unexpected(BackendRecoveryFailure{
+                "motion backend rejected fault-reset demand",
+            });
         }
         m_runtime.serviceImmediate();
 
         const auto request = m_nextRequest++;
         if (m_backend.trySubmit(FaultResetRequest{request})
                 != SubmitResult::Submitted) {
-            return std::unexpected(
-                "motion backend rejected fault reset");
+            return std::unexpected(BackendRecoveryFailure{
+                "motion backend rejected fault reset",
+            });
         }
         const auto recovered = waitForFaultReset(request);
         if (!recovered) {
-            return std::unexpected(recovered.error());
+            return std::unexpected(BackendRecoveryFailure{
+                recovered.error(),
+            });
         }
 
-        try {
-            m_runtime.stop();
-        } catch (...) {
+        const auto stopped = m_runtime.stop();
+        if (!stopped || stopped->state != BackendState::Disabled
+            || stopped->faultCode != 0) {
             return std::unexpected(
-                "motion backend failed to stop after fault reset");
+                BackendRecoveryFailure{
+                    "motion backend safe shutdown could not be verified after fault reset",
+                    true,
+                });
         }
 
-        return *recovered;
+        return *stopped;
     }
 
-    std::expected<ExecutionSnapshot, std::string>
+    std::expected<ExecutionSnapshot, BackendRecoveryFailure>
     BackendLifecycleController::resetEmergencyStopAndStop(
         const std::optional<EmergencyStopSource> sourceToRelease) {
         const auto deadline = std::chrono::steady_clock::now()
@@ -108,15 +120,17 @@ namespace ngc {
                 m_runtime.waitForServiceMotion();
             }
             if ((status.latchedSources & source) == 0) {
-                return std::unexpected(
-                    "the executor did not acknowledge the emergency stop");
+                return std::unexpected(BackendRecoveryFailure{
+                    "the executor did not acknowledge the emergency stop",
+                });
             }
             m_runtime.releaseEmergencyStop(*sourceToRelease);
         }
 
         if (!m_demand.request(0, ExecutorDemandMode::Disabled)) {
-            return std::unexpected(
-                "motion backend rejected emergency-stop reset demand");
+            return std::unexpected(BackendRecoveryFailure{
+                "motion backend rejected emergency-stop reset demand",
+            });
         }
         const auto disabledGeneration = m_demand.lastGeneration();
         const auto resetGeneration = m_runtime.requestEmergencyStopReset();
@@ -129,35 +143,42 @@ namespace ngc {
         }
         if (resetGeneration == 0
             || status.acknowledgedResetGeneration != resetGeneration) {
-            return std::unexpected(
-                "the executor did not acknowledge emergency-stop reset");
+            return std::unexpected(BackendRecoveryFailure{
+                "the executor did not acknowledge emergency-stop reset",
+            });
         }
         if (status.resetResult
                 == EmergencyStopResetResult::BlockedByActiveSource) {
-            return std::unexpected(
-                "an emergency-stop source is still active");
+            return std::unexpected(BackendRecoveryFailure{
+                "an emergency-stop source is still active",
+            });
         }
         if (status.resetResult != EmergencyStopResetResult::Cleared) {
-            return std::unexpected(
-                "the executor did not clear its emergency-stop latch");
+            return std::unexpected(BackendRecoveryFailure{
+                "the executor did not clear its emergency-stop latch",
+            });
         }
 
         const auto recovered = waitForDemand(
             disabledGeneration, ExecutorDemandMode::Disabled,
             BackendState::Disabled);
         if (!recovered) {
-            return std::unexpected(
-                "motion backend did not reach disabled after emergency-stop reset");
+            return std::unexpected(BackendRecoveryFailure{
+                "motion backend did not reach disabled after emergency-stop reset",
+            });
         }
 
-        try {
-            m_runtime.stop();
-        } catch (...) {
+        const auto stopped = m_runtime.stop();
+        if (!stopped || stopped->state != BackendState::Disabled
+            || stopped->faultCode != 0) {
             return std::unexpected(
-                "motion backend failed to stop after emergency-stop reset");
+                BackendRecoveryFailure{
+                    "motion backend safe shutdown could not be verified after emergency-stop reset",
+                    true,
+                });
         }
 
-        return *recovered;
+        return *stopped;
     }
 
     std::optional<ExecutionSnapshot> BackendLifecycleController::waitForDemand(
@@ -234,8 +255,6 @@ namespace ngc {
     }
 
     void BackendLifecycleController::stopAfterFailure() noexcept {
-        try {
-            m_runtime.stop();
-        } catch (...) { }
+        static_cast<void>(m_runtime.stop());
     }
 }

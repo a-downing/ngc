@@ -253,7 +253,11 @@ namespace ngc {
         }
         const auto recovered = m_backendLifecycle.resetFaultAndStop();
         if (!recovered) {
-            return std::unexpected(recovered.error());
+            if (recovered.error().unavailable) {
+                m_coordinator.unavailable();
+            }
+
+            return std::unexpected(recovered.error().message);
         }
         if (auto reset = resetInterpreterAfterBackendRecovery(*recovered); !reset) {
             return reset;
@@ -279,7 +283,11 @@ namespace ngc {
         const auto recovered = m_backendLifecycle.resetEmergencyStopAndStop(
             sourceToRelease);
         if (!recovered) {
-            return std::unexpected(recovered.error());
+            if (recovered.error().unavailable) {
+                m_coordinator.unavailable();
+            }
+
+            return std::unexpected(recovered.error().message);
         }
         if (auto reset = resetInterpreterAfterBackendRecovery(*recovered); !reset) {
             return reset;
@@ -831,7 +839,7 @@ namespace ngc {
                 m_runtime.waitForServiceMotion();
             },
             .stopRuntime = [&] {
-                m_runtime.stop();
+                return m_runtime.stop();
             },
             .faultSession = [&] {
                 fault();
@@ -932,7 +940,7 @@ namespace ngc {
                 m_runtime.waitForServiceMotion();
             },
             .stopRuntime = [&] {
-                m_runtime.stop();
+                return m_runtime.stop();
             },
             .faultSession = [&] {
                 fault();

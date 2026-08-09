@@ -9,6 +9,27 @@
 #include "IpcPlatform.h"
 
 namespace ngc {
+    namespace {
+        void publishStopResult(IpcSharedRegion &region, const BackendStopResult &result) noexcept {
+            if (result) {
+                publishIpcStopReport(region, {
+                    .snapshot = *result,
+                    .status = static_cast<std::uint32_t>(IpcStopStatus::Verified),
+                });
+                setIpcConnectionState(region, IpcConnectionState::PeerStopped);
+
+                return;
+            }
+
+            publishIpcStopReport(region, {
+                .failureReason = static_cast<std::uint32_t>(result.error().reason),
+                .faultCode = result.error().faultCode,
+                .status = static_cast<std::uint32_t>(IpcStopStatus::Unverified),
+            });
+            setIpcConnectionState(region, IpcConnectionState::PeerStopFailed);
+        }
+    }
+
     std::uint64_t parseUnsignedCommandLineValue(
         const std::string_view value) {
         std::size_t consumed = 0;
@@ -99,7 +120,7 @@ namespace ngc {
         const auto stopAfterFrontendLoss = [&] {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
             static_cast<void>(stopExecutorSafely(runtime));
-            runtime.stop();
+            static_cast<void>(runtime.stop());
 
             return 3;
         };
@@ -116,8 +137,7 @@ namespace ngc {
             std::this_thread::yield();
         }
         if (ipcConnectionState(region) != IpcConnectionState::Running) {
-            runtime.stop();
-            setIpcConnectionState(region, IpcConnectionState::PeerStopped);
+            publishStopResult(region, runtime.stop());
 
             return 0;
         }
@@ -128,8 +148,7 @@ namespace ngc {
         for (;;) {
             if (ipcConnectionState(region) == IpcConnectionState::StopRequested) {
                 static_cast<void>(stopExecutorSafely(runtime));
-                runtime.stop();
-                setIpcConnectionState(region, IpcConnectionState::PeerStopped);
+                publishStopResult(region, runtime.stop());
 
                 return 0;
             }

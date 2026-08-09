@@ -1750,7 +1750,7 @@ namespace {
         response = transport.response(46);
         putCyclicConfirmation(response, 36, 2, 2);
 
-        (*adapter)->establishSafeOutputs();
+        static_cast<void>((*adapter)->establishSafeOutputs());
 
         const auto request = transport.request();
         const auto stepRates = findRequestWrite(request, 0x2000);
@@ -2030,7 +2030,7 @@ namespace {
         response = transport.response(50);
         putCyclicConfirmation(response, 40, 5, 5);
 
-        (*adapter)->establishSafeOutputs();
+        static_cast<void>((*adapter)->establishSafeOutputs());
 
         require(
             std::ranges::all_of(

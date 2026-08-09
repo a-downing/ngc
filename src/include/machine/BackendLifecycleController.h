@@ -9,6 +9,11 @@
 #include "machine/ExecutorDemandController.h"
 
 namespace ngc {
+    struct BackendRecoveryFailure {
+        std::string message;
+        bool unavailable = false;
+    };
+
     class BackendLifecycleController {
     public:
         BackendLifecycleController(BackendRuntime &runtime,
@@ -16,9 +21,9 @@ namespace ngc {
 
         [[nodiscard]] std::expected<void, std::string> startAndEnable(EpochId epoch);
         [[nodiscard]] std::expected<void, std::string> disableAndStop();
-        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
+        [[nodiscard]] std::expected<ExecutionSnapshot, BackendRecoveryFailure>
         resetFaultAndStop();
-        [[nodiscard]] std::expected<ExecutionSnapshot, std::string>
+        [[nodiscard]] std::expected<ExecutionSnapshot, BackendRecoveryFailure>
         resetEmergencyStopAndStop(
             std::optional<EmergencyStopSource> sourceToRelease);
 

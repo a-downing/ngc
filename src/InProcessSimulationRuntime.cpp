@@ -157,6 +157,10 @@ namespace ngc {
             return m_core.tryTakeSnapshot(snapshot);
         }
 
+        ExecutionSnapshot currentSnapshot() const noexcept {
+            return m_core.currentSnapshot();
+        }
+
         void restoreStationaryState(
             const StationaryBackendState &state) noexcept {
             m_core.restoreStationaryState(
@@ -500,6 +504,10 @@ namespace ngc {
         return m_impl->tryTakeSnapshot(snapshot);
     }
 
+    ExecutionSnapshot SimulationExecutor::currentSnapshot() const noexcept {
+        return m_impl->currentSnapshot();
+    }
+
     void SimulationExecutor::restoreStationaryState(
         const StationaryBackendState &state) noexcept {
         m_impl->restoreStationaryState(state);
@@ -584,7 +592,7 @@ namespace ngc {
                               / configuration.simulation.servoPeriod)))) { }
 
     InProcessSimulationRuntime::~InProcessSimulationRuntime() {
-        stop();
+        static_cast<void>(stop());
     }
 
     MotionBackend &InProcessSimulationRuntime::endpoint() noexcept {
@@ -647,17 +655,19 @@ namespace ngc {
             return;
         }
 
+        m_lastStopResult.reset();
         m_stopping.store(false, std::memory_order_release);
         m_pacingError.store(0, std::memory_order_release);
         m_schedulerThread = std::thread(&InProcessSimulationRuntime::runScheduler, this);
         m_started = true;
     }
 
-    void InProcessSimulationRuntime::stop() {
+    BackendStopResult InProcessSimulationRuntime::stop() noexcept {
         {
             std::scoped_lock lock(m_schedulerMutex);
             if (!m_started) {
-                return;
+                return m_lastStopResult.value_or(
+                    BackendStopResult{m_executor->currentSnapshot()});
             }
             m_stopping.store(true, std::memory_order_release);
             m_timedExecutionActive.store(false, std::memory_order_release);
@@ -672,6 +682,10 @@ namespace ngc {
         m_started = false;
         discardServiceRequests();
         m_executorBatchActive.store(false, std::memory_order_release);
+
+        m_lastStopResult = m_executor->currentSnapshot();
+
+        return *m_lastStopResult;
     }
 
     bool InProcessSimulationRuntime::beginTimedExecution() {

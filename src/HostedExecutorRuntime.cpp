@@ -23,7 +23,9 @@ namespace ngc {
             void applyOutputs(
                 const ProductionExecutorOutputState &) noexcept override { }
 
-            void establishSafeOutputs() noexcept override { }
+            std::uint32_t establishSafeOutputs() noexcept override {
+                return 0;
+            }
         };
 
         std::size_t histogramBucket(const std::uint64_t nanoseconds) noexcept {
@@ -100,7 +102,7 @@ namespace ngc {
               std::move(io)) { }
 
     HostedExecutorRuntime::~HostedExecutorRuntime() {
-        stop();
+        static_cast<void>(stop());
     }
 
     MotionBackend &HostedExecutorRuntime::endpoint() noexcept {
@@ -142,6 +144,8 @@ namespace ngc {
             return;
         }
 
+        m_lastStopResult.reset();
+
         if (m_realtime.realtimeEnabled) {
             excludeCpuFromCurrentThread(
                 m_realtime.realtimeCpu);
@@ -180,20 +184,24 @@ namespace ngc {
         }
     }
 
-    void HostedExecutorRuntime::stop() {
+    BackendStopResult HostedExecutorRuntime::stop() noexcept {
         {
             std::scoped_lock lock(m_lifecycleMutex);
             if (!m_started) {
-                return;
+                return m_lastStopResult.value_or(
+                    BackendStopResult{m_core->currentSnapshot()});
             }
             m_stopping.store(true, std::memory_order_release);
         }
-        m_servoThread.join();
+        if (m_servoThread.joinable()) {
+            m_servoThread.join();
+        }
 
         const auto executorWasEnabled =
             m_core->outputState().executorEnabled;
-        m_io->establishSafeOutputs();
-        const auto ioFault = m_io->faultCode();
+        const auto safeOutputFault = m_io->establishSafeOutputs();
+        const auto ioFault = safeOutputFault != 0
+            ? safeOutputFault : m_io->faultCode();
         if (executorWasEnabled || ioFault != 0) {
             m_core->latchEmergencyStop(
                 ioFault != 0
@@ -204,6 +212,19 @@ namespace ngc {
         std::scoped_lock lock(m_lifecycleMutex);
         m_started = false;
         m_stopping.store(false, std::memory_order_release);
+
+        if (safeOutputFault != 0) {
+            m_lastStopResult = std::unexpected(BackendStopFailure{
+                BackendStopFailureReason::SafeOutputsUnverified,
+                safeOutputFault,
+            });
+
+            return *m_lastStopResult;
+        }
+
+        m_lastStopResult = m_core->currentSnapshot();
+
+        return *m_lastStopResult;
     }
 
     BackendCapabilities HostedExecutorRuntime::capabilities() const noexcept {

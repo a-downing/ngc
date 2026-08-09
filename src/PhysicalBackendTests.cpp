@@ -141,8 +141,10 @@ namespace {
                 std::memory_order_release);
         }
 
-        void establishSafeOutputs() noexcept override {
+        std::uint32_t establishSafeOutputs() noexcept override {
             lastEnabled.store(false, std::memory_order_release);
+
+            return 0;
         }
 
         [[nodiscard]] bool executionReady() const noexcept override {
@@ -392,7 +394,7 @@ namespace {
                     std::memory_order_acquire) == 1,
                 "unchanged spindle state was republished");
 
-            io.establishSafeOutputs();
+            static_cast<void>(io.establishSafeOutputs());
             require(
                 observation->stops.load(
                         std::memory_order_acquire) != 0
@@ -657,7 +659,7 @@ namespace {
             },
             "safe-stop failure fixture did not start its spindle");
 
-        io.establishSafeOutputs();
+        static_cast<void>(io.establishSafeOutputs());
 
         require(
             io.faultCode() == ngc::SPINDLE_SAFE_STOP_FAULT,

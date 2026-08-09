@@ -167,7 +167,7 @@ namespace ngc {
         }
 
         ~Impl() {
-            stop();
+            static_cast<void>(stop());
         }
 
         void start() {
@@ -176,6 +176,7 @@ namespace ngc {
                 return;
             }
             closeConnection();
+            m_lastStopResult.reset();
 
             m_sharedMemory = ipc_detail::SharedMemory::create(
                 ipc_detail::uniqueSharedMemoryName(), sizeof(IpcSharedRegion));
@@ -218,17 +219,22 @@ namespace ngc {
             }
         }
 
-        void stop() noexcept {
+        BackendStopResult stop() noexcept {
             if (m_region == nullptr) {
                 closeConnection();
-                return;
+
+                return m_lastStopResult.value_or(
+                    BackendStopResult{ExecutionSnapshot{}});
             }
 
+            auto result = BackendStopResult{std::unexpected(BackendStopFailure{
+                BackendStopFailureReason::PeerLost,
+            })};
             refreshPeerState();
             if (m_process.running()) {
-                const auto state = ipcConnectionState(*m_region);
-                if (state == IpcConnectionState::Running
-                    || state == IpcConnectionState::PeerReady) {
+                const auto initialState = ipcConnectionState(*m_region);
+                if (initialState == IpcConnectionState::Running
+                    || initialState == IpcConnectionState::PeerReady) {
                     setIpcConnectionState(
                         *m_region, IpcConnectionState::StopRequested);
                 }
@@ -237,8 +243,9 @@ namespace ngc {
                     + m_configuration.shutdownTimeout;
                 while (m_process.running()
                        && std::chrono::steady_clock::now() < deadline) {
-                    if (ipcConnectionState(*m_region)
-                        == IpcConnectionState::PeerStopped) {
+                    const auto state = ipcConnectionState(*m_region);
+                    if (state == IpcConnectionState::PeerStopped
+                        || state == IpcConnectionState::PeerStopFailed) {
                         break;
                     }
                     std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -250,7 +257,26 @@ namespace ngc {
                 }
             }
 
+            const auto state = ipcConnectionState(*m_region);
+            const auto report = ipcStopReport(*m_region);
+            if (state == IpcConnectionState::PeerStopped
+                && report.status
+                    == static_cast<std::uint32_t>(IpcStopStatus::Verified)) {
+                result = report.snapshot;
+            } else if (state == IpcConnectionState::PeerStopFailed
+                       && report.status == static_cast<std::uint32_t>(
+                           IpcStopStatus::Unverified)) {
+                result = std::unexpected(BackendStopFailure{
+                    static_cast<BackendStopFailureReason>(report.failureReason),
+                    report.faultCode,
+                });
+            }
+
             closeConnection();
+
+            m_lastStopResult = result;
+
+            return result;
         }
 
         void serviceImmediate() noexcept {
@@ -341,6 +367,7 @@ namespace ngc {
 
             const auto state = ipcConnectionState(*m_region);
             if (state != IpcConnectionState::PeerStopped
+                && state != IpcConnectionState::PeerStopFailed
                 && state != IpcConnectionState::Rejected
                 && state != IpcConnectionState::PeerLost) {
                 setIpcConnectionState(*m_region, IpcConnectionState::PeerLost);
@@ -379,6 +406,7 @@ namespace ngc {
         EpochId m_interruptedEpoch = 0;
         std::optional<ExecutionEvent> m_localEvent;
         bool m_peerLossEventPending = false;
+        std::optional<BackendStopResult> m_lastStopResult;
     };
 
     ExternalExecutorRuntime::ExternalExecutorRuntime(
@@ -395,8 +423,8 @@ namespace ngc {
         m_impl->start();
     }
 
-    void ExternalExecutorRuntime::stop() {
-        m_impl->stop();
+    BackendStopResult ExternalExecutorRuntime::stop() noexcept {
+        return m_impl->stop();
     }
 
     BackendCapabilities ExternalExecutorRuntime::capabilities() const noexcept {

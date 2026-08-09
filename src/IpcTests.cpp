@@ -425,12 +425,17 @@ namespace {
         require(faulted.faultCode == ngc::PLAN_UNDERRUN_FAULT,
                 "IPC underrun should latch its fault in the backend snapshot");
 
-        runtime.stop();
-        runtime.stop();
+        const auto stopped = runtime.stop();
+        const auto repeated = runtime.stop();
+        require(stopped && repeated
+                    && stopped->state == ngc::BackendState::Faulted
+                    && repeated->faultCode == ngc::PLAN_UNDERRUN_FAULT,
+                "external runtime did not retain its checked terminal stop result");
         require(!runtime.connected(), "stopped external runtime should disconnect");
         runtime.start();
         require(runtime.connected(), "external runtime should support a fresh restart");
-        runtime.stop();
+        require(runtime.stop().has_value(),
+                "restarted external runtime did not report verified shutdown");
     }
 
     void testExternalRuntimeSimulatesUdpExchange(
@@ -447,7 +452,25 @@ namespace {
                     && timing.maximumExecutionNanoseconds >= 50'000,
                 "simulated UDP exchange was not included in peer execution timing");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
+    }
+
+    void testExternalRuntimeReportsUnverifiedSafeShutdown(
+        const std::filesystem::path &peer) {
+        auto options = configuration(peer);
+        options.peerArguments.push_back("--fail-safe-outputs");
+        ngc::ExternalExecutorRuntime runtime(std::move(options));
+        runtime.start();
+
+        const auto stopped = runtime.stop();
+        const auto repeated = runtime.stop();
+        require(!stopped && !repeated
+                    && stopped.error().reason
+                        == ngc::BackendStopFailureReason::SafeOutputsUnverified
+                    && stopped.error().faultCode == 0x4950'4301
+                    && repeated.error().reason == stopped.error().reason
+                    && repeated.error().faultCode == stopped.error().faultCode,
+                "external runtime did not preserve an unverified safe-output shutdown result");
     }
 
     void testExternalRuntimeFeedHoldAndResume(
@@ -508,7 +531,7 @@ namespace {
         static_cast<void>(waitForSnapshot(
             runtime, ngc::BackendState::Held));
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testFrontendLossShutdownStopsAndDisables(
@@ -560,7 +583,7 @@ namespace {
                         < 1e-12,
                 "frontend-loss shutdown should finish at rest");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testExternalRuntimeFakesTriggeredJointInput(
@@ -633,7 +656,7 @@ namespace {
                 "temporary IPC joint input should trigger 0.5 units after "
                 "the relative move starts and stop short of its target");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testConfiguredMachineSessionRunsThroughIpcExecutor(
@@ -1132,7 +1155,7 @@ sub _tool_change[#tool_number] {
         require(runtime.endpoint().trySubmit(ngc::EnableRequest{100})
                     == ngc::SubmitResult::Full,
                 "full IPC control ring should report backpressure");
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testPeerLossAndInterruptedEpochRefusal(
@@ -1157,7 +1180,7 @@ sub _tool_change[#tool_number] {
                     == ngc::PublishResult::Invalid,
                 "peer death should reject later execution publication");
 
-        runtime.stop();
+        static_cast<void>(runtime.stop());
         runtime.start();
         require(runtime.endpoint().trySubmit(ngc::ResumeRequest{42, 9})
                     == ngc::SubmitResult::Submitted,
@@ -1166,7 +1189,7 @@ sub _tool_change[#tool_number] {
         require(std::get<ngc::RequestCompleted>(refused).request == 42
                     && !std::get<ngc::RequestCompleted>(refused).succeeded,
                 "an interrupted epoch must not resume after peer restart");
-        runtime.stop();
+        static_cast<void>(runtime.stop());
     }
 
     void testPeerLossMakesMachineSessionTerminallyUnavailable(
@@ -1258,6 +1281,7 @@ int main(const int argc, char **argv) {
         const auto realtime = argc == 3;
         testProtocolLayoutAndBoundedRings();
         testExternalRuntimeExecutesThroughProductionCore(peer);
+        testExternalRuntimeReportsUnverifiedSafeShutdown(peer);
         testExternalRuntimeSimulatesUdpExchange(peer);
         testExternalRuntimeFeedHoldAndResume(peer);
         testFrontendLossShutdownStopsAndDisables(peer);

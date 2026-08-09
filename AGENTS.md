@@ -93,7 +93,12 @@ reaches its non-faulted held state. A timed-program backend fault from a live
 executor faults the session. Reset first establishes persistent disabled demand, submits an
 acknowledged ordered fault-reset transaction, stops the runtime, and leaves the
 session Off; out-of-band emergency-stop reset converges through the same
-disabled finalization. External executor process loss and any startup or
+disabled finalization. `BackendRuntime::stop()` returns one checked terminal
+result containing the final post-shutdown executor snapshot; success means the
+runtime is quiescent and its physical safe-output operation was acknowledged.
+The external IPC peer publishes the same checked result before reporting its
+terminal connection state. Only a successful, fault-free Disabled result may
+place a session Off. External executor process loss and any startup or
 power-off failure whose safe backend state cannot be verified instead place the
 session in terminal Unavailable state. Unavailable is not resettable or
 powerable within that session; it requires application/session reconstruction,
@@ -161,7 +166,9 @@ boundary. After its servo thread quiesces, runtime stop faults any executor
 that remains enabled and synchronously establishes the composed I/O safe state;
 Mesa commits a final zero-output cyclic exchange and the spindle worker
 reports either acknowledged safe stop or a latched stop failure before
-shutdown returns. The physical Mesa
+shutdown returns. Those results are returned directly through the runtime stop
+contract rather than inferred later from executor events or snapshots. The
+physical Mesa
 integration slice exposes unmodified board input levels through globally
 unique bare field-input names and executes an
 NRT-compiled, fixed-capacity double-register program. In addition to Boolean

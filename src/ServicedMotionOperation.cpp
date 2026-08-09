@@ -206,18 +206,26 @@ namespace ngc {
         std::string fallbackError;
         if (!m_callbacks.stopRuntime) {
             fallbackError = "runtime-stop fallback is unavailable";
+            reportUnavailable();
         } else {
             try {
-                m_callbacks.stopRuntime();
-                m_terminalObserved = true;
-                m_motionMayBeActive = false;
+                const auto stopped = m_callbacks.stopRuntime();
+                if (stopped) {
+                    m_terminalObserved = true;
+                    m_motionMayBeActive = false;
+                    reportFault();
+                } else {
+                    fallbackError = "runtime safe shutdown could not be verified";
+                    reportUnavailable();
+                }
             } catch (const std::exception &exception) {
                 fallbackError = std::string("runtime stop failed: ") + exception.what();
+                reportUnavailable();
             } catch (...) {
                 fallbackError = "runtime stop failed with an unknown exception";
+                reportUnavailable();
             }
         }
-        reportFault();
 
         return fallbackError.empty() ? error : error + "; " + fallbackError;
     }

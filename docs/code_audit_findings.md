@@ -46,8 +46,12 @@ Resolution:
 - `SpindleWorker` publishes distinct `StopSucceeded` and `StopFailed` terminal
   states through one safe-stop completion path. Failure wakes waiters and
   latches `SPINDLE_SAFE_STOP_FAULT`; only success permits rearming.
-- Runtime shutdown checks the physical I/O fault after its final safe-output
-  operation, so a failed stop remains visible as an executor host fault.
+- Runtime shutdown returns a checked terminal result after its final
+  safe-output operation. `MachineSession` reaches Off only when that result
+  contains a fault-free Disabled snapshot; an unverified safe-output operation
+  makes the session terminally Unavailable.
+- The external executor publishes the checked stop result through the
+  versioned IPC region before reporting `PeerStopped` or `PeerStopFailed`.
 - The physical-backend test fixture now covers a running spindle whose
   safe-stop operation fails and verifies that it remains running while NGC
   reports `SPINDLE_SAFE_STOP_FAULT` rather than successful completion.

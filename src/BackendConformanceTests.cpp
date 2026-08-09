@@ -193,8 +193,8 @@ namespace ngc::test {
             runtime->start();
             require(target, !runtime->restoreStationaryState(restored),
                     "a started runtime accepted stationary-state restoration");
-            runtime->stop();
-            runtime->stop();
+            static_cast<void>(runtime->stop());
+            static_cast<void>(runtime->stop());
             require(target, runtime->restoreStationaryState(restored),
                     "a stopped runtime did not accept a second stationary-state restoration");
 

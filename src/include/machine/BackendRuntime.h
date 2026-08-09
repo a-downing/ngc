@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <expected>
 
 #include "machine/EmergencyStop.h"
 #include "machine/MotionBackend.h"
@@ -16,13 +17,26 @@ namespace ngc {
         JointMotionState feedbackJoints;
     };
 
+    enum class BackendStopFailureReason : std::uint8_t {
+        RuntimeFailure,
+        SafeOutputsUnverified,
+        PeerLost,
+    };
+
+    struct BackendStopFailure {
+        BackendStopFailureReason reason = BackendStopFailureReason::RuntimeFailure;
+        std::uint32_t faultCode = 0;
+    };
+
+    using BackendStopResult = std::expected<ExecutionSnapshot, BackendStopFailure>;
+
     class BackendRuntime {
     public:
         virtual ~BackendRuntime() = default;
 
         virtual MotionBackend &endpoint() noexcept = 0;
         virtual void start() = 0;
-        virtual void stop() = 0;
+        [[nodiscard]] virtual BackendStopResult stop() noexcept = 0;
         [[nodiscard]] virtual BackendCapabilities capabilities() const noexcept = 0;
         [[nodiscard]] virtual bool restoreStationaryState(
             const StationaryBackendState &) noexcept {
