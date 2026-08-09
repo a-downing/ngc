@@ -194,6 +194,13 @@ namespace ngc {
                 return std::unexpected(
                     "machine-session checkpoint contains non-finite modal data");
             }
+            if (checkpoint.state.T
+                && !convertExactInteger(
+                    *checkpoint.state.T, std::numeric_limits<int>::lowest(),
+                    std::numeric_limits<int>::max())) {
+                return std::unexpected(
+                    "machine-session checkpoint contains an invalid selected tool");
+            }
 
             const auto expectedParameters = m_memory.persistentParameters();
             if (checkpoint.persistentParameters.size() != expectedParameters.size()) {
@@ -497,8 +504,18 @@ namespace ngc {
                 m_state.S = std::exchange(state.S, std::nullopt);
             }
 
-            if(state.T) {
-                m_state.T = std::exchange(state.T, std::nullopt);
+            if (state.T) {
+                const auto selectedTool = convertExactInteger(
+                    *state.T, std::numeric_limits<int>::lowest(),
+                    std::numeric_limits<int>::max());
+                if (!selectedTool) {
+                    throw std::runtime_error(std::format(
+                        "{}: T must be a finite integer: {}",
+                        block.statement()->startToken().location(),
+                        block.statement()->text()));
+                }
+                m_state.T = static_cast<double>(*selectedTool);
+                state.T.reset();
             }
 
             const auto toolChange = state.modeToolChange.has_value();
@@ -528,18 +545,39 @@ namespace ngc {
                 if(m_state.modeToolOffset == GCTLen::G43) {
                     int toolNumber = 0;
 
-                    if(state.H) {
+                    if (state.H) {
                         m_state.H = std::exchange(state.H, std::nullopt);
-                        toolNumber = static_cast<int>(*m_state.H);
+                        const auto convertedTool = convertExactInteger(
+                            *m_state.H, std::numeric_limits<int>::lowest(),
+                            std::numeric_limits<int>::max());
+                        if (!convertedTool) {
+                            throw std::runtime_error(std::format(
+                                "{}: G43 H must be a finite integer: {}",
+                                block.statement()->startToken().location(),
+                                block.statement()->text()));
+                        }
+                        toolNumber = *convertedTool;
                     }
 
-                    if(toolNumber == 0) {
-                        if(!m_state.T || static_cast<int>(*m_state.T) == 0) {
+                    if (toolNumber == 0) {
+                        if (!m_state.T) {
                             throw std::runtime_error(std::format("{}: G43 requires H or a programmed tool: {}",
                                                                  block.statement()->startToken().location(), block.statement()->text()));
                         }
-
-                        toolNumber = static_cast<int>(*m_state.T);
+                        const auto convertedTool = convertExactInteger(
+                            *m_state.T, std::numeric_limits<int>::lowest(),
+                            std::numeric_limits<int>::max());
+                        if (!convertedTool) {
+                            throw std::runtime_error(std::format(
+                                "{}: G43 selected tool must be a finite integer: {}",
+                                block.statement()->startToken().location(),
+                                block.statement()->text()));
+                        }
+                        toolNumber = *convertedTool;
+                        if (toolNumber == 0) {
+                            throw std::runtime_error(std::format("{}: G43 requires H or a programmed tool: {}",
+                                                                 block.statement()->startToken().location(), block.statement()->text()));
+                        }
                     }
 
                     if(auto tool = m_toolTable.get(toolNumber)) {
@@ -595,15 +633,16 @@ namespace ngc {
             m_state.L = std::exchange(state.L, std::nullopt);
             m_state.P = std::exchange(state.P, std::nullopt);
 
-            if(*m_state.L == 2.0) {
+            if (*m_state.L == 2.0) {
                 m_state.nonModal = std::exchange(state.nonModal, std::nullopt);
-                const auto coordinateSystem = static_cast<int>(*m_state.P);
-                if(*m_state.P != coordinateSystem || coordinateSystem < 1 || coordinateSystem > 9) {
+                const auto coordinateSystem = convertExactInteger(
+                    *m_state.P, 1, 9);
+                if (!coordinateSystem) {
                     throw std::runtime_error(std::format("{}: G10 has invalid coordinate system P{}: {}",
                                                          block.statement()->startToken().location(), *m_state.P,
                                                          block.statement()->text()));
                 }
-                auto code = coordsys(coordinateSystem);
+                auto code = coordsys(*coordinateSystem);
                 auto startAddr = offsetStartAddress(static_cast<GCCoord>(code));
 
                 if(state.X) {
@@ -648,21 +687,19 @@ namespace ngc {
 
             if (*m_state.L == 11.0) {
                 m_state.nonModal = std::exchange(state.nonModal, std::nullopt);
-                if (!std::isfinite(*m_state.P)
-                    || *m_state.P < 1.0
-                    || *m_state.P > static_cast<double>(std::numeric_limits<int>::max())
-                    || std::trunc(*m_state.P) != *m_state.P) {
+                const auto toolNumber = convertExactInteger(
+                    *m_state.P, 1, std::numeric_limits<int>::max());
+                if (!toolNumber) {
                     throw std::runtime_error(std::format(
                         "{}: G10 L11 has invalid tool P{}: {}",
                         block.statement()->startToken().location(), *m_state.P,
                         block.statement()->text()));
                 }
-                const auto toolNumber = static_cast<int>(*m_state.P);
-                auto tool = m_toolTable.get(toolNumber);
+                auto tool = m_toolTable.get(*toolNumber);
                 if (!tool) {
                     throw std::runtime_error(std::format(
                         "{}: G10 L11 tool {} was not found: {}",
-                        block.statement()->startToken().location(), toolNumber,
+                        block.statement()->startToken().location(), *toolNumber,
                         block.statement()->text()));
                 }
                 const auto reference = offset(GCCoord::G59_3);
@@ -700,7 +737,7 @@ namespace ngc {
                     }
                     tool->diameter = 2.0 * *m_state.R * linearScale();
                 }
-                m_toolTable.set(toolNumber, *tool);
+                m_toolTable.set(*toolNumber, *tool);
                 return;
             }
 

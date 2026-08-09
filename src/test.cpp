@@ -3153,6 +3153,21 @@ final_move_together = true
         requireInterpreterError("G0 O1\n", "unsupported word O1");
     }
 
+    void testIntegerValuedWordsRejectInvalidValues() {
+        requireInterpreterError("T1.5\n", "T must be a finite integer");
+        requireInterpreterError("T[1 / 0]\n", "T must be a finite integer");
+        requireInterpreterError("T2147483648\n", "T must be a finite integer");
+        requireInterpreterError("G43 H1.5\n", "G43 H must be a finite integer");
+        requireInterpreterError("G43 H[0 / 0]\n", "G43 H must be a finite integer");
+        requireInterpreterError("G43 H2147483648\n", "G43 H must be a finite integer");
+        requireInterpreterError("G10 L2 P1.5 X0\n", "G10 has invalid coordinate system");
+        requireInterpreterError("G10 L2 P[1 / 0] X0\n", "G10 has invalid coordinate system");
+        requireInterpreterError("G10 L2 P2147483648 X0\n", "G10 has invalid coordinate system");
+        requireInterpreterError("G10 L11 P1.5 X0\n", "G10 L11 has invalid tool");
+        requireInterpreterError("G10 L11 P[0 / 0] X0\n", "G10 L11 has invalid tool");
+        requireInterpreterError("G10 L11 P2147483648 X0\n", "G10 L11 has invalid tool");
+    }
+
     void testFailedBlockRollsBackMachineState() {
         ngc::Machine machine(UNIT);
         machine.memory().write(ngc::Var::G54_X, 10.0);
@@ -3234,6 +3249,11 @@ final_move_together = true
         incomplete.persistentParameters.pop_back();
         require(!restored.validateCheckpoint(incomplete),
                 "checkpoint validation should reject an incomplete persistent parameter bank");
+
+        auto invalidSelectedTool = checkpoint;
+        invalidSelectedTool.state.T = 1.5;
+        require(!restored.validateCheckpoint(invalidSelectedTool),
+                "checkpoint validation should reject a fractional selected tool");
     }
 
     void testInterpreterCancellationInterruptsEvaluation() {
@@ -9327,6 +9347,7 @@ int main() {
         testG64BlendScaleGeometryProgramIsValid();
         testFeedMotionRequiresFeedrate();
         testUnsupportedCodesProduceInterpreterErrors();
+        testIntegerValuedWordsRejectInvalidValues();
         testM6UsesModalToolSelectionAndRejectsInvalidSelection();
         testFailedBlockRollsBackMachineState();
         testMachineCheckpointRestoresCanonicalState();
