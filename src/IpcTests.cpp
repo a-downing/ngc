@@ -12,6 +12,8 @@
 #include <variant>
 
 #include "config/ConfigurationFingerprint.h"
+#include "machine/BackendLifecycleController.h"
+#include "machine/ExecutorDemandController.h"
 #include "machine/ExternalExecutorRuntime.h"
 #include "machine/IpcExecutorBridge.h"
 #include "machine/IpcProtocol.h"
@@ -569,21 +571,22 @@ namespace {
                 "frontend-loss chunk should activate");
         const auto moving = waitForMotionProgress(runtime, 0.1);
 
-        const auto stopped =
-            ngc::stopExecutorSafely(runtime);
-        require(stopped.state == ngc::BackendState::Disabled,
+        ngc::ExecutorDemandController demand(runtime.endpoint());
+        ngc::BackendLifecycleController lifecycle(runtime, demand);
+        require(lifecycle.disableAndStop().has_value(),
+                "frontend-loss shutdown should converge");
+        const auto stopped = runtime.stop();
+        require(stopped && stopped->state == ngc::BackendState::Disabled,
                 "frontend-loss shutdown should disable the executor");
-        require(stopped.commanded.position.x
+        require(stopped->commanded.position.x
                     > moving.commanded.position.x
-                    && stopped.commanded.position.x < 10.0,
+                    && stopped->commanded.position.x < 10.0,
                 "frontend-loss shutdown should stop from the current "
                 "state before the published target");
-        require(std::abs(stopped.commanded.velocity.x) < 1e-12
-                    && std::abs(stopped.commanded.acceleration.x)
+        require(std::abs(stopped->commanded.velocity.x) < 1e-12
+                    && std::abs(stopped->commanded.acceleration.x)
                         < 1e-12,
                 "frontend-loss shutdown should finish at rest");
-
-        static_cast<void>(runtime.stop());
     }
 
     void testExternalRuntimeFakesTriggeredJointInput(

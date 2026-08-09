@@ -117,22 +117,21 @@ namespace ngc {
         }
 
         runtime.start();
-        const auto stopAfterFrontendLoss = [&] {
+        const auto stopBeforeBridge = [&] {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
-            static_cast<void>(stopExecutorSafely(runtime));
             static_cast<void>(runtime.stop());
 
             return 3;
         };
         if (ipc_detail::parentProcessId() != region.frontendProcessId) {
-            return stopAfterFrontendLoss();
+            return stopBeforeBridge();
         }
 
         region.peerProcessId = ipc_detail::currentProcessId();
         setIpcConnectionState(region, IpcConnectionState::PeerReady);
         while (ipcConnectionState(region) == IpcConnectionState::PeerReady) {
             if (ipc_detail::parentProcessId() != region.frontendProcessId) {
-                return stopAfterFrontendLoss();
+                return stopBeforeBridge();
             }
             std::this_thread::yield();
         }
@@ -144,11 +143,16 @@ namespace ngc {
 
         IpcExecutorBridge bridge(
             region, runtime, runtime.endpoint(), peerRuntime.policy);
+        const auto stopAfterFrontendLoss = [&] {
+            setIpcConnectionState(region, IpcConnectionState::PeerLost);
+            static_cast<void>(bridge.shutdown());
+
+            return 3;
+        };
         const auto started = std::chrono::steady_clock::now();
         for (;;) {
             if (ipcConnectionState(region) == IpcConnectionState::StopRequested) {
-                static_cast<void>(stopExecutorSafely(runtime));
-                publishStopResult(region, runtime.stop());
+                publishStopResult(region, bridge.shutdown());
 
                 return 0;
             }

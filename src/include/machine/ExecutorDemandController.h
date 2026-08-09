@@ -29,6 +29,19 @@ namespace ngc {
             return true;
         }
 
+        [[nodiscard]] DemandPublishResult publishForwarded(
+            const ExecutorDemand &demand) noexcept {
+            // The IPC bridge uses this during its ownership interval so a
+            // later local shutdown continues the same generation sequence.
+            const auto result = m_backend.publishDemand(demand);
+            if (result == DemandPublishResult::Published) {
+                m_nextGeneration = demand.generation + 1;
+                m_lastDemand = demand;
+            }
+
+            return result;
+        }
+
         [[nodiscard]] DemandGeneration lastGeneration() const noexcept {
             return m_lastDemand.generation;
         }

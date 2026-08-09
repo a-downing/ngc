@@ -27,6 +27,7 @@
 #include "machine/MachineAxis.h"
 #include "machine/MachineConfiguration.h"
 #include "machine/ArcInterpolation.h"
+#include "machine/BackendLifecycleController.h"
 #include "machine/HomingController.h"
 #include "machine/InProcessSimulationRuntime.h"
 #include "machine/MachineSession.h"
@@ -2167,9 +2168,9 @@ final_move_together = true
         require(!observation->lastOutputs.executorEnabled,
                 "production runtime retained enabled outputs after an I/O fault");
 
-        const auto stopped = ngc::stopExecutorSafely(runtime);
-        require(stopped.state == ngc::BackendState::Faulted
-                    && stopped.faultCode
+        const auto stopped = runtime.stop();
+        require(stopped && stopped->state == ngc::BackendState::Faulted
+                    && stopped->faultCode
                         == ObservingProductionExecutorIo::TEST_FAULT,
                 "faulted executor shutdown should preserve the terminal fault state");
 
@@ -2366,9 +2367,48 @@ final_move_together = true
                     && snapshot.activeChunk == 0,
                 "frontend-loss setup should be running without a plan");
 
-        const auto stopped = ngc::stopExecutorSafely(runtime);
-        require(stopped.state == ngc::BackendState::Disabled,
+        ngc::ExecutorDemandController demand(backend);
+        ngc::BackendLifecycleController lifecycle(runtime, demand);
+        require(lifecycle.disableAndStop().has_value(),
+                "frontend loss should converge executor shutdown");
+        const auto stopped = runtime.stop();
+        require(stopped && stopped->state == ngc::BackendState::Disabled,
                 "frontend loss should disable a running executor without a plan");
+    }
+
+    void testIpcBridgeShutdownContinuesForwardedDemandGeneration() {
+        ngc::HostedExecutorRuntimeConfiguration configuration;
+        ngc::HostedExecutorRuntime runtime(configuration);
+        auto region = std::make_unique<ngc::IpcSharedRegion>();
+        ngc::initializeIpcSharedRegion(*region, {}, 1);
+        ngc::IpcExecutorBridge bridge(*region, runtime, runtime.endpoint());
+
+        const auto stale = ngc::ExecutionSnapshot{};
+        for (std::size_t index = 0; index < ngc::IPC_SNAPSHOT_CAPACITY; ++index) {
+            require(ngc::ipcTryPush(region->snapshots, stale),
+                    "IPC shutdown fixture should fill its snapshot ring");
+        }
+        runtime.serviceImmediate();
+        require(bridge.service(false),
+                "IPC shutdown fixture should retain a blocked snapshot");
+        for (std::size_t index = 0; index < ngc::ProductionExecutorCore::SNAPSHOT_CAPACITY; ++index) {
+            runtime.serviceImmediate();
+        }
+
+        ngc::SharedLatestValueProducer<ngc::ExecutorDemand> producer(region->demand);
+        producer.publish({
+            .generation = 17,
+            .epoch = 1,
+            .mode = ngc::ExecutorDemandMode::Idle,
+        });
+        require(bridge.service(true),
+                "IPC bridge should forward the remote demand");
+
+        const auto stopped = bridge.shutdown();
+        require(stopped
+                    && stopped->state == ngc::BackendState::Disabled
+                    && stopped->acknowledgedDemandGeneration == 18,
+                "IPC bridge shutdown should continue the forwarded demand generation");
     }
 #endif
 
@@ -9251,6 +9291,7 @@ int main() {
 #ifdef __linux__
         testHostedExecutorRuntimeOwnsFixedPeriodLifecycle();
         testFrontendLossDisablesRunningExecutorWithoutPlan();
+        testIpcBridgeShutdownContinuesForwardedDemandGeneration();
         testHostedExecutorRuntimePublishesBoundedTiming();
         testHostedExecutorRuntimeReportsIoFault();
         testHostedExecutorRuntimeWaitsForIoExecutionReadiness();

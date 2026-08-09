@@ -3,6 +3,7 @@
 #include <variant>
 
 #include "ExecutionItemOperations.h"
+#include "machine/BackendLifecycleController.h"
 
 namespace ngc {
     IpcExecutorBridge::IpcExecutorBridge(
@@ -13,6 +14,7 @@ namespace ngc {
         : m_region(region),
           m_runtime(runtime),
           m_backend(backend),
+          m_demand(backend),
           m_demandConsumer(region.demand),
           m_policy(policy) { }
 
@@ -23,6 +25,13 @@ namespace ngc {
         }
 
         return progressed;
+    }
+
+    BackendStopResult IpcExecutorBridge::shutdown() {
+        BackendLifecycleController lifecycle(m_runtime, m_demand);
+        static_cast<void>(lifecycle.disableAndStop());
+
+        return m_runtime.stop();
     }
 
     std::uint64_t IpcExecutorBridge::completedControls() const noexcept {
@@ -97,7 +106,7 @@ namespace ngc {
             }
         }
         if (m_pendingDemand.has_value()) {
-            const auto result = m_backend.publishDemand(*m_pendingDemand);
+            const auto result = m_demand.publishForwarded(*m_pendingDemand);
             if (result != DemandPublishResult::Unavailable) {
                 m_pendingDemand.reset();
                 progressed = true;
@@ -156,82 +165,5 @@ namespace ngc {
         }
 
         return progressed;
-    }
-
-    ExecutionSnapshot stopExecutorSafely(BackendRuntime &runtime) {
-        auto &backend = runtime.endpoint();
-        auto snapshot = ExecutionSnapshot{};
-        const auto service = [&] {
-            runtime.serviceImmediate();
-            runtime.waitForServiceMotion();
-        };
-        const auto drain = [&] {
-            auto snapshotSeen = false;
-            ExecutionEvent event;
-            while (backend.tryTakeEvent(event)) { }
-            while (backend.tryTakeSnapshot(snapshot)) {
-                snapshotSeen = true;
-            }
-
-            return snapshotSeen;
-        };
-        auto generation = DemandGeneration{0};
-        const auto demandAndWait = [&](const EpochId epoch,
-                                       const ExecutorDemandMode mode) {
-            const ExecutorDemand demand{
-                .generation = ++generation,
-                .epoch = epoch,
-                .mode = mode,
-            };
-            while (backend.publishDemand(demand)
-                   != DemandPublishResult::Published) {
-                service();
-            }
-
-            while (snapshot.acknowledgedDemandGeneration
-                   < demand.generation) {
-                service();
-                static_cast<void>(drain());
-            }
-
-            return snapshot.demandAccepted;
-        };
-
-        service();
-        while (!drain()) {
-            service();
-        }
-        generation = snapshot.acknowledgedDemandGeneration;
-
-        if ((snapshot.state == BackendState::Running
-                || snapshot.state == BackendState::Holding)
-            && snapshot.epoch != 0
-            && demandAndWait(snapshot.epoch, ExecutorDemandMode::Stop)) {
-            while (snapshot.state != BackendState::Held
-                && snapshot.state != BackendState::Faulted
-                && snapshot.state != BackendState::Disabled) {
-                service();
-                static_cast<void>(drain());
-            }
-        }
-        // Faulted is terminal; its safe output image is already staged, and
-        // demand convergence intentionally rejects further lifecycle changes.
-        if (snapshot.state == BackendState::Faulted) {
-            return snapshot;
-        }
-        if (snapshot.state != BackendState::Disabled) {
-            static_cast<void>(demandAndWait(
-                0, ExecutorDemandMode::Disabled));
-            while (snapshot.state != BackendState::Disabled) {
-                service();
-                static_cast<void>(drain());
-            }
-        }
-
-        // Disable is staged by applyOutputs() after its servo tick. One more
-        // tick transmits that safe image to cyclic hardware before shutdown.
-        service();
-
-        return snapshot;
     }
 }

@@ -4,6 +4,7 @@
 #include <optional>
 
 #include "machine/BackendRuntime.h"
+#include "machine/ExecutorDemandController.h"
 #include "machine/IpcProtocol.h"
 #include "machine/SharedLatestValueMailbox.h"
 
@@ -32,6 +33,7 @@ namespace ngc {
         // One NRT bridge thread must own service(true), which serializes plan
         // publication and ordinary controls into the executor's shared ingress.
         bool service(bool consume) noexcept;
+        [[nodiscard]] BackendStopResult shutdown();
         [[nodiscard]] std::uint64_t completedControls() const noexcept;
 
     private:
@@ -41,6 +43,7 @@ namespace ngc {
         IpcSharedRegion &m_region;
         BackendRuntime &m_runtime;
         MotionBackend &m_backend;
+        ExecutorDemandController m_demand;
         SharedLatestValueConsumer<ExecutorDemand> m_demandConsumer;
         IpcExecutorPolicy *m_policy = nullptr;
         ExecutionSnapshot m_latestSnapshot;
@@ -54,5 +57,4 @@ namespace ngc {
         bool m_pendingItemPrepared = false;
     };
 
-    [[nodiscard]] ExecutionSnapshot stopExecutorSafely(BackendRuntime &runtime);
 }
