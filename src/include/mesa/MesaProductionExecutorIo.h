@@ -74,6 +74,13 @@ namespace ngc::mesa {
         pendingOutputs() const noexcept;
 
     private:
+        enum class SafeOutputExchangeState {
+            NotRequired,
+            Pending,
+            Committed,
+            Failed,
+        };
+
         MesaProductionExecutorIo(
             std::unique_ptr<HostMot2CyclicIo> io,
             DigitalIoProgram ioProgram,
@@ -102,7 +109,10 @@ namespace ngc::mesa {
         FieldDigitalInputImage m_fieldInputs;
         LogicalDigitalOutputImage m_logicalOutputs;
         std::uint32_t m_faultCode = 0;
+        std::uint32_t m_lastExchangeFaultCode = 0;
         ProductionExecutorIoFaultDiagnostic m_faultDiagnostic;
+        SafeOutputExchangeState m_safeOutputExchange =
+            SafeOutputExchangeState::NotRequired;
         bool m_lastExecutorEnabled = false;
         bool m_accumulatorFeedbackAvailable = false;
         bool m_accumulatorFeedbackAligned = false;

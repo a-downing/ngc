@@ -204,6 +204,13 @@ namespace ngc::mesa {
         const ProductionExecutorMotionContext &motion,
         ProductionExecutorDigitalInputs &inputs) noexcept {
         inputs.reset();
+        if (m_safeOutputExchange == SafeOutputExchangeState::Pending) {
+            m_safeOutputExchange = exchangePendingOutputs()
+                ? SafeOutputExchangeState::Committed
+                : SafeOutputExchangeState::Failed;
+
+            return;
+        }
         if (m_faultCode != 0 || !exchangePendingOutputs()) {
             return;
         }
@@ -371,6 +378,8 @@ namespace ngc::mesa {
                                 .phaseErrorNanoseconds,
                     };
                     m_pendingOutputs = {};
+                    m_safeOutputExchange =
+                        SafeOutputExchangeState::Pending;
 
                     return;
                 }
@@ -399,6 +408,8 @@ namespace ngc::mesa {
                     mapping.joint)) {
                 m_faultCode = MESA_STEPGEN_ALIGNMENT_FAULT;
                 m_pendingOutputs = {};
+                m_safeOutputExchange =
+                    SafeOutputExchangeState::Pending;
 
                 return;
             }
@@ -429,8 +440,12 @@ namespace ngc::mesa {
     std::uint32_t MesaProductionExecutorIo::establishSafeOutputs() noexcept {
         applyOutputs({});
         if (!exchangePendingOutputs()) {
-            return m_faultCode;
+            m_safeOutputExchange = SafeOutputExchangeState::Failed;
+
+            return m_lastExchangeFaultCode != 0
+                ? m_lastExchangeFaultCode : m_faultCode;
         }
+        m_safeOutputExchange = SafeOutputExchangeState::Committed;
 
         return 0;
     }
@@ -445,14 +460,17 @@ namespace ngc::mesa {
         const auto result = m_io->cycle(m_pendingOutputs);
         if (result.fault == HostMot2CyclicIoFault::None
             && result.inputsValid) {
+            m_lastExchangeFaultCode = 0;
+
             return true;
         }
 
+        m_lastExchangeFaultCode = executorFaultCode(
+            result.fault == HostMot2CyclicIoFault::None
+                ? HostMot2CyclicIoFault::Transport
+                : result.fault);
         if (m_faultCode == 0) {
-            m_faultCode = executorFaultCode(
-                result.fault == HostMot2CyclicIoFault::None
-                    ? HostMot2CyclicIoFault::Transport
-                    : result.fault);
+            m_faultCode = m_lastExchangeFaultCode;
         }
 
         return false;

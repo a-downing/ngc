@@ -222,7 +222,11 @@ The independent generated-step following-error monitor remains active. A zero
 maximum generated-step error disables that
 monitor only for explicit commissioning diagnostics. It holds
 motion until DPLL-backed feedback is aligned and faults on moving alignment or
-following-error violations. Disabled and faulted executor
+following-error violations. A locally detected alignment or following-error
+fault stages the complete safe output image and attempts exactly one cyclic
+exchange on the next servo tick even though the diagnostic fault is already
+latched. A failed safe exchange falls back to the hardware watchdog and is not
+retried by ordinary cyclic service. Disabled and faulted executor
 states suppress the watchdog, StepGen motion, and digital outputs.
 `HostedExecutorRuntime`, the external IPC backend, the Mesa stack, and all
 physical-backend programs are Linux-only. The runtime's existing servo thread

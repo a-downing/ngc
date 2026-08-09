@@ -179,6 +179,7 @@ namespace {
         ngc::mesa::Lbp16DatagramResult exchange(
             const std::span<const std::byte> request,
             const std::span<std::byte> response) noexcept override {
+            ++m_exchangeCount;
             m_requestSize = request.size();
             std::ranges::copy(request, m_request.begin());
             if (m_status != ngc::mesa::Lbp16DatagramStatus::Complete) {
@@ -250,6 +251,10 @@ namespace {
             return std::span(m_request).first(m_requestSize);
         }
 
+        std::size_t exchangeCount() const noexcept {
+            return m_exchangeCount;
+        }
+
         void fail(
             const ngc::mesa::Lbp16DatagramStatus status,
             const int systemError) {
@@ -274,6 +279,7 @@ namespace {
         std::size_t m_responseSize = 0;
         std::size_t m_queuedResponseCount = 0;
         std::size_t m_nextQueuedResponse = 0;
+        std::size_t m_exchangeCount = 0;
         ngc::mesa::Lbp16DatagramStatus m_status =
             ngc::mesa::Lbp16DatagramStatus::Complete;
         int m_systemError = 0;
@@ -2002,20 +2008,12 @@ namespace {
         outputs.commandedJoints.position[0] = 0.4;
         outputs.commandedJoints.velocity[0] = 0.1;
         (*adapter)->applyOutputs(outputs);
-        response = transport.response(50);
-        putCyclicConfirmation(response, 40, 4, 4);
-        (*adapter)->sampleDigitalInputs({}, inputs);
-
-        outputs.commandedJoints.position[0] = 0.4001;
-        (*adapter)->applyOutputs(outputs);
-
-        require(
-            (*adapter)->faultCode()
-                == ngc::mesa::MESA_STEPGEN_FOLLOWING_ERROR_FAULT
-                && !(*adapter)->pendingOutputs().watchdogEnabled
-                && !(*adapter)->pendingOutputs()
-                    .stepGeneratorsEnabled,
-            "Mesa following error did not latch a safe-output fault");
+        require((*adapter)->faultCode()
+                    == ngc::mesa::MESA_STEPGEN_FOLLOWING_ERROR_FAULT,
+                "Mesa following error did not latch its diagnostic fault");
+        require(!(*adapter)->pendingOutputs().watchdogEnabled
+                    && !(*adapter)->pendingOutputs().stepGeneratorsEnabled,
+                "Mesa following error did not stage safe outputs");
         const auto faultDiagnostic =
             (*adapter)->faultDiagnostic();
         require(
@@ -2028,22 +2026,112 @@ namespace {
                 && std::isfinite(faultDiagnostic.actualPosition),
             "Mesa following-error detail was not retained");
         response = transport.response(50);
-        putCyclicConfirmation(response, 40, 5, 5);
+        putCyclicConfirmation(response, 40, 4, 4);
+        const auto exchangesBeforeSafeOutput = transport.exchangeCount();
 
-        static_cast<void>((*adapter)->establishSafeOutputs());
+        (*adapter)->sampleDigitalInputs({}, inputs);
 
+        require(transport.exchangeCount() == exchangesBeforeSafeOutput + 1,
+                std::format(
+                    "faulted Mesa executor performed {} exchanges instead of one next-cycle safe exchange",
+                    transport.exchangeCount() - exchangesBeforeSafeOutput));
         require(
             std::ranges::all_of(
                 findRequestWrite(
                     transport.request(), 0x2000).data,
                 [](const std::byte value) {
                     return value == std::byte{};
-                })
-                && littleEndian32(
-                    findRequestWrite(
-                        transport.request(), 0x0C00).data)
-                    == 0x8000'0000,
-            "faulted Mesa executor did not commit its safe output image");
+                }),
+            "faulted Mesa executor did not transmit zero StepGen rates on the next cycle");
+        require(
+            littleEndian32(
+                findRequestWrite(
+                    transport.request(), 0x0C00).data)
+                == 0x8000'0000,
+            "faulted Mesa executor did not disable the watchdog on the next cycle");
+
+        (*adapter)->sampleDigitalInputs({}, inputs);
+        require(transport.exchangeCount() == exchangesBeforeSafeOutput + 1,
+                "faulted Mesa executor continued ordinary cyclic exchanges after committing safe outputs");
+
+        response = transport.response(50);
+        putCyclicConfirmation(response, 40, 5, 5);
+        require((*adapter)->establishSafeOutputs() == 0
+                    && transport.exchangeCount()
+                        == exchangesBeforeSafeOutput + 2,
+                "automatic Mesa safe exchange broke checked shutdown commitment");
+    }
+
+    void testMesaFollowingErrorSafeExchangeFailureUsesFallback() {
+        DatagramFixtureTransport transport;
+        auto io = sevenI96CyclicIo(transport, true);
+        auto response = transport.queueResponse(14);
+        putLittleEndian32(response, 48);
+        putCyclicConfirmation(response, 4, 1, 1);
+        response = transport.queueResponse(10);
+        putCyclicConfirmation(response, 0, 2, 2);
+        constexpr std::array<ngc::DigitalInputId, 0> logicalInputs{};
+        constexpr std::array<ngc::DigitalOutputId, 0> logicalOutputs{};
+        auto program = ngc::DigitalIoProgram::compile(
+            "", 0, logicalInputs, 0, logicalOutputs, 0.001);
+        require(program.has_value(),
+                "safe-exchange failure digital I/O program did not compile");
+        constexpr std::array mappings{
+            ngc::mesa::MesaStepGeneratorMapping{
+                .joint = 0,
+                .stepGenerator = 0,
+                .stepsPerMachineUnit = 4'000.0,
+                .positionGainPerSecond = 100.0,
+                .maximumCorrectionVelocity = 0.1,
+                .maximumGeneratedStepError = 2.0,
+            },
+        };
+        auto adapter = ngc::mesa::MesaProductionExecutorIo::create(
+            std::move(io), std::move(*program), mappings);
+        require(adapter.has_value(),
+                "safe-exchange failure Mesa adapter fixture was rejected");
+        auto outputs = ngc::ProductionExecutorOutputState{};
+        outputs.executorEnabled = true;
+        (*adapter)->applyOutputs(outputs);
+        response = transport.response(50);
+        putCyclicConfirmation(response, 40, 3, 3);
+        auto inputs = ngc::ProductionExecutorDigitalInputs{};
+        (*adapter)->sampleDigitalInputs({}, inputs);
+
+        outputs.commandedJoints.position[0] = 0.2;
+        (*adapter)->applyOutputs(outputs);
+        outputs.commandedJoints.position[0] = 0.4;
+        outputs.commandedJoints.velocity[0] = 0.1;
+        (*adapter)->applyOutputs(outputs);
+        require((*adapter)->faultCode()
+                    == ngc::mesa::MESA_STEPGEN_FOLLOWING_ERROR_FAULT,
+                "safe-exchange failure fixture did not latch its following error");
+
+        const auto exchangesBeforeSafeOutput = transport.exchangeCount();
+        transport.fail(
+            ngc::mesa::Lbp16DatagramStatus::ReceiveFailed, 11);
+        (*adapter)->sampleDigitalInputs({}, inputs);
+        require(
+            transport.exchangeCount() == exchangesBeforeSafeOutput + 1
+                && (*adapter)->faultCode()
+                    == ngc::mesa::MESA_STEPGEN_FOLLOWING_ERROR_FAULT,
+            "failed Mesa safe exchange did not preserve the original following-error fault");
+
+        (*adapter)->sampleDigitalInputs({}, inputs);
+        require(transport.exchangeCount() == exchangesBeforeSafeOutput + 1,
+                "failed Mesa safe exchange was retried during ordinary cyclic service");
+
+        const auto stopFault = (*adapter)->establishSafeOutputs();
+        require(
+            stopFault
+                    == (ngc::mesa::MESA_PRODUCTION_EXECUTOR_IO_FAULT_BASE
+                        | static_cast<std::uint32_t>(
+                            ngc::mesa::HostMot2CyclicIoFault::Transport))
+                && (*adapter)->faultCode()
+                    == ngc::mesa::MESA_STEPGEN_FOLLOWING_ERROR_FAULT
+                && transport.exchangeCount()
+                    == exchangesBeforeSafeOutput + 1,
+            "failed Mesa safe exchange was not reported as an unverified checked shutdown");
     }
 
     void testMesaDelayedPositionCorrectionSettles() {
@@ -2411,6 +2499,7 @@ int main() {
         testBridgesMesaInputsAndStepGeneratorsToExecutorIo();
         testExternalEnableLossFaultsMesaExecutorIo();
         testRebasesStationaryMesaCoordinatesAndFaultsFollowingError();
+        testMesaFollowingErrorSafeExchangeFailureUsesFallback();
         testMesaDelayedPositionCorrectionSettles();
         testMesaFeedbackSurvivesTriggeredJointStop();
     } catch (const std::exception &error) {
