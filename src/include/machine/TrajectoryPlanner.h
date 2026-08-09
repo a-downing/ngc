@@ -1118,6 +1118,18 @@ namespace ngc {
                     double distance = 0.0;
                 };
                 std::vector<Candidate> candidates;
+                constexpr auto MAXIMUM_ROLLING_CANDIDATES = std::size_t{8};
+                candidates.reserve(MAXIMUM_ROLLING_CANDIDATES);
+                const auto retainLatestCandidate = [&](const Candidate candidate) {
+                    if (candidates.size() < MAXIMUM_ROLLING_CANDIDATES) {
+                        candidates.push_back(candidate);
+                    } else {
+                        std::move(
+                            candidates.begin() + 1, candidates.end(),
+                            candidates.begin());
+                        candidates.back() = candidate;
+                    }
+                };
                 const auto totalDuration=std::accumulate(
                     m_preparedWindow->pieces.begin(),m_preparedWindow->pieces.end(),0.0,
                     [](const double total,const PreparedPathPiece &piece) {
@@ -1125,8 +1137,7 @@ namespace ngc {
                     });
                 auto precedingDuration=0.0;
                 constexpr std::array FRACTIONS{0.25,0.5,0.75};
-                for(std::size_t index=0;index<m_preparedWindow->pieces.size()
-                    &&candidates.size()<8;++index) {
+                for(std::size_t index=0;index<m_preparedWindow->pieces.size();++index) {
                     const auto &piece=m_preparedWindow->pieces[index];
                     if(piece.programmedFeed<=0.0) break;
                     const auto duration=preparedPredictedDuration(piece);
@@ -1139,8 +1150,7 @@ namespace ngc {
                                &&suffixDuration>1e-9
                                &&(allowTerminalStop||suffixDuration
                                     >=m_compiler.limits().lookaheadDuration))
-                                candidates.push_back({index,piece.length()*fraction});
-                            if(candidates.size()>=8) break;
+                                retainLatestCandidate({index,piece.length()*fraction});
                         }
                     } else if(piece.kind==PreparedPieceKind::ClusterSpline) {
                         auto clusterDuration=0.0;
@@ -1155,9 +1165,8 @@ namespace ngc {
                                &&suffixDuration>1e-9
                                &&(allowTerminalStop||suffixDuration
                                     >=m_compiler.limits().lookaheadDuration))
-                                candidates.push_back({index,
+                                retainLatestCandidate({index,
                                     knot.curveTo-piece.curveFrom});
-                            if(candidates.size()>=8) break;
                         }
                     }
                     precedingDuration+=duration;

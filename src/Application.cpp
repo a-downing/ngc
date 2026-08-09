@@ -2847,6 +2847,10 @@ public:
         const auto parserErrors = m_worker.parserErrors();
         const auto previewMessages = m_worker.statusMessages();
         ImGui::SeparatorText("Messages");
+        const auto copyMessages = ImGui::Button("Copy Messages");
+        if (copyMessages) {
+            ImGui::LogToClipboard();
+        }
         if (ImGui::BeginChild(
                 "##message_console", { 0.0f, 0.0f }, ImGuiChildFlags_Borders,
                 ImGuiWindowFlags_AlwaysVerticalScrollbar)) {
@@ -2897,6 +2901,9 @@ public:
             }
         }
         ImGui::EndChild();
+        if (copyMessages) {
+            ImGui::LogFinish();
+        }
         ImGui::End();
     }
 

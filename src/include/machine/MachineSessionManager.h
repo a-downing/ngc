@@ -1378,6 +1378,21 @@ private:
         }
     }
 
+    void copyRealtimeTimingSnapshotUntilIoFault(const std::uint32_t faultCode) {
+        const auto deadline = std::chrono::steady_clock::now()
+            + std::chrono::milliseconds(20);
+        do {
+            copyRealtimeTimingSnapshot();
+            if (m_snapshot.realtimeTiming
+                && m_snapshot.realtimeTiming->ioFaultCode == faultCode) {
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        } while (std::chrono::steady_clock::now() < deadline);
+
+        copyRealtimeTimingSnapshot();
+    }
+
     void clearPresentation() {
         m_machineSession.presentationTracker().clearTracking();
     }
@@ -1526,16 +1541,21 @@ private:
         const auto result = m_machineSession.runHoming(startingPosition);
 
         std::scoped_lock lock(m_mutex);
-        copyRealtimeTimingSnapshot();
+        const auto observation = m_machineSession.homingObservation();
+        if (!result && observation && observation->backendFaultCode != 0) {
+            copyRealtimeTimingSnapshotUntilIoFault(
+                observation->backendFaultCode);
+        } else {
+            copyRealtimeTimingSnapshot();
+        }
         m_running = false;
         m_stop = false;
         m_snapshot.activity = ngc::SimulationActivity::Idle;
         m_snapshot.hasActiveMotion = false;
         if (!result) {
-            std::println(stderr, "MOTION ERROR: {}", result.error());
             m_snapshot.powerState = m_machineSession.coordinator().powerState();
             m_snapshot.machineActivity = m_machineSession.coordinator().activity();
-            if (const auto observation = m_machineSession.homingObservation()) {
+            if (observation) {
                 m_snapshot.machinePosition = observation->machinePosition;
                 m_snapshot.joints = observation->joints;
                 m_snapshot.commandProgress = observation->commandProgress;
@@ -1546,6 +1566,22 @@ private:
             }
             m_snapshot.status = ngc::SimulationStatus::Error;
             m_snapshot.error = result.error();
+            if (const auto &timing = m_snapshot.realtimeTiming;
+                timing && timing->ioFaultCode != 0) {
+                m_snapshot.error += std::format(
+                    " | I/O fault {}: joint {} | following error {:+.6f} "
+                    "steps | target {:.9f} | actual {:.9f} | DPLL phase "
+                    "{:.3f} us",
+                    timing->ioFaultCode,
+                    timing->ioFaultJoint,
+                    timing->ioFaultFollowingErrorSteps,
+                    timing->ioFaultTargetPosition,
+                    timing->ioFaultActualPosition,
+                    static_cast<double>(
+                        timing->ioFaultDpllPhaseErrorNanoseconds) * 1.0e-3);
+            }
+            std::println(stderr, "MOTION ERROR: {}", m_snapshot.error);
+
             return;
         }
 

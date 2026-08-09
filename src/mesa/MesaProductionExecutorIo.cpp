@@ -349,6 +349,18 @@ namespace ngc::mesa {
                             m_sampledAccumulatorSubcounts[index])
                         - feedbackTargetPosition
                             * subcountsPerMachineUnit;
+                    m_sampledFeedbackTargetJoints.position[mapping.joint] =
+                        outputs.commandedJoints.position[mapping.joint];
+                    m_sampledFeedbackTargetJoints.velocity[mapping.joint] =
+                        outputs.commandedJoints.velocity[mapping.joint];
+                    m_sampledFeedbackTargetJoints.acceleration[mapping.joint] =
+                        outputs.commandedJoints.acceleration[mapping.joint];
+                    m_activeCommandedJoints.position[mapping.joint] =
+                        outputs.commandedJoints.position[mapping.joint];
+                    m_activeCommandedJoints.velocity[mapping.joint] =
+                        outputs.commandedJoints.velocity[mapping.joint];
+                    m_activeCommandedJoints.acceleration[mapping.joint] =
+                        outputs.commandedJoints.acceleration[mapping.joint];
                 }
                 const auto actualPosition =
                     (static_cast<double>(
