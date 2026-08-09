@@ -447,7 +447,8 @@ Tests are framework-free executables, with the core suite in `src/test.cpp`. The
 - `rapid_velocity` is converted at the loader boundary to the per-minute representation expected by canonical motion.
 - `simulation.scheduler_period` must be an integer multiple of `servo_period`.
 - `[machine_executor]` owns the external executor path, optional resolved
-  backend-configuration path, and independent authoritative `servo_period`.
+  backend-configuration path, and required independent authoritative
+  `servo_period`. It never inherits Simulation timing.
   The selected backend configuration's `[runtime]` table owns the optional
   Linux-only `realtime_cpu`, `realtime_priority`, and `lock_memory` host
   policy. Configuring one of the CPU/priority pair requires both.

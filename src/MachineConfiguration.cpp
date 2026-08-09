@@ -224,14 +224,10 @@ namespace ngc {
                     backendConfiguration =
                         resolveConfigurationPath(*configured);
                 }
-                auto machineServoPeriod = result.simulation.servoPeriod;
-                if (machineExecutor->contains("servo_period")) {
-                    const auto configured = positiveNumber(
-                        *machineExecutor, "servo_period", path);
-                    if (!configured) {
-                        return std::unexpected(configured.error());
-                    }
-                    machineServoPeriod = *configured;
+                const auto machineServoPeriod = positiveNumber(
+                    *machineExecutor, "servo_period", path);
+                if (!machineServoPeriod) {
+                    return std::unexpected(machineServoPeriod.error());
                 }
                 result.machineExecutor = MachineExecutorConfiguration{
                     .executable = resolveConfigurationPath(*executable),
@@ -239,7 +235,7 @@ namespace ngc {
                         std::filesystem::absolute(path).lexically_normal(),
                     .backendConfiguration =
                         std::move(backendConfiguration),
-                    .servoPeriod = machineServoPeriod,
+                    .servoPeriod = *machineServoPeriod,
                 };
             }
             if (parameterStores) {

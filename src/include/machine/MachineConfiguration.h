@@ -120,7 +120,7 @@ namespace ngc {
         std::filesystem::path executable;
         std::filesystem::path machineConfiguration;
         std::optional<std::filesystem::path> backendConfiguration;
-        double servoPeriod = 0.001;
+        double servoPeriod = 0.0;
     };
 
     struct MachineConfiguration {

@@ -503,12 +503,14 @@ configuration = "physical_backend.toml"
 servo_period = 0.001
 ```
 
-The entire `[machine_executor]` section may be absent. Simulation remains
-available. The front end always passes the resolved machine-configuration
-path and, when configured, the resolved backend-configuration path to the
-backend executable. The servo period is part of the shared planning and
-execution contract, so `machine.toml` is its single source of truth. The
-backend reads and validates that period from the machine configuration but
+The entire `[machine_executor]` section may be absent. When the section is
+present, `servo_period` is required and never inherits Simulation timing.
+Simulation remains available. The front end always passes the resolved
+machine-configuration path and, when configured, the resolved
+backend-configuration path to the backend executable. The servo period is part
+of the shared planning and execution contract, so `machine.toml` is its single
+source of truth. The backend reads and validates that period from the machine
+configuration but
 must not override it or define a duplicate value in its own file. The
 effective IPC configuration fingerprint covers the exact machine and backend
 configuration sources parsed by each process plus the effective servo period.

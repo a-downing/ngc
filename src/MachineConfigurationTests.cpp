@@ -64,10 +64,10 @@ namespace {
                          const std::string_view expected) {
         const auto configuration = loadSource(source);
         require(!configuration,
-                "unsupported homing configuration should be rejected");
+                "invalid machine configuration should be rejected");
         require(configuration.error().find(expected) != std::string::npos,
                 std::format(
-                    "unsupported homing configuration should identify '{}': {}",
+                    "invalid machine configuration should identify '{}': {}",
                     expected, configuration.error()));
     }
 
@@ -170,6 +170,14 @@ namespace {
         replaceFirst(mutation, "start_together = true\n", "");
         requireRejected(mutation, "start_together");
     }
+
+    void testMachineExecutorRequiresServoPeriod() {
+        const auto path = std::filesystem::path {NGC_SOURCE_DIR} / "machine.toml";
+        auto source = readFile(path);
+        replaceFirst(source, "servo_period = 0.001\n\n[feed_hold]", "\n[feed_hold]");
+
+        requireRejected(source, "servo_period");
+    }
 }
 
 int main() {
@@ -178,6 +186,7 @@ int main() {
         testJointCoordinateRangeAppliesAndOrdersScale();
         testAxisMotionLimitsAccountForEveryMappedJointScale();
         testUnsupportedHomingModesAreRejected();
+        testMachineExecutorRequiresServoPeriod();
     } catch (const std::exception &error) {
         std::cerr << error.what() << '\n';
 
