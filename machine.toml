@@ -5,9 +5,9 @@ coordinates = ["x", "y", "z"]
 
 [trajectory]
 # machine-units / second^2
-path_acceleration = 5.1
+path_acceleration = 10
 # machine-units / second^3
-path_jerk = 101
+path_jerk = 500
 # machine-units / second
 rapid_velocity = 3.33
 # machine-units
@@ -38,9 +38,9 @@ tangential_jerk = 25.0
 # Global reduced limits used while accelerating into a jog.
 # Controlled jogging stops use the configured physical axis/joint limits.
 # machine-units / second^2
-acceleration = 2.5
+acceleration = 5
 # machine-units / second^3
-jerk = 25.0
+jerk = 100
 
 [pendant]
 enabled = true
@@ -66,24 +66,24 @@ joints = [0]
 minimum = -14.0
 maximum = 13.75
 max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [axes.y]
 joints = [1, 2]
 minimum = 0
 maximum = 33.25
 max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [axes.z]
 joints = [3]
 minimum = -8.5
 maximum = 0.001
 max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 # Stable logical input IDs. The physical backend maps these names and IDs to
 # hardware; Simulation supplies mock transitions without hardware data.
@@ -105,8 +105,8 @@ coordinate_scale = 1.0
 minimum = -14.0
 maximum = 13.75
 max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [joints.homing]
 input = "shared_home"
@@ -126,8 +126,8 @@ coordinate_scale = 1.0
 minimum = -0.1
 maximum = 33.25
 max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [joints.homing]
 input = "shared_home"
@@ -147,8 +147,8 @@ coordinate_scale = 1.0
 minimum = -0.1
 maximum = 33.25
 max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [joints.homing]
 input = "y2_home"
@@ -168,8 +168,8 @@ coordinate_scale = 1.0
 minimum = -8.5
 maximum = 0.001
 max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
+max_acceleration = 10
+max_jerk = 500
 
 [joints.homing]
 input = "shared_home"
