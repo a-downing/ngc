@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdio>
 #include <limits>
 #include <utility>
 
@@ -32,6 +33,23 @@ namespace ngc::physical {
 
         bool finitePositive(const double value) noexcept {
             return std::isfinite(value) && value > 0.0;
+        }
+
+        bool reportTransactionFailure(
+            const char *reason,
+            const std::span<const std::uint8_t> request,
+            const std::span<const std::uint8_t> response) noexcept {
+            std::fprintf(stderr, "Huanyang transaction failed (%s): request", reason);
+            for (const auto byte : request) {
+                std::fprintf(stderr, " %02X", static_cast<unsigned int>(byte));
+            }
+            std::fputs(" response", stderr);
+            for (const auto byte : response) {
+                std::fprintf(stderr, " %02X", static_cast<unsigned int>(byte));
+            }
+            std::fputc('\n', stderr);
+
+            return false;
         }
     }
 
@@ -292,8 +310,7 @@ namespace ngc::physical {
         return transaction(
                 FUNCTION_WRITE_CONTROL, data,
                 response, responseSize)
-            && response[2] == 1
-            && response[3] == 0;
+            && response[2] == 1;
     }
 
     bool HuanyangSpindleHardware::readStatus(
@@ -337,15 +354,31 @@ namespace ngc::physical {
             static_cast<std::uint8_t>(crc);
         request[requestSize + 1] =
             static_cast<std::uint8_t>(crc >> 8);
+        const auto sentRequest = std::span(request).first(requestSize + 2);
         if (!m_transport->exchange(
-                std::span(request).first(requestSize + 2),
-                response, responseSize)
-            || responseSize < 5
-            || responseSize !=
-                static_cast<std::size_t>(response[2]) + 5
-            || response[0] != m_configuration.slaveAddress
-            || response[1] != function) {
-            return false;
+                sentRequest, response, responseSize)) {
+            return reportTransactionFailure(
+                "serial exchange", sentRequest,
+                response.first(std::min(responseSize, response.size())));
+        }
+        const auto receivedResponse = response.first(
+            std::min(responseSize, response.size()));
+        if (responseSize < 5) {
+            return reportTransactionFailure(
+                "short response", sentRequest, receivedResponse);
+        }
+        if (responseSize
+            != static_cast<std::size_t>(response[2]) + 5) {
+            return reportTransactionFailure(
+                "response length", sentRequest, receivedResponse);
+        }
+        if (response[0] != m_configuration.slaveAddress) {
+            return reportTransactionFailure(
+                "slave address", sentRequest, receivedResponse);
+        }
+        if (response[1] != function) {
+            return reportTransactionFailure(
+                "function", sentRequest, receivedResponse);
         }
         const auto receivedCrc = static_cast<std::uint16_t>(
             response[responseSize - 2]
@@ -353,7 +386,12 @@ namespace ngc::physical {
         const auto calculatedCrc = huanyangCrc16(
             response.first(responseSize - 2));
 
-        return receivedCrc == calculatedCrc;
+        if (receivedCrc != calculatedCrc) {
+            return reportTransactionFailure(
+                "CRC", sentRequest, receivedResponse);
+        }
+
+        return true;
     }
 
     std::expected<std::unique_ptr<SpindleHardware>, std::string>
