@@ -136,11 +136,12 @@ target_include_directories(ngc_operator PUBLIC src/include)
 target_link_libraries(ngc_operator PUBLIC ngc_core ngc_pendant)
 ngc_target_defaults(ngc_operator)
 
+include(tests/fixtures.cmake)
+
 add_executable(ngc_operator_tests src/operator/test.cpp)
-target_link_libraries(ngc_operator_tests PRIVATE ngc_operator)
+target_link_libraries(ngc_operator_tests PRIVATE ngc_test_fixtures ngc_operator)
 ngc_target_defaults(ngc_operator_tests)
 add_test(NAME ngc_operator_tests COMMAND ngc_operator_tests)
-set_tests_properties(ngc_operator_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 
 add_library(ngc_imgui STATIC
         ${IMGUI_DIR}/backends/imgui_impl_glfw.cpp
@@ -183,18 +184,14 @@ add_executable(ngc_tests
     src/test.cpp
 )
 target_include_directories(ngc_tests PRIVATE src)
-target_link_libraries(ngc_tests PRIVATE ngc_core glm::glm-header-only PathTempo::PathTempo)
+target_link_libraries(ngc_tests PRIVATE ngc_test_fixtures ngc_core glm::glm-header-only PathTempo::PathTempo)
 ngc_target_defaults(ngc_tests)
 add_test(NAME ngc_tests COMMAND ngc_tests)
-set_tests_properties(ngc_tests PROPERTIES
-    WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}")
 
 add_executable(ngc_machine_configuration_tests
     src/MachineConfigurationTests.cpp
 )
-target_compile_definitions(ngc_machine_configuration_tests
-    PRIVATE NGC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
-target_link_libraries(ngc_machine_configuration_tests PRIVATE ngc_core)
+target_link_libraries(ngc_machine_configuration_tests PRIVATE ngc_test_fixtures ngc_core)
 ngc_target_defaults(ngc_machine_configuration_tests)
 add_test(NAME ngc_machine_configuration_tests
     COMMAND ngc_machine_configuration_tests)
@@ -202,25 +199,25 @@ add_test(NAME ngc_machine_configuration_tests
 add_executable(ngc_emergency_stop_tests
     src/EmergencyStopTests.cpp
 )
-target_link_libraries(ngc_emergency_stop_tests PRIVATE ngc_core)
+target_link_libraries(ngc_emergency_stop_tests PRIVATE ngc_test_fixtures ngc_core)
 ngc_target_defaults(ngc_emergency_stop_tests)
 add_test(NAME ngc_emergency_stop_tests COMMAND ngc_emergency_stop_tests)
-set_tests_properties(ngc_emergency_stop_tests
-    PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+
+add_executable(ngc_production_executor_tests
+    src/ProductionExecutorCoreTests.cpp
+)
+target_link_libraries(ngc_production_executor_tests PRIVATE ngc_core)
+ngc_target_defaults(ngc_production_executor_tests)
+if(WIN32)
+    # Several tests place the fixed-capacity executor and plan buffers on the stack.
+    target_link_options(ngc_production_executor_tests PRIVATE "LINKER:/STACK:8388608")
+endif()
+add_test(NAME ngc_production_executor_tests COMMAND ngc_production_executor_tests)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
-    add_executable(ngc_production_executor_tests
-        src/ProductionExecutorCoreTests.cpp
-    )
-    target_link_libraries(ngc_production_executor_tests PRIVATE ngc_core)
-    ngc_target_defaults(ngc_production_executor_tests)
-    add_test(NAME ngc_production_executor_tests COMMAND ngc_production_executor_tests)
-
     add_executable(ngc_mesa_tests src/MesaHostMot2Tests.cpp)
-    target_compile_definitions(
-        ngc_mesa_tests PRIVATE NGC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_link_libraries(
-        ngc_mesa_tests PRIVATE
+        ngc_mesa_tests PRIVATE ngc_test_fixtures
         ngc_mesa_executor ngc_mesa_configuration)
     ngc_target_defaults(ngc_mesa_tests)
     add_test(NAME ngc_mesa_tests COMMAND ngc_mesa_tests)
@@ -228,12 +225,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(
         ngc_physical_backend_tests
         src/PhysicalBackendTests.cpp)
-    target_compile_definitions(
-        ngc_physical_backend_tests
-        PRIVATE NGC_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
     target_link_libraries(
         ngc_physical_backend_tests
-        PRIVATE ngc_spindle_huanyang)
+        PRIVATE ngc_test_fixtures ngc_spindle_huanyang)
     ngc_target_defaults(ngc_physical_backend_tests)
     add_test(
         NAME ngc_physical_backend_tests
@@ -248,17 +242,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(
         NAME ngc_ipc_test_peer_configuration
         COMMAND ngc_ipc_test_peer
-            --machine-configuration ${CMAKE_SOURCE_DIR}/machine.toml
+            --machine-configuration ${NGC_TEST_DIR}/machine.toml
             --backend-configuration
-                ${CMAKE_SOURCE_DIR}/ipc_test_peer.toml
+                ${NGC_TEST_DIR}/ipc_test_peer.toml
             --validate-config-only)
 
     add_executable(ngc_ipc_tests src/IpcTests.cpp)
     target_include_directories(ngc_ipc_tests PRIVATE src)
-    target_link_libraries(ngc_ipc_tests PRIVATE ngc_core)
+    target_link_libraries(ngc_ipc_tests PRIVATE ngc_test_fixtures ngc_core)
     ngc_target_defaults(ngc_ipc_tests)
     add_test(NAME ngc_ipc_tests COMMAND ngc_ipc_tests $<TARGET_FILE:ngc_ipc_test_peer>)
-    set_tests_properties(ngc_ipc_tests PROPERTIES WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
 endif()
 
 add_executable(ngc_simulation_diagnostic tools/ngc_simulation_diagnostic.cpp)
@@ -302,7 +295,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         NAME ngc_huanyang_spindle_configuration
         COMMAND ngc_huanyang_spindle_diagnostic
             --backend-configuration
-                ${CMAKE_SOURCE_DIR}/physical_backend.toml
+                ${NGC_TEST_DIR}/physical_backend.toml
             --validate-config-only)
 
     add_executable(ngc_mesa_backend tools/ngc_mesa_backend.cpp)
@@ -314,9 +307,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(
         NAME ngc_mesa_backend_configuration
         COMMAND ngc_mesa_backend
-            --machine-configuration ${CMAKE_SOURCE_DIR}/machine.toml
+            --machine-configuration ${NGC_TEST_DIR}/machine.toml
             --backend-configuration
-                ${CMAKE_SOURCE_DIR}/physical_backend.toml
+                ${NGC_TEST_DIR}/physical_backend.toml
             --validate-config-only)
 
     add_executable(

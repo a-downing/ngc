@@ -559,10 +559,10 @@ namespace {
     void testLoadsProposedMesaBackendConfiguration() {
         const auto configuration =
             ngc::mesa::loadMesaBackendConfiguration(
-                std::filesystem::path(NGC_SOURCE_DIR)
+                std::filesystem::path(NGC_TEST_DIR)
                     / "physical_backend.toml");
         const auto machine = ngc::loadMachineConfiguration(
-            std::filesystem::path(NGC_SOURCE_DIR)
+            std::filesystem::path(NGC_TEST_DIR)
                 / "machine.toml");
         auto ioProgram =
             configuration && machine

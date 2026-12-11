@@ -411,7 +411,7 @@ namespace ngc {
 
     bool ProductionExecutorCore::tryTakeSnapshot(
         ExecutionSnapshot &snapshot) noexcept {
-        return m_snapshots.tryPop(snapshot);
+        return m_snapshots.consumeLatest(snapshot);
     }
 
     void ProductionExecutorCore::restoreStationaryState(
@@ -427,7 +427,7 @@ namespace ngc {
         ExecutionEvent event;
         while (m_events.tryPop(event)) { }
         ExecutionSnapshot snapshot;
-        while (m_snapshots.tryPop(snapshot)) { }
+        static_cast<void>(m_snapshots.consumeLatest(snapshot));
 
         m_snapshot = {};
         m_snapshot.state = BackendState::Disabled;
@@ -2906,7 +2906,7 @@ namespace ngc {
 
     void ProductionExecutorCore::publishSnapshot() noexcept {
         refreshSnapshot();
-        static_cast<void>(m_snapshots.tryPush(m_snapshot));
+        m_snapshots.publish(m_snapshot);
     }
 
     void ProductionExecutorCore::refreshSnapshot() noexcept {

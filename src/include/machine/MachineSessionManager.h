@@ -1271,8 +1271,6 @@ private:
         {
             std::scoped_lock lock(m_timedSnapshotMutex);
             m_stopTimedSnapshotService = false;
-            m_latestTimedBackendSnapshot.reset();
-            m_latestRealtimeTiming.reset();
         }
         m_timedSnapshotThread = std::thread([this] {
             const auto drainLatest = [&] {
@@ -1769,6 +1767,13 @@ private:
             const auto preserve = start.preserveState;
             const auto startingPosition = m_snapshot.machinePosition;
             const auto startingJoints = m_snapshot.joints;
+            // snapshot() overlays the timed observation as soon as the program
+            // is visible. Clear the preceding epoch while still holding m_mutex.
+            {
+                std::scoped_lock snapshotLock(m_timedSnapshotMutex);
+                m_latestTimedBackendSnapshot.reset();
+                m_latestRealtimeTiming.reset();
+            }
             m_running = true; m_programRunning = true; m_stop = false;
             if (!preserve) {
                 m_snapshot = {};

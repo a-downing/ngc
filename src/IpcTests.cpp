@@ -41,7 +41,7 @@ namespace {
     ngc::ExternalExecutorRuntimeConfiguration configuration(
         const std::filesystem::path &peer) {
         const auto machine =
-            ngc::loadMachineConfiguration("machine.toml");
+            ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(machine.has_value(),
                 machine ? "" : machine.error());
         const auto servoPeriod =
@@ -63,7 +63,7 @@ namespace {
             .shutdownTimeout = 2s,
             .peerArguments = {
                 "--machine-configuration",
-                std::filesystem::absolute("machine.toml").string(),
+                std::filesystem::absolute(NGC_TEST_DIR "/machine.toml").string(),
                 "--non-realtime",
             },
         };
@@ -665,7 +665,7 @@ namespace {
     void testConfiguredMachineSessionRunsThroughIpcExecutor(
         const std::filesystem::path &peer,
         const bool realtime) {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(),
                 configuration ? "" : configuration.error());
         require(configuration->machineExecutor.has_value(),
@@ -691,7 +691,7 @@ namespace {
         } else {
             configuration->machineExecutor->backendConfiguration =
                 std::filesystem::absolute(
-                    "ipc_test_peer.toml").lexically_normal();
+                    NGC_TEST_DIR "/ipc_test_peer.toml").lexically_normal();
         }
 
         ngc::MachineSessionManager manager(*configuration);
@@ -1064,7 +1064,7 @@ sub _tool_change[#tool_number] {
             / "ngc-ipc-alternate-machine.toml";
         std::error_code error;
         std::filesystem::copy_file(
-            "machine.toml", alternateMachine,
+            NGC_TEST_DIR "/machine.toml", alternateMachine,
             std::filesystem::copy_options::overwrite_existing,
             error);
         require(!error,

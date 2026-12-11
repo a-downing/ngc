@@ -123,7 +123,6 @@ namespace ngc {
         static constexpr std::size_t EVENT_CAPACITY =
             PLAN_CAPACITY * (MAX_EXECUTION_MARKERS_PER_CHUNK + 5)
             + CONTROL_CAPACITY;
-        static constexpr std::size_t SNAPSHOT_CAPACITY = 4;
         static constexpr std::size_t DIGITAL_INPUT_CAPACITY =
             LOGICAL_DIGITAL_INPUT_CAPACITY;
 
@@ -379,7 +378,8 @@ namespace ngc {
         LatestValueMailbox<ExecutorDemand> m_demandMailbox;
         PlanQueue m_plans;
         SpscChannel<ExecutionEvent, EVENT_CAPACITY> m_events;
-        SpscChannel<ExecutionSnapshot, SNAPSHOT_CAPACITY> m_snapshots;
+        // A delayed observer must still see the terminal pose after ticking stops.
+        LatestValueMailbox<ExecutionSnapshot> m_snapshots;
         std::atomic<std::uint64_t> m_queuedNormalMotionNanoseconds{0};
         std::atomic<std::uint32_t> m_queuedExecutionItems{0};
         std::atomic<std::uint32_t> m_queuedControls{0};

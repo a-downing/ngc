@@ -23,7 +23,7 @@ namespace {
     }
 
     void testPendantStepBuildsConfiguredIncrementalJog() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::JogController controller(*configuration);
         ngc::SimulationSnapshot snapshot;
@@ -79,7 +79,7 @@ namespace {
     }
 
     void testPendantCancellationStopsAndClearsQueuedMotion() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::JogController controller(*configuration);
         ngc::SimulationSnapshot snapshot;
@@ -111,7 +111,7 @@ namespace {
     }
 
     void testPendantRejectsUnhomedOrBusyDelayedMotion() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::JogController controller(*configuration);
         ngc::SimulationSnapshot snapshot;
@@ -140,7 +140,7 @@ namespace {
     }
 
     void testPendantStepExecutesAsConfiguredAxisMotion() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::JogController controller(*configuration);
         ngc::SimulationSnapshot simulation;
@@ -195,7 +195,7 @@ namespace {
     }
 
     void testPendantVelocityUsesStableTokenUpdatesAndDeadManStop() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::JogController controller(*configuration);
         ngc::SimulationSnapshot snapshot;
@@ -278,7 +278,7 @@ namespace {
     }
 
     void testPendantTouchOffStagesTargetCoordinateUntilDoubleClick() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::operator_control::TouchOffController controller(*configuration);
         controller.consume(ngc::pendant::SelectionChanged {

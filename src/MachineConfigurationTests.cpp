@@ -71,8 +71,8 @@ namespace {
                     expected, configuration.error()));
     }
 
-    void testRepositoryConfigurationLoads() {
-        const auto path = std::filesystem::path {NGC_SOURCE_DIR} / "machine.toml";
+    void testFixtureConfigurationLoads() {
+        const auto path = std::filesystem::path {NGC_TEST_DIR} / "machine.toml";
         const auto configuration = ngc::loadMachineConfiguration(path);
         require(configuration.has_value(),
                 configuration ? "" : configuration.error());
@@ -95,7 +95,7 @@ namespace {
     }
 
     void testAxisMotionLimitsAccountForEveryMappedJointScale() {
-        const auto path = std::filesystem::path {NGC_SOURCE_DIR} / "machine.toml";
+        const auto path = std::filesystem::path {NGC_TEST_DIR} / "machine.toml";
         auto source = readFile(path);
         replaceFirst(source,
                      "[axes.y]\njoints = [1, 2]\nminimum = 0\nmaximum = 33.25\n"
@@ -138,7 +138,7 @@ namespace {
     }
 
     void testUnsupportedHomingModesAreRejected() {
-        const auto path = std::filesystem::path {NGC_SOURCE_DIR} / "machine.toml";
+        const auto path = std::filesystem::path {NGC_TEST_DIR} / "machine.toml";
         const auto source = readFile(path);
 
         auto mutation = source;
@@ -172,9 +172,8 @@ namespace {
     }
 
     void testMachineExecutorRequiresServoPeriod() {
-        const auto path = std::filesystem::path {NGC_SOURCE_DIR} / "machine.toml";
-        auto source = readFile(path);
-        replaceFirst(source, "servo_period = 0.001\n\n[feed_hold]", "\n[feed_hold]");
+        auto source = readFile(NGC_TEST_DIR "/simulation.toml");
+        source += "\n[machine_executor]\nexecutable = \"ngc_ipc_test_peer\"\n";
 
         requireRejected(source, "servo_period");
     }
@@ -182,7 +181,7 @@ namespace {
 
 int main() {
     try {
-        testRepositoryConfigurationLoads();
+        testFixtureConfigurationLoads();
         testJointCoordinateRangeAppliesAndOrdersScale();
         testAxisMotionLimitsAccountForEveryMappedJointScale();
         testUnsupportedHomingModesAreRejected();

@@ -146,7 +146,7 @@ namespace {
     }
 
     void testSimulationEmergencyStopThenHoming() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(),
                 configuration ? "" : configuration.error());
         ngc::MachineSessionManager manager(*configuration);
@@ -198,7 +198,7 @@ namespace {
     }
 
     void testSimulationEmergencyStopClearsInterruptedToolCompensation() {
-        auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(),
                 configuration ? "" : configuration.error());
         ngc::MachineSessionManager manager(*configuration);

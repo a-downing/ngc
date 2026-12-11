@@ -393,168 +393,8 @@ sub _tool_change[#tool_number] {
         return source;
     }
 
-    std::expected<ngc::MachineConfiguration,std::string> fixtureMachineConfiguration() {
-        constexpr std::string_view source=R"TOML(
-[machine]
-units = "inch"
-coordinates = ["x", "y", "z"]
-[trajectory]
-path_acceleration = 25.1
-path_jerk = 101
-rapid_velocity = 3.33
-arc_chord_tolerance = 0.0001
-lookahead_duration = 2.0
-[simulation]
-servo_period = 0.001
-scheduler_period = 0.01
-[feed_hold]
-tangential_acceleration = 5.0
-tangential_jerk = 25.0
-[jogging]
-acceleration = 5.0
-jerk = 25.0
-[pendant]
-enabled = true
-driver = "vistacnc_p2s"
-[pendant.step]
-fine_distance = 0.001
-coarse_distance = 0.01
-[pendant.velocity]
-full_scale_counts_per_second = 400.0
-max_velocity_percent = 100
-lease_duration = 0.1
-[axes.x]
-joints = [0]
-minimum = -14.0
-maximum = 13.75
-max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
-[axes.y]
-joints = [1, 2]
-minimum = 0
-maximum = 33.25
-max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
-[axes.z]
-joints = [3]
-minimum = -8.5
-maximum = 0.001
-max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
-[digital_inputs]
-tool_probe = 0
-shared_home = 1
-y2_home = 2
-[probing]
-input = "tool_probe"
-condition = "active"
-[[joints]]
-id = 0
-name = "x"
-axis = "x"
-coordinate_scale = 1.0
-minimum = -14.0
-maximum = 13.75
-max_velocity = 3.33333333333
-max_acceleration = 5.1
-max_jerk = 101
-[joints.homing]
-input = "shared_home"
-condition = "active"
-home_position = 12.75
-switch_position = 13.85
-search_velocity = 0.6
-latch_velocity = 0.06
-backoff_distance = 0.25
-final_velocity = 0.0
-[[joints]]
-id = 1
-name = "y1"
-axis = "y"
-coordinate_scale = 1.0
-minimum = -0.1
-maximum = 33.25
-max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
-[joints.homing]
-input = "shared_home"
-condition = "active"
-home_position = 1
-switch_position = -0.1
-search_velocity = -0.6
-latch_velocity = -0.06
-backoff_distance = 0.25
-final_velocity = 0.0
-[[joints]]
-id = 2
-name = "y2"
-axis = "y"
-coordinate_scale = 1.0
-minimum = -0.1
-maximum = 33.25
-max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
-[joints.homing]
-input = "y2_home"
-condition = "active"
-home_position = 1
-switch_position = -0.14
-search_velocity = -0.6
-latch_velocity = -0.06
-backoff_distance = 0.25
-final_velocity = 0.0
-[[joints]]
-id = 3
-name = "z"
-axis = "z"
-coordinate_scale = 1.0
-minimum = -8.5
-maximum = 0.001
-max_velocity = 3.33333333333
-max_acceleration = 25.1
-max_jerk = 101
-[joints.homing]
-input = "shared_home"
-condition = "active"
-home_position = -1
-switch_position = 0.1
-search_velocity = 0.6
-latch_velocity = 0.06
-backoff_distance = 0.25
-final_velocity = 0.0
-[homing]
-require_before_motion = false
-[[homing.groups]]
-name = "z"
-sequence = 0
-joints = [3]
-[[homing.groups]]
-name = "x"
-sequence = 1
-joints = [0]
-[[homing.groups]]
-name = "y_gantry"
-sequence = 2
-joints = [1, 2]
-start_together = true
-stop_each_joint_on_trigger = true
-final_move_together = true
-)TOML";
-        const auto path=std::filesystem::temp_directory_path()/"ngc-machine-fixture.toml";
-        {
-            std::ofstream file(path,std::ios::binary|std::ios::trunc);
-            if(!file) return std::unexpected("failed to create machine configuration fixture");
-            file.write(source.data(),static_cast<std::streamsize>(source.size()));
-            if(!file) return std::unexpected("failed to write machine configuration fixture");
-        }
-        auto configuration=ngc::loadMachineConfiguration(path);
-        std::filesystem::remove(path);
-        return configuration;
+    std::expected<ngc::MachineConfiguration, std::string> fixtureMachineConfiguration() {
+        return ngc::loadMachineConfiguration(NGC_TEST_DIR "/simulation.toml");
     }
 
     void require(const bool condition, const std::string_view message) {
@@ -2391,7 +2231,8 @@ final_move_together = true
         runtime.serviceImmediate();
         require(bridge.service(false),
                 "IPC shutdown fixture should retain a blocked snapshot");
-        for (std::size_t index = 0; index < ngc::ProductionExecutorCore::SNAPSHOT_CAPACITY; ++index) {
+        // Publish newer observations while the IPC snapshot ring remains blocked.
+        for (int index = 0; index < 4; ++index) {
             runtime.serviceImmediate();
         }
 
@@ -3581,9 +3422,25 @@ G57 G1 X0.6
         auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(),
                 configuration ? "" : configuration.error());
-        auto toolChange = ngc::readFile("autoload/tool_change.ngc");
-        require(toolChange.has_value(),
-                toolChange ? "" : toolChange.error().what());
+        constexpr std::string_view CALIBRATING_TOOL_CHANGE = R"NGC(
+sub _tool_change[#tool_number] {
+    G90 G20 G49
+    G53 G0 Z#5163
+    M0
+    G10 L2 P9 X-12 Y3 Z-6
+    G59.3
+    G0 X0 Y0
+    G0 Z4
+    G38.3 F50 Z0
+    if #5070 == 0 { return 0 }
+    G91 G0 Z0.25
+    G90 G38.3 F10 Z0
+    if #5070 == 0 { return 0 }
+    G10 L11 P#tool_number Z0
+    G53 G0 Z#5163
+    return 1
+}
+)NGC";
 
         constexpr std::string_view MAIN = R"NGC(
 G10 L2 P1 X-2 Y3 Z-5
@@ -3611,7 +3468,7 @@ G1 F60 X2
         });
         worker.setTickMultiplier(10);
         require(worker.start(authority, {
-                    {*toolChange, "autoload/tool_change.ngc"},
+                    {std::string(CALIBRATING_TOOL_CHANGE), "fixture/tool_change.ngc"},
                     {std::string(MAIN), "post-tool-change-motion.ngc"},
                 }, tools),
                 "calibrating tool-change presentation simulation should start");
@@ -5672,6 +5529,47 @@ G1 F60 X2
         return span;
     }
 
+    void testDelayedSnapshotReaderSeesCompletedMotion() {
+        ngc::SimulationExecutor executor(0.001);
+        const auto submit = [&](const ngc::ControlRequest &request) {
+            require(executor.trySubmit(request) == ngc::SubmitResult::Submitted,
+                    "delayed snapshot reader setup should accept control");
+            executor.serviceImmediate();
+        };
+        submit(ngc::ResetRequest{1, 7});
+        submit(ngc::EnableRequest{2});
+
+        ngc::PlanChunk chunk;
+        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.epoch = 7;
+        chunk.id = 11;
+        chunk.branch = 21;
+        require(chunk.normalMotion.push(linearSpan(100, 0.0, 1.0, 0.025))
+                    && chunk.stopTail.push(linearSpan(101, 1.0, 1.0, 0.005)),
+                "delayed snapshot reader plan should fit");
+        chunk.branchState.position.x = 1.0;
+        chunk.stopState.position.x = 1.0;
+        require(executor.tryPublish(chunk) == ngc::PublishResult::Published,
+                "delayed snapshot reader plan should publish");
+        submit(ngc::StartRequest{3, chunk.epoch});
+
+        // Simulate a reader descheduled until the entire batch has finished.
+        for (int tick = 0; tick < 40; ++tick) {
+            executor.advanceTick();
+        }
+        const auto finalState = executor.currentSnapshot();
+        require(finalState.state == ngc::BackendState::Held, "executor should have reached its stop");
+        requireNear(finalState.commanded.position.x, 1.0, "executor should have reached X1");
+
+        ngc::ExecutionSnapshot observed;
+        require(executor.tryTakeSnapshot(observed), "completed motion should publish a snapshot");
+        while (executor.tryTakeSnapshot(observed)) { }
+        requireNear(observed.commanded.position.x, finalState.commanded.position.x,
+                    "draining snapshots after completion must recover the final planner origin");
+        require(observed.state == finalState.state && observed.epoch == chunk.epoch,
+                "the completed epoch should retain its held state");
+    }
+
     void testMockMotionBackendUsesProductionTransportContract() {
         ngc::MockMotionBackend backend;
         ngc::PlanChunk invalid;
@@ -6553,7 +6451,7 @@ G1 F60 X2
     }
 
     void testMachineSessionManagerFeedHoldReachesPausedAtRest() {
-        const auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::MachineSessionManager worker(*configuration);
         const auto authority = worker.state().authority;
@@ -6627,7 +6525,7 @@ G1 F60 X2
     }
 
     void testMachineSessionManagerStopBrakesAndAbandonsProgram() {
-        const auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::MachineSessionManager worker(*configuration);
         const auto authority = worker.state().authority;
@@ -6702,7 +6600,7 @@ G1 F60 X2
     }
 
     void testMachineSessionManagerFeedHoldResumesProbeApproach() {
-        const auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::MachineSessionManager worker(*configuration);
         const auto authority = worker.state().authority;
@@ -6759,7 +6657,7 @@ G1 F60 X2
     }
 
     void testMachineSessionManagerReconcilesEarlyProbeBeforeG64Motion() {
-        const auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::MachineSessionManager worker(*configuration);
         const auto authority = worker.state().authority;
@@ -6803,7 +6701,7 @@ G1 F60 X2
     }
 
     void testMachineSessionManagerProbeContactSupersedesFeedHold() {
-        const auto configuration = ngc::loadMachineConfiguration("machine.toml");
+        const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::MachineSessionManager worker(*configuration);
         const auto authority = worker.state().authority;
@@ -8668,26 +8566,26 @@ G1 F60 X2
                     && configuration->toolTableStores.machine
                         != configuration->toolTableStores.simulation,
                 "machine configuration should provide isolated typed tool-table paths");
-        const auto repositoryConfiguration =
-            ngc::loadMachineConfiguration("machine.toml");
-        require(repositoryConfiguration.has_value(),
-                repositoryConfiguration
-                    ? "" : repositoryConfiguration.error());
-        require(repositoryConfiguration->machineExecutor.has_value()
-                    && repositoryConfiguration->machineExecutor
+        const auto executorConfiguration =
+            ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
+        require(executorConfiguration.has_value(),
+                executorConfiguration
+                    ? "" : executorConfiguration.error());
+        require(executorConfiguration->machineExecutor.has_value()
+                    && executorConfiguration->machineExecutor
                            ->executable.is_absolute()
-                    && !repositoryConfiguration->machineExecutor
+                    && !executorConfiguration->machineExecutor
                             ->executable.filename().empty()
-                    && repositoryConfiguration->machineExecutor
+                    && executorConfiguration->machineExecutor
                            ->machineConfiguration.filename()
                         == "machine.toml"
-                    && repositoryConfiguration->machineExecutor
+                    && executorConfiguration->machineExecutor
                            ->backendConfiguration.has_value()
-                    && repositoryConfiguration->machineExecutor
+                    && executorConfiguration->machineExecutor
                            ->backendConfiguration->is_absolute()
-                    && !repositoryConfiguration->machineExecutor
+                    && !executorConfiguration->machineExecutor
                             ->backendConfiguration->filename().empty()
-                    && repositoryConfiguration->machineExecutor->servoPeriod
+                    && executorConfiguration->machineExecutor->servoPeriod
                         == 0.001,
                 "machine configuration should enable a resolved external Machine executor");
 
@@ -9306,6 +9204,7 @@ int main() {
         testMachineSessionManagerPublishesOwnedParameterSnapshot();
         testPreviewImportsSelectedPersistentWorkOffsets();
         testMachineSessionViewDerivesOperatorControls();
+        testDelayedSnapshotReaderSeesCompletedMotion();
         testInProcessSimulationRuntimePersistsAcrossTimedEpochs();
         testInProcessSimulationServiceRequestsSerializeEmergencyStop();
 #ifdef __linux__

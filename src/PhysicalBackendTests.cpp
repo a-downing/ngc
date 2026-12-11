@@ -318,7 +318,7 @@ namespace {
     void testLoadsPhysicalBackendConfiguration() {
         const auto configuration =
             ngc::physical::loadPhysicalBackendConfiguration(
-                std::filesystem::path(NGC_SOURCE_DIR)
+                std::filesystem::path(NGC_TEST_DIR)
                 / "physical_backend.toml");
         require(
             configuration.has_value(),
@@ -339,7 +339,7 @@ namespace {
         const auto &spindle = *configuration->spindle;
         require(
             !spindle.enabled,
-            "uncommissioned spindle must remain disabled");
+            "disabled spindle setting should be preserved");
         require(
             spindle.device == "/dev/ttyUSB0"
                 && spindle.baud == 9600

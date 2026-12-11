@@ -246,9 +246,8 @@ and by a hardware-free external test peer. There is no HAL component.
 loads and cross-validates the typed machine and physical-backend
 configurations. The physical-backend configuration owns the executor host
 policy and composes independent Mesa motion and optional spindle roles;
-`MesaBackendConfiguration` remains limited to Mesa motion hardware. The
-current Huanyang spindle role is typed and
-validated but disabled. `PhysicalExecutorIo` composes motion I/O with
+`MesaBackendConfiguration` remains limited to Mesa motion hardware. The checked-in
+`physical_backend.toml` enables the Huanyang spindle role. `PhysicalExecutorIo` composes motion I/O with
 an optional `SpindleHardware` behind a bounded RT-to-NRT `SpindleWorker`;
 serial communication never runs in the servo cycle, and worker shutdown or a
 latched spindle communication fault requests the spindle safe stop. The worker
@@ -265,15 +264,14 @@ CRC. Startup establishes stop before reading and validating PD004, PD005,
 PD011, and PD141 through PD144. Commands write bounded frequency before
 forward/reverse control, status polling reports scaled speed and current, and
 every response is checked for slave, function, payload length, echoed selector
-or frequency, control-status acknowledgement, and CRC. The configured spindle
-remains disabled pending physical
-commissioning. `ngc_huanyang_spindle_diagnostic` is the standalone NRT
+or frequency, control-status acknowledgement, and CRC.
+`ngc_huanyang_spindle_diagnostic` is the standalone NRT
 commissioning boundary. Its default operation establishes Stop, reports the
 validated setup parameters, and polls status without commanding Run. Only the
 explicit `--command-test-speed` path performs bounded CW, Stop-to-zero, CCW,
 and Stop-to-zero phases. Signal interruption, normal destruction, and failures
 attempt the safe spindle stop.
-The process discovers and validates the 7I96, compiles the bounded digital-I/O
+`ngc_mesa_backend` discovers and validates the 7I96, compiles the bounded digital-I/O
 program, constructs `MesaProductionExecutorIo`, then starts
 `HostedExecutorRuntime` and bridges it over the existing production IPC
 rings without synthetic triggered inputs.
@@ -324,10 +322,10 @@ machine units from the move start. The peer lengthens its private copy of a
 shorter triggered joint approach to leave trigger and stopping room. This
 exists only so automated production-IPC tests can exercise probing and homing;
 it does not fake other physical inputs.
-On Linux, `[machine_executor]` configures this process as the application's selectable Machine
-target for development without hardware; unavailable physical I/O operations
-must fail or use explicit peer-owned synthetic policy rather than falling back
-to `MockMotionBackend`. Preserve the separation
+On Linux, the checked-in `[machine_executor]` selects `ngc_mesa_backend`.
+Hardware-free IPC tests explicitly select `ngc_ipc_test_peer`. Unavailable
+physical I/O operations must fail or use explicit peer-owned synthetic policy.
+Never fall back to Simulation for Machine operations. Preserve the separation
 between interpretation, geometry preparation, trajectory planning, execution,
 and hardware access. Never make geometry construction depend on whether the
 consumer is Preview or Simulation.
@@ -400,15 +398,20 @@ persistence boundaries. Program and MDI epochs reuse that session-owned table
 instead of receiving an application-owned copy. Synthetic homing input policy
 and service-clock advancement for homing and jogging remain in
 `InProcessSimulationRuntime`.
+The executor core publishes observations through a single-producer,
+single-consumer latest-value mailbox so a delayed reader retains the final
+commanded position when ticking stops. Execution events remain ordered.
 During timed program epochs, the facade's dedicated snapshot service is the
 sole consumer of backend execution snapshots and maintains a latest-value NRT
 observation independently of geometry and trajectory-planning work. GUI
-snapshots overlay that observation so presentation position cannot stall while
-the selected runtime continues executing.
+snapshots overlay that observation during program execution. The host drains
+and applies the final observation before publishing completion. It clears the
+cached observation and timing under the session lock before exposing a new
+program or MDI epoch so stale positions and faults cannot cross that boundary.
 
 The intended evolution toward persistent Simulation and Machine sessions, isolated parameter persistence, Machine-to-Simulation branching, and a separate composed physical-backend executable is documented in [Machine sessions, persistent Simulation, and the physical backend](docs/machine_session_backend_architecture.md). Treat its remaining session and backend phases as a design and implementation roadmap, not as a description of functionality that already exists.
 
-`Memory` explicitly exports and imports only predefined nonvolatile canonical cells. The strict version-1 parameter store is parsed and written by NRT application code with complete validation and atomic replacement. Simulation loads `simulation_parameters.var` at application startup and saves it at orderly shutdown; `machine_parameters.var` is a separate typed configuration path reserved for the future Machine session. A failed Simulation load remains visible and inhibits overwriting that invalid store during shutdown. Tool tables use the same isolation model: startup migrates the legacy `tool_table.txt` into complete `machine_tool_table.txt` and `simulation_tool_table.txt` stores only when neither isolated store exists, and rejects a partial migration. Simulation owns its live tool table across program and MDI epochs, persists changes only to the Simulation store, and synchronizes `G10 L11` after prior motion before calibrating a complete tool record against G59.3.
+`Memory` explicitly exports and imports only predefined nonvolatile canonical cells. The strict version-1 parameter store is parsed and written by NRT application code with complete validation and atomic replacement. Startup initializes `simulation_parameters.var` for Simulation and `machine_parameters.var` for Machine when available. Orderly shutdown saves only successfully initialized stores. A failed load remains visible and prevents overwriting that invalid store at shutdown. Tool tables use the same isolation model: startup migrates the legacy `tool_table.txt` into complete `machine_tool_table.txt` and `simulation_tool_table.txt` stores only when neither isolated store exists, and rejects a partial migration. Each session owns its live tool table across program and MDI epochs, persists changes only to its own store, and synchronizes `G10 L11` after prior motion before calibrating a complete tool record against G59.3.
 
 Pendant device access is NRT and separate from `MotionBackend`. `HidTransport` owns platform HID discovery and report I/O, while model drivers such as `vista_cnc_p2s::Driver` own device report framing, decoding, and display payloads. A model device-session manager owns its reader thread, cumulative wheel counts, ordered control-change events, latest snapshot, display serialization, and cancellation; heartbeat-only reports update its snapshot without filling the control-event queue. VistaCNC P2-S reads have a two-second report deadline, after which the outstanding platform read is cancelled and the session disconnects. Keep Windows handles and Linux HIDAPI handles behind the transport boundary; pendant drivers and managers must not call `Machine` or the backend directly.
 
@@ -429,18 +432,23 @@ The supported development environments are Windows and Linux with Clang, Ninja, 
 Configure a fresh Release build with:
 
 ```powershell
-cmake -S . -B build -G Ninja -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_TOOLCHAIN_FILE="$env:VCPKG_ROOT\scripts\buildsystems\vcpkg.cmake"
 ```
 
 Build and test with:
 
 ```powershell
 cmake --build build
-.\build\ngc_tests.exe
-ctest --test-dir build -E "^ngc_tests$" --output-on-failure
+ctest --test-dir build --output-on-failure
 ```
 
-Tests are framework-free executables, with the core suite in `src/test.cpp`. The core suite loads `machine.toml` and `tool_table.txt` relative to its working directory, so run `build\ngc_tests.exe` from the source directory and exclude its build-directory CTest registration as shown above. Project warning flags are target-scoped; dependency targets must not inherit them. Do not override CMake's configuration-specific optimization flags: Debug retains the toolchain's standard unoptimized behavior, runtime checks, assertions, and symbols; Release, RelWithDebInfo, and MinSizeRel retain their toolchain defaults.
+Both platforms run the core suite in `src/test.cpp` and the production executor
+suite in `src/ProductionExecutorCoreTests.cpp`. Keep tests independent of
+operator configuration, tool tables, autoload programs, and the source working
+directory. CMake generates test-only loader and subprocess inputs in
+`build/test-fixtures` from `tests/fixtures.cmake`.
+
+Project warning flags are target-scoped; dependency targets must not inherit them. Do not override CMake's configuration-specific optimization flags: Debug retains the toolchain's standard unoptimized behavior, runtime checks, assertions, and symbols; Release, RelWithDebInfo, and MinSizeRel retain their toolchain defaults.
 
 ## Configuration and interpreter semantics
 
