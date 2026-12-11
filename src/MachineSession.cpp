@@ -435,17 +435,15 @@ namespace ngc {
         ProgramOperationUpdate result;
         result.stoppedPosition = m_programExecution.stoppedPosition();
         const auto controlState = m_programExecution.state();
-        const auto driverState = m_driver.state();
         if (controlState == ProgramExecutionState::Error) {
             result.state = ProgramOperationState::Error;
             result.error = m_programExecution.error().value_or(
                 "machine-session program execution failed");
         } else if (controlState == ProgramExecutionState::StopComplete) {
             result.state = ProgramOperationState::StopComplete;
-        } else if (driverState == PreparedDriverState::Completed) {
+        } else if (controlState == ProgramExecutionState::Completed) {
             result.state = ProgramOperationState::Completed;
-        } else if (controlState == ProgramExecutionState::Paused
-                   || driverState == PreparedDriverState::ProgramPaused) {
+        } else if (controlState == ProgramExecutionState::Paused) {
             result.state = ProgramOperationState::Paused;
         } else if (controlState == ProgramExecutionState::Holding) {
             result.state = ProgramOperationState::Holding;

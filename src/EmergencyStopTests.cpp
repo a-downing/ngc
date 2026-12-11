@@ -145,6 +145,27 @@ namespace {
                 "an inactive Off-session pendant latch could not be reset");
     }
 
+    void testEmergencyStopWhileProgramPaused() {
+        ngc::MachineSessionManager manager;
+        const auto authority = manager.state().authority;
+        require(manager.powerOn(authority), "paused recovery should power on");
+        require(manager.start(authority, {{"M0\nG0 X1\n", "paused.ngc"}}, {}, true),
+                "paused recovery should start");
+        for (int attempt = 0; attempt < 2000 && manager.snapshot().status != ngc::SimulationStatus::Paused; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(manager.snapshot().status == ngc::SimulationStatus::Paused, "M0 should pause the program");
+        require(manager.emergencyStop(), "emergency stop should latch while paused");
+        auto reset = manager.resetEmergencyStop();
+        for (int attempt = 0; !reset && attempt < 2000; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            reset = manager.resetEmergencyStop();
+        }
+        require(reset.has_value(), reset ? "" : reset.error());
+        require(manager.snapshot().machinePosition.x == 0.0, "recovery must not resume the abandoned program");
+        require(manager.powerOn(authority), "recovered session should accept explicit power on");
+    }
+
     void testSimulationEmergencyStopThenHoming() {
         auto configuration = ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(configuration.has_value(),
@@ -276,6 +297,7 @@ int main() {
         testSharedLatchAndResetHandshake();
         testSimulationSessionRecoveryRequiresPowerOn();
         testPendantEmergencyStopUsesSharedLatch();
+        testEmergencyStopWhileProgramPaused();
         testSimulationEmergencyStopThenHoming();
         testSimulationEmergencyStopClearsInterruptedToolCompensation();
     } catch (const std::exception &error) {

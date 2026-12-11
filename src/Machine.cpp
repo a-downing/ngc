@@ -51,7 +51,7 @@ namespace ngc {
             m_pendingProbe.reset();
             m_state = GCodeState::makeDefault();
             const auto num = static_cast<int>(m_memory.read(Var::COORDSYS));
-            m_state.affectState(coordsys(num));
+            m_state.modeCoordSys = static_cast<GCCoord>(coordsys(num));
             m_workOffset = offset(*m_state.modeCoordSys);
         }
 
@@ -333,6 +333,9 @@ namespace ngc {
                     break;
             }
 
+            if (!std::isfinite(startRadius) || !std::isfinite(endRadius)) {
+                return std::unexpected("arc radii must be finite");
+            }
             if(startRadius == 0.0 || endRadius == 0.0) {
                 return std::unexpected("arc radius must be greater than zero");
             }
@@ -366,8 +369,10 @@ namespace ngc {
         }
 
         std::vector<MachineCommand> executeBlock(const Block &block) {
-            GCodeState blockState;
-            for(const auto &word : block.words()) blockState.affectState(word);
+            if (block.blockDelete()) {
+                return {};
+            }
+            const auto blockState = GCodeState::decode(block);
 
             const auto positionCheckpoint = m_pos;
             const auto workOffsetCheckpoint = m_workOffset;
@@ -386,7 +391,7 @@ namespace ngc {
             }
 
             try {
-                return executeBlockImpl(block);
+                return executeBlockImpl(block, blockState);
             } catch(...) {
                 m_pos = positionCheckpoint;
                 m_workOffset = workOffsetCheckpoint;
@@ -406,7 +411,15 @@ namespace ngc {
         std::optional<double> pathTolerance() const { return m_state.pathTolerance; }
 
     private:
-        std::vector<MachineCommand> executeBlockImpl(const Block &block) {
+        static double finiteValue(const double value) {
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("expected a finite numeric value");
+            }
+
+            return value;
+        }
+
+        std::vector<MachineCommand> executeBlockImpl(const Block &block, GCodeState state) {
             std::vector<MachineCommand> commands;
             m_workOffset = offset(*m_state.modeCoordSys);
             m_state.resetModal();
@@ -414,16 +427,6 @@ namespace ngc {
 
             if(!valid) {
                 PANIC("invalid gcode state: {}", valid.error());
-            }
-
-            GCodeState state;
-
-            if(block.blockDelete()) {
-                return commands;
-            }
-
-            for(const auto &word : block.words()) {
-                state.affectState(word);
             }
 
             if(state.modeCoordSys) {
@@ -437,11 +440,15 @@ namespace ngc {
                 m_state.modeUnits = std::exchange(state.modeUnits, std::nullopt);
             }
 
-            if(state.nonModal) {
-                if(m_state.nonModal) {
-                    throw std::runtime_error(std::format("multiple non-modal G-codes in block: {}", block.statement()->text()));
+            // Convert linear words once, before G10 and ordinary motion consume them.
+            const auto scale = linearScale();
+            for (auto *word : {&state.X, &state.Y, &state.Z, &state.I, &state.J, &state.K, &state.F}) {
+                if (*word) {
+                    **word = finiteValue(**word * scale);
                 }
+            }
 
+            if(state.nonModal) {
                 switch(*state.nonModal) {
                     case GCNonModal::G53:
                         m_state.nonModal = std::exchange(state.nonModal, std::nullopt);
@@ -460,7 +467,7 @@ namespace ngc {
                             throw std::runtime_error(std::format("G64 P tolerance must be non-negative: {}",
                                                                  block.statement()->text()));
                         }
-                        m_state.pathTolerance = *std::exchange(state.P, std::nullopt) * linearScale();
+                        m_state.pathTolerance = finiteValue(*std::exchange(state.P, std::nullopt) * linearScale());
                     }
                 } else {
                     m_state.pathTolerance.reset();
@@ -497,10 +504,14 @@ namespace ngc {
             }
 
             if(state.F) {
-                m_state.F = *std::exchange(state.F, std::nullopt) * linearScale();
+                m_state.F = std::exchange(state.F, std::nullopt);
             }
 
-            if(state.S) {
+            const auto speedChanged = state.S.has_value();
+            if (speedChanged) {
+                if (*state.S < 0.0) {
+                    throw std::runtime_error("spindle speed must be non-negative");
+                }
                 m_state.S = std::exchange(state.S, std::nullopt);
             }
 
@@ -523,20 +534,21 @@ namespace ngc {
                 m_state.modeToolChange = std::exchange(state.modeToolChange, std::nullopt);
             }
 
-            if(state.modeSpindle) {
+            const auto spindleCommand = state.modeSpindle.has_value();
+            if (spindleCommand) {
                 m_state.modeSpindle = std::exchange(state.modeSpindle, std::nullopt);
-
-                if(m_state.modeSpindle == MCSpindle::M5) {
-                    commands.emplace_back(SpindleStop{});
-                } else if(m_state.S > 0 && (m_state.modeSpindle == MCSpindle::M3 || m_state.modeSpindle == MCSpindle::M4)) {
-                    const auto dir = m_state.modeSpindle == MCSpindle::M3 ? Direction::CW : Direction::CCW;
-                    commands.emplace_back(SpindleStart{dir, *m_state.S});
-                }
             }
-
-            if (toolChange) {
+            if (toolChange || (spindleCommand && m_state.modeSpindle == MCSpindle::M5)) {
                 m_state.modeSpindle = MCSpindle::M5;
-                commands.emplace_back(SpindleStop {});
+                commands.emplace_back(SpindleStop{});
+            } else if ((spindleCommand || speedChanged) && m_state.modeSpindle != MCSpindle::M5) {
+                // S0 stops output but retains the selected direction for the next S word.
+                if (m_state.S.value_or(0.0) == 0.0) {
+                    commands.emplace_back(SpindleStop{});
+                } else {
+                    const auto direction = m_state.modeSpindle == MCSpindle::M3 ? Direction::CW : Direction::CCW;
+                    commands.emplace_back(SpindleStart{direction, *m_state.S});
+                }
             }
 
             if(state.modeToolOffset) {
@@ -601,19 +613,22 @@ namespace ngc {
             }
 
             bool hasMovement = false;
+            for (auto field : {&GCodeState::X, &GCodeState::Y, &GCodeState::Z,
+                               &GCodeState::A, &GCodeState::B, &GCodeState::C,
+                               &GCodeState::I, &GCodeState::J, &GCodeState::K}) {
+                if (state.*field) {
+                    m_state.*field = std::exchange(state.*field, std::nullopt);
+                    hasMovement = true;
+                }
+            }
 
-            if(state.X) { m_state.X = *std::exchange(state.X, std::nullopt) * linearScale(); hasMovement = true; }
-            if(state.Y) { m_state.Y = *std::exchange(state.Y, std::nullopt) * linearScale(); hasMovement = true; }
-            if(state.Z) { m_state.Z = *std::exchange(state.Z, std::nullopt) * linearScale(); hasMovement = true; }
-            if(state.A) { m_state.A = std::exchange(state.A, std::nullopt); hasMovement = true; }
-            if(state.B) { m_state.B = std::exchange(state.B, std::nullopt); hasMovement = true; }
-            if(state.C) { m_state.C = std::exchange(state.C, std::nullopt); hasMovement = true; }
-            if(state.I) { m_state.I = *std::exchange(state.I, std::nullopt) * linearScale(); hasMovement = true; }
-            if(state.J) { m_state.J = *std::exchange(state.J, std::nullopt) * linearScale(); hasMovement = true; }
-            if(state.K) { m_state.K = *std::exchange(state.K, std::nullopt) * linearScale(); hasMovement = true; }
-
-            if(hasMovement) {
+            if (hasMovement) {
                 commands.emplace_back(handleMotion(block));
+            }
+
+            if (m_state.endsProgram() && m_state.modeSpindle != MCSpindle::M5) {
+                m_state.modeSpindle = MCSpindle::M5;
+                commands.emplace_back(SpindleStop{});
             }
 
             if(!state.empty()) {
@@ -642,43 +657,16 @@ namespace ngc {
                                                          block.statement()->startToken().location(), *m_state.P,
                                                          block.statement()->text()));
                 }
-                auto code = coordsys(*coordinateSystem);
-                auto startAddr = offsetStartAddress(static_cast<GCCoord>(code));
-
-                if(state.X) {
-                    m_state.X = *std::exchange(state.X, std::nullopt) * linearScale();
-                    auto result = m_memory.write(startAddr + 0, *m_state.X, true);
-                    if(!result) { PANIC(); }
-                }
-
-                if(state.Y) {
-                    m_state.Y = *std::exchange(state.Y, std::nullopt) * linearScale();
-                    auto result = m_memory.write(startAddr + 1, *m_state.Y, true);
-                    if(!result) { PANIC(); }
-                }
-
-                if(state.Z) {
-                    m_state.Z = *std::exchange(state.Z, std::nullopt) * linearScale();
-                    auto result = m_memory.write(startAddr + 2, *m_state.Z, true);
-                    if(!result) { PANIC(); }
-                }
-
-                if(state.A) {
-                    m_state.A = std::exchange(state.A, std::nullopt);
-                    auto result = m_memory.write(startAddr + 3, *m_state.A, true);
-                    if(!result) { PANIC(); }
-                }
-
-                if(state.B) {
-                    m_state.B = std::exchange(state.B, std::nullopt);
-                    auto result = m_memory.write(startAddr + 4, *m_state.B, true);
-                    if(!result) { PANIC(); }
-                }
-
-                if(state.C) {
-                    m_state.C = std::exchange(state.C, std::nullopt);
-                    auto result = m_memory.write(startAddr + 5, *m_state.C, true);
-                    if(!result) { PANIC(); }
+                auto address = offsetStartAddress(static_cast<GCCoord>(coordsys(*coordinateSystem)));
+                for (auto field : {&GCodeState::X, &GCodeState::Y, &GCodeState::Z,
+                                   &GCodeState::A, &GCodeState::B, &GCodeState::C}) {
+                    if (state.*field) {
+                        m_state.*field = std::exchange(state.*field, std::nullopt);
+                        if (!m_memory.write(address, *(m_state.*field), true)) {
+                            PANIC();
+                        }
+                    }
+                    ++address;
                 }
 
                 m_workOffset = offset(*m_state.modeCoordSys);
@@ -703,30 +691,18 @@ namespace ngc {
                         block.statement()->text()));
                 }
                 const auto reference = offset(GCCoord::G59_3);
-                if (state.X) {
-                    m_state.X = *std::exchange(state.X, std::nullopt) * linearScale();
-                    tool->x = m_pos.x - reference.x - *m_state.X;
-                }
-                if (state.Y) {
-                    m_state.Y = *std::exchange(state.Y, std::nullopt) * linearScale();
-                    tool->y = m_pos.y - reference.y - *m_state.Y;
-                }
-                if (state.Z) {
-                    m_state.Z = *std::exchange(state.Z, std::nullopt) * linearScale();
-                    tool->z = m_pos.z - reference.z - *m_state.Z;
-                }
-                if (state.A) {
-                    m_state.A = std::exchange(state.A, std::nullopt);
-                    tool->a = m_pos.a - reference.a - *m_state.A;
-                }
-                if (state.B) {
-                    m_state.B = std::exchange(state.B, std::nullopt);
-                    tool->b = m_pos.b - reference.b - *m_state.B;
-                }
-                if (state.C) {
-                    m_state.C = std::exchange(state.C, std::nullopt);
-                    tool->c = m_pos.c - reference.c - *m_state.C;
-                }
+                const auto calibrate = [&](auto field, double position_t::*axis, double &offset) {
+                    if (state.*field) {
+                        m_state.*field = std::exchange(state.*field, std::nullopt);
+                        offset = finiteValue(m_pos.*axis - reference.*axis - *(m_state.*field));
+                    }
+                };
+                calibrate(&GCodeState::X, &position_t::x, tool->x);
+                calibrate(&GCodeState::Y, &position_t::y, tool->y);
+                calibrate(&GCodeState::Z, &position_t::z, tool->z);
+                calibrate(&GCodeState::A, &position_t::a, tool->a);
+                calibrate(&GCodeState::B, &position_t::b, tool->b);
+                calibrate(&GCodeState::C, &position_t::c, tool->c);
                 if (state.R) {
                     m_state.R = std::exchange(state.R, std::nullopt);
                     if (!std::isfinite(*m_state.R) || *m_state.R < 0.0) {
@@ -735,7 +711,7 @@ namespace ngc {
                             block.statement()->startToken().location(),
                             block.statement()->text()));
                     }
-                    tool->diameter = 2.0 * *m_state.R * linearScale();
+                    tool->diameter = finiteValue(2.0 * *m_state.R * linearScale());
                 }
                 m_toolTable.set(*toolNumber, *tool);
                 return;
@@ -888,7 +864,8 @@ namespace ngc {
         }
 
         position_t position() const {
-            return { axis(Axis::X), axis(Axis::Y), axis(Axis::Z), axis(Axis::A), axis(Axis::B), axis(Axis::C) };
+            return { finiteValue(axis(Axis::X)), finiteValue(axis(Axis::Y)), finiteValue(axis(Axis::Z)),
+                     finiteValue(axis(Axis::A)), finiteValue(axis(Axis::B)), finiteValue(axis(Axis::C)) };
         }
 
         position_t offset(const GCCoord code) {

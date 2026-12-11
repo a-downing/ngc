@@ -1997,8 +1997,9 @@ private:
                     m_snapshot.status = ngc::SimulationStatus::Paused;
                     copyTimingSnapshot();
                     m_runtime.releaseRefillOpportunity();
-                    m_cv.wait(lock, [&] {
-                        return m_join
+                    // External faults and peer loss have no local condition-variable notification.
+                    m_cv.wait_for(lock, std::chrono::milliseconds(16), [&] {
+                        return m_join || m_machineSession.coordinator().powerState() != MachinePowerState::On
                             || !m_machineSession.coordinator().commands().empty();
                     });
                     lock.unlock();
@@ -2084,6 +2085,7 @@ private:
                 m_runtime.releaseRefillOpportunity();
                 m_runtime.setRollingSupplyActive(
                     m_runtime.tickMultiplier() > 1
+                    && !m_machineSession.programExecution().stopRequested()
                     && m_machineSession.driver().hasUnpublishedRollingContinuation()
                     && !m_machineSession.driver().hasPendingPublication());
                 if(filled) {

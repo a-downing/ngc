@@ -219,6 +219,10 @@ namespace ngc {
         }
 
         void visit(const BlockStatement* stmt, VisitorContext* ctx) override {
+            if (stmt->blockDelete()) {
+                return;
+            }
+
             std::vector<Word> words;
 
             for(const auto &expr : stmt->expressions()) {

@@ -14,11 +14,10 @@
 
 namespace ngc {
     inline constexpr std::uint64_t IPC_MAGIC = 0x4e47435f49504331ULL;
-    inline constexpr std::uint32_t IPC_ABI_VERSION = 11;
+    inline constexpr std::uint32_t IPC_ABI_VERSION = 12;
     inline constexpr std::size_t IPC_EXECUTION_CAPACITY = 8;
     inline constexpr std::size_t IPC_CONTROL_CAPACITY = 16;
     inline constexpr std::size_t IPC_EVENT_CAPACITY = 64;
-    inline constexpr std::size_t IPC_SNAPSHOT_CAPACITY = 8;
     inline constexpr std::size_t IPC_REALTIME_TIMING_CAPACITY = 64;
 
     enum class IpcConnectionState : std::uint32_t {
@@ -95,7 +94,7 @@ namespace ngc {
         IpcRingStorage<ExecutionItem, IPC_EXECUTION_CAPACITY> executionItems;
         IpcRingStorage<ControlRequest, IPC_CONTROL_CAPACITY> controls;
         IpcRingStorage<ExecutionEvent, IPC_EVENT_CAPACITY> events;
-        IpcRingStorage<ExecutionSnapshot, IPC_SNAPSHOT_CAPACITY> snapshots;
+        SharedLatestValueMailboxStorage<ExecutionSnapshot> snapshots;
         IpcRingStorage<
             RealtimeTimingSummary,
             IPC_REALTIME_TIMING_CAPACITY> realtimeTiming;
@@ -181,6 +180,7 @@ namespace ngc {
                                           const std::uint32_t frontendProcessId) noexcept {
         std::memset(&region, 0, sizeof(region));
         initializeSharedLatestValueMailbox(region.demand);
+        initializeSharedLatestValueMailbox(region.snapshots);
         region.magic = IPC_MAGIC;
         region.abiVersion = IPC_ABI_VERSION;
         region.regionSize = sizeof(IpcSharedRegion);

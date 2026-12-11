@@ -811,7 +811,8 @@ namespace ngc {
                 return;
 
             case ExecutorDemandMode::FeedHold:
-                if (m_snapshot.epoch != m_demand.epoch) {
+                // A hold or stop can supersede Run before the first servo tick.
+                if (!establishEpoch()) {
                     reject();
                 } else if (m_snapshot.state == BackendState::Running) {
                     if (m_active.has_value()) {
@@ -828,7 +829,7 @@ namespace ngc {
                 return;
 
             case ExecutorDemandMode::Stop:
-                if (m_snapshot.epoch != m_demand.epoch) {
+                if (!establishEpoch()) {
                     reject();
                 } else if (m_controlledStoppedEpoch != m_demand.epoch
                            && !beginDemandStop()) {

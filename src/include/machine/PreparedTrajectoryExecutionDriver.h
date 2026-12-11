@@ -38,7 +38,6 @@ namespace ngc {
         std::optional<ProgramPauseId> m_programPause;
         std::optional<SynchronizationFenceId> m_synchronizationFence;
         bool m_waitingForHeld = false;
-        bool m_exactStopHeld = false;
         GeometryEpoch m_epoch = 0;
         GeometrySequence m_nextSequence = 1;
         bool m_backendReady = false;
@@ -239,7 +238,6 @@ namespace ngc {
             m_programPause.reset();
             m_synchronizationFence.reset();
             m_waitingForHeld = false;
-            m_exactStopHeld = false;
             m_backendReady = false;
             m_epoch = epoch;
             m_nextSequence = 1;
@@ -315,14 +313,6 @@ namespace ngc {
                         m_probePending = true;
                 ++m_outstandingChunks;
                 ++m_pendingItem;
-                if (m_exactStopHeld) {
-                    if (!m_demand.request(
-                            m_epoch, ExecutorDemandMode::Run)) {
-                        fail("motion backend demand mailbox rejected resume after an exact stop");
-                        return false;
-                    }
-                    m_exactStopHeld = false;
-                }
                 if(m_pendingItem == m_pending->items.size()) {
                     m_pending.reset();
                     m_pendingItem = 0;
@@ -408,8 +398,6 @@ namespace ngc {
                         (void)releaseSynchronizationIfHeld();
                         if(m_planner.hasRollingContinuation()) {
                             fail("motion stopped on a rolling-horizon packet branch with retained prepared geometry");
-                        } else {
-                            m_exactStopHeld = true;
                         }
                     }
                 }
@@ -417,19 +405,18 @@ namespace ngc {
         }
 
         PreparedDriverState state() const {
-            if(m_error) return PreparedDriverState::Error;
-            if (m_programPause && !m_pending && !m_deferredMessage
-                && m_planner.windowSize() == 0 && m_outstandingChunks == 0
-                && !m_probePending && !m_synchronizationFence
-                && !m_presentationUpdate) {
+            if (m_error) {
+                return PreparedDriverState::Error;
+            }
+            if (m_pending || m_deferredMessage || m_planner.windowSize() != 0 || m_outstandingChunks != 0
+                || m_probePending || m_synchronizationFence || m_presentationUpdate) {
+                return PreparedDriverState::Running;
+            }
+            if (m_programPause) {
                 return PreparedDriverState::ProgramPaused;
             }
-            if(m_forwardComplete && !m_pending && !m_deferredMessage
-               &&m_planner.windowSize() == 0 && m_outstandingChunks == 0
-               &&!m_probePending && !m_synchronizationFence
-               && !m_presentationUpdate)
-                return PreparedDriverState::Completed;
-            return PreparedDriverState::Running;
+
+            return m_forwardComplete ? PreparedDriverState::Completed : PreparedDriverState::Running;
         }
 
         const std::optional<std::string> &error() const { return m_error; }

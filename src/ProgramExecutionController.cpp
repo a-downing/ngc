@@ -18,15 +18,7 @@ namespace ngc {
         m_state = ProgramExecutionState::Running;
         m_epoch = epoch;
         m_stopRequested = false;
-        m_controlledStopInProgress = false;
-        m_programPaused = false;
-        m_programResumeRequested = false;
-        m_feedHoldRequested = false;
-        m_feedHoldInProgress = false;
-        m_feedHoldHeld = false;
-        m_feedResumeRequested = false;
-        m_feedResumeInProgress = false;
-        m_failureStopComplete = false;
+        clearPause();
         m_stoppedPosition.reset();
         m_error.reset();
     }
@@ -60,127 +52,100 @@ namespace ngc {
             return;
         }
 
-        if (m_feedResumeInProgress && snapshot.epoch == m_epoch
-            && snapshot.state == BackendState::Running
-            && snapshot.executionRate >= 1.0 - 1e-10
-            && std::abs(snapshot.executionRateAcceleration) <= 1e-10) {
-            m_feedResumeInProgress = false;
-        }
-        consumeCommands();
         if (shutdownRequested) {
-            m_stopRequested = true;
-            m_feedHoldRequested = false;
-            m_feedResumeRequested = false;
-            m_programResumeRequested = false;
+            requestStop();
+        } else if (!m_stopRequested) {
+            consumeCommands();
         }
-        if (m_stopRequested) {
-            requestControlledStop(snapshot);
-        } else {
-            requestProgramResume();
-            requestFeedHold();
-            requestFeedResume();
-        }
-        observeDriverStateUnlocked();
-    }
-
-    void ProgramExecutionController::consumeCommands() {
-        while (auto command = m_commands.tryPop()) {
-            if (std::holds_alternative<Stop>(*command)) {
-                m_stopRequested = true;
-                m_feedHoldRequested = false;
-                m_feedResumeRequested = false;
-                m_programResumeRequested = false;
-                m_state = ProgramExecutionState::Holding;
-            } else if (std::holds_alternative<FeedHold>(*command)) {
-                if (m_state == ProgramExecutionState::Running && !m_feedHoldInProgress
-                    && !m_feedHoldHeld && !m_feedResumeInProgress) {
-                    m_feedHoldRequested = true;
-                    m_feedHoldInProgress = true;
-                    m_state = ProgramExecutionState::Holding;
-                }
-            } else if (std::holds_alternative<Resume>(*command)) {
-                if (m_programPaused) {
-                    m_programResumeRequested = true;
-                    m_state = ProgramExecutionState::Running;
-                } else if (m_feedHoldHeld && !m_feedResumeInProgress) {
-                    m_feedResumeRequested = true;
-                    m_feedResumeInProgress = true;
-                    m_state = ProgramExecutionState::Running;
-                }
-            }
-        }
-    }
-
-    void ProgramExecutionController::requestControlledStop(
-        const ExecutionSnapshot &snapshot) {
-        if (m_controlledStopInProgress || m_state == ProgramExecutionState::StopComplete
-            || m_feedHoldInProgress) {
-            return;
-        }
-
-        const auto alreadyStationary =
-            snapshot.state == BackendState::Held
-            && snapshot.commanded.velocity.length() <= 1e-10
-            && snapshot.commanded.acceleration.length() <= 1e-10;
-        if (m_error && (snapshot.state == BackendState::Disabled
-                        || m_failureStopComplete || alreadyStationary)) {
-            m_stoppedPosition = snapshot.commanded.position;
-            m_state = ProgramExecutionState::Error;
-
-            return;
-        } else if (m_programPaused || alreadyStationary) {
-            m_stoppedPosition = snapshot.commanded.position;
-            m_state = ProgramExecutionState::StopComplete;
-
-            return;
-        }
-
-        if (!m_demand.request(m_epoch, ExecutorDemandMode::Stop)) {
-            if (!m_error) {
+        if (m_stopRequested && m_demand.mode() != ExecutorDemandMode::Stop) {
+            if (!m_demand.request(m_epoch, ExecutorDemandMode::Stop)) {
                 fail("motion backend demand mailbox rejected stop");
             }
 
             return;
         }
-        m_controlledStopInProgress = true;
+
+        if (activeUnlocked()) {
+            observeAcknowledgement(snapshot);
+            observeDriverStateUnlocked();
+        }
     }
 
-    void ProgramExecutionController::requestProgramResume() {
-        if (!m_programResumeRequested) {
+    void ProgramExecutionController::observeAcknowledgement(const ExecutionSnapshot &snapshot) {
+        // Held alone may predate the most recently published motion.
+        if (snapshot.epoch != m_epoch || !snapshot.demandAccepted
+            || snapshot.acknowledgedDemandGeneration != m_demand.lastGeneration()
+            || snapshot.demandedMode != m_demand.mode()) {
             return;
         }
-        m_programResumeRequested = false;
-        if (!m_driver.resumeProgram()) {
-            fail("prepared trajectory driver rejected the M0 program resume");
 
+        if (m_feedResumeInProgress && snapshot.demandedMode == ExecutorDemandMode::Run
+            && snapshot.executionRate >= 1.0 - 1e-10
+            && std::abs(snapshot.executionRateAcceleration) <= 1e-10) {
+            m_feedResumeInProgress = false;
+        }
+
+        if (snapshot.state != BackendState::Held || snapshot.activeJoints != 0
+            || !(snapshot.commanded.velocity.length() <= 1e-10 && snapshot.commanded.acceleration.length() <= 1e-10)) {
             return;
         }
+
+        if (m_feedHoldInProgress && snapshot.demandedMode == ExecutorDemandMode::FeedHold) {
+            m_feedHoldInProgress = false;
+            m_feedHoldHeld = true;
+            m_state = ProgramExecutionState::Paused;
+        } else if (snapshot.queuedExecutionItems == 0) {
+            if (m_stopRequested && snapshot.demandedMode == ExecutorDemandMode::Stop) {
+                m_stoppedPosition = snapshot.commanded.position;
+                m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
+            } else if (snapshot.demandedMode == ExecutorDemandMode::Idle && m_driver.state() == PreparedDriverState::Completed) {
+                m_state = ProgramExecutionState::Completed;
+            }
+        }
+    }
+
+    void ProgramExecutionController::consumeCommands() {
+        while (auto command = m_commands.tryPop()) {
+            if (std::holds_alternative<Stop>(*command)) {
+                requestStop();
+                return;
+            }
+            if (std::holds_alternative<FeedHold>(*command) && m_state == ProgramExecutionState::Running
+                && !m_feedResumeInProgress) {
+                if (!m_demand.request(m_epoch, ExecutorDemandMode::FeedHold)) {
+                    fail("motion backend demand mailbox rejected feed hold");
+                    return;
+                }
+                m_feedHoldInProgress = true;
+                m_state = ProgramExecutionState::Holding;
+            } else if (std::holds_alternative<Resume>(*command) && m_state == ProgramExecutionState::Paused) {
+                if (m_programPaused && !m_driver.resumeProgram()) {
+                    fail("prepared trajectory driver rejected the M0 program resume");
+                    return;
+                }
+                if (m_feedHoldHeld && !m_demand.request(m_epoch, ExecutorDemandMode::Run)) {
+                    fail("motion backend demand mailbox rejected feed resume");
+                    return;
+                }
+                m_feedResumeInProgress = m_feedHoldHeld;
+                m_programPaused = false;
+                m_feedHoldHeld = false;
+                m_state = ProgramExecutionState::Running;
+            }
+        }
+    }
+
+    void ProgramExecutionController::clearPause() {
         m_programPaused = false;
-    }
-
-    void ProgramExecutionController::requestFeedHold() {
-        if (!m_feedHoldRequested) {
-            return;
-        }
-        m_feedHoldRequested = false;
-        if (!m_demand.request(m_epoch, ExecutorDemandMode::FeedHold)) {
-            fail("motion backend demand mailbox rejected feed hold");
-
-            return;
-        }
-    }
-
-    void ProgramExecutionController::requestFeedResume() {
-        if (!m_feedResumeRequested) {
-            return;
-        }
-        m_feedResumeRequested = false;
-        if (!m_demand.request(m_epoch, ExecutorDemandMode::Run)) {
-            fail("motion backend demand mailbox rejected feed resume");
-
-            return;
-        }
+        m_feedHoldInProgress = false;
         m_feedHoldHeld = false;
+        m_feedResumeInProgress = false;
+    }
+
+    void ProgramExecutionController::requestStop() {
+        clearPause();
+        m_stopRequested = true;
+        m_state = ProgramExecutionState::Holding;
     }
 
     void ProgramExecutionController::observeBackendEvent(const ExecutionEvent &event) {
@@ -196,41 +161,19 @@ namespace ngc {
             return;
         }
 
-        if (std::holds_alternative<TriggeredMoveCompleted>(event)) {
-            if (m_feedHoldInProgress) {
-                m_feedHoldInProgress = false;
-                m_feedHoldHeld = false;
-                m_state = ProgramExecutionState::Running;
+        if (const auto *move = std::get_if<TriggeredMoveCompleted>(&event);
+            move && move->epoch == m_epoch && move->status == TriggeredMoveStatus::Triggered
+            && (m_feedHoldInProgress || m_feedHoldHeld)) {
+            m_feedHoldInProgress = false;
+            m_feedHoldHeld = false;
+            m_state = ProgramExecutionState::Running;
+            if (!m_demand.request(m_epoch, ExecutorDemandMode::Run)) {
+                fail("motion backend rejected continuation after probe contact");
             }
-
-            return;
         }
-        if (const auto *held = std::get_if<BackendHeld>(&event)) {
-            if (held->epoch != m_epoch) {
-                return;
-            }
-            if (m_error) {
-                m_controlledStopInProgress = false;
-                m_feedHoldInProgress = false;
-                m_feedHoldHeld = false;
-                m_feedResumeInProgress = false;
-                m_failureStopComplete = true;
-                m_stoppedPosition = held->state.position;
-                m_state = ProgramExecutionState::Error;
-
-                return;
-            }
-            if (held->reason == BackendHoldReason::FeedHold) {
-                m_feedHoldInProgress = false;
-                m_feedHoldHeld = true;
-                m_state = ProgramExecutionState::Paused;
-            } else if (held->reason == BackendHoldReason::ControlledStop) {
-                m_controlledStopInProgress = false;
-                m_stoppedPosition = held->state.position;
-                m_state = ProgramExecutionState::StopComplete;
-            }
-
-            return;
+        if (const auto *fault = std::get_if<BackendFault>(&event)) {
+            m_error = m_error.value_or(std::format("motion backend fault {}", fault->code));
+            m_state = ProgramExecutionState::Error;
         }
     }
 
@@ -245,11 +188,20 @@ namespace ngc {
             return;
         }
 
-        if (m_driver.state() == PreparedDriverState::ProgramPaused) {
+        const auto state = m_driver.state();
+        if (state == PreparedDriverState::Error && m_driver.error()) {
+            beginFailureStop(*m_driver.error());
+        } else if (m_stopRequested) {
+            return;
+        } else if (state == PreparedDriverState::ProgramPaused) {
             m_programPaused = true;
             m_state = ProgramExecutionState::Paused;
-        } else if (m_driver.state() == PreparedDriverState::Error && m_driver.error()) {
-            beginFailureStop(*m_driver.error());
+        } else if (state == PreparedDriverState::Completed && m_demand.mode() != ExecutorDemandMode::Idle) {
+            // Retirement events and snapshots travel independently. Fence the
+            // final observation after retirement, including across IPC.
+            if (!m_demand.request(m_epoch, ExecutorDemandMode::Idle)) {
+                fail("motion backend rejected the end-of-program idle demand");
+            }
         }
     }
 
@@ -257,15 +209,7 @@ namespace ngc {
         std::scoped_lock lock(m_mutex);
         m_state = ProgramExecutionState::Inactive;
         m_stopRequested = false;
-        m_controlledStopInProgress = false;
-        m_programPaused = false;
-        m_programResumeRequested = false;
-        m_feedHoldRequested = false;
-        m_feedHoldInProgress = false;
-        m_feedHoldHeld = false;
-        m_feedResumeRequested = false;
-        m_feedResumeInProgress = false;
-        m_failureStopComplete = false;
+        clearPause();
     }
 
     ProgramExecutionState ProgramExecutionController::state() const {
@@ -282,6 +226,7 @@ namespace ngc {
 
     bool ProgramExecutionController::activeUnlocked() const noexcept {
         return m_state != ProgramExecutionState::Inactive
+            && m_state != ProgramExecutionState::Completed
             && m_state != ProgramExecutionState::StopComplete
             && m_state != ProgramExecutionState::Error;
     }
@@ -324,10 +269,13 @@ namespace ngc {
         if (m_state == ProgramExecutionState::StopComplete) {
             return ProgramOperationPresentation::Stopped;
         }
+        if (m_state == ProgramExecutionState::Completed) {
+            return ProgramOperationPresentation::Completed;
+        }
         if (m_state == ProgramExecutionState::Inactive) {
             return ProgramOperationPresentation::Inactive;
         }
-        if (m_stopRequested || m_controlledStopInProgress) {
+        if (m_stopRequested) {
             return ProgramOperationPresentation::Stopping;
         }
         if (m_programPaused) {
@@ -364,19 +312,13 @@ namespace ngc {
         }
 
         m_error = std::move(error);
-        m_stopRequested = true;
-        m_programResumeRequested = false;
-        m_feedHoldRequested = false;
-        m_feedResumeRequested = false;
-        m_state = ProgramExecutionState::Holding;
+        requestStop();
     }
 
     void ProgramExecutionController::fail(std::string error) {
-        if (m_error && m_state != ProgramExecutionState::Error) {
-            return;
+        if (!m_error) {
+            m_error = std::move(error);
         }
-
-        m_error = std::move(error);
         m_state = ProgramExecutionState::Error;
     }
 }

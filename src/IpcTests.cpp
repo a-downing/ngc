@@ -292,17 +292,15 @@ namespace {
         require(!ngc::ipcTryPush(region->events, eventOverflow),
                 "IPC event ring should report backpressure when full");
 
-        for (std::uint64_t index = 0;
-             index < ngc::IPC_SNAPSHOT_CAPACITY; ++index) {
-            ngc::ExecutionSnapshot snapshot;
-            snapshot.epoch = index + 1;
-            require(ngc::ipcTryPush(region->snapshots, snapshot),
-                    "IPC snapshot ring should accept its advertised capacity");
+        ngc::SharedLatestValueProducer<ngc::ExecutionSnapshot> writer(region->snapshots);
+        ngc::SharedLatestValueConsumer<ngc::ExecutionSnapshot> reader(region->snapshots);
+        ngc::ExecutionSnapshot snapshot;
+        for (ngc::EpochId epoch = 1; epoch <= 100; ++epoch) {
+            snapshot.epoch = epoch;
+            writer.publish(snapshot);
         }
-        ngc::ExecutionSnapshot snapshotOverflow;
-        snapshotOverflow.epoch = 1000;
-        require(!ngc::ipcTryPush(region->snapshots, snapshotOverflow),
-                "IPC snapshot ring should report backpressure when full");
+        require(reader.consumeLatest(snapshot) && snapshot.epoch == 100 && !reader.consumeLatest(snapshot),
+                "delayed IPC reader should receive only the latest executor observation");
 
         for (std::uint64_t index = 0;
              index < ngc::IPC_REALTIME_TIMING_CAPACITY; ++index) {

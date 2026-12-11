@@ -45,13 +45,13 @@ namespace ngc {
         MotionBackend &m_backend;
         ExecutorDemandController m_demand;
         SharedLatestValueConsumer<ExecutorDemand> m_demandConsumer;
+        SharedLatestValueProducer<ExecutionSnapshot> m_snapshotProducer;
         IpcExecutorPolicy *m_policy = nullptr;
         ExecutionSnapshot m_latestSnapshot;
         std::optional<ExecutorDemand> m_pendingDemand;
         std::optional<ExecutionItem> m_pendingItem;
         std::optional<ControlRequest> m_pendingControl;
         std::optional<ExecutionEvent> m_pendingEvent;
-        std::optional<ExecutionSnapshot> m_pendingSnapshot;
         std::optional<RealtimeTimingSummary> m_pendingTiming;
         std::uint64_t m_completedControls = 0;
         bool m_pendingItemPrepared = false;

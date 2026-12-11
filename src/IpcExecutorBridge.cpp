@@ -16,6 +16,7 @@ namespace ngc {
           m_backend(backend),
           m_demand(backend),
           m_demandConsumer(region.demand),
+          m_snapshotProducer(region.snapshots),
           m_policy(policy) { }
 
     bool IpcExecutorBridge::service(const bool consume) noexcept {
@@ -60,20 +61,11 @@ namespace ngc {
             progressed = true;
         }
 
-        if (!m_pendingSnapshot.has_value()) {
-            ExecutionSnapshot snapshot;
-            if (m_backend.tryTakeSnapshot(snapshot)) {
-                if (m_policy != nullptr) {
-                    m_policy->observeSnapshot(snapshot);
-                }
-                m_latestSnapshot = snapshot;
-                m_pendingSnapshot = snapshot;
-                progressed = true;
+        if (m_backend.tryTakeSnapshot(m_latestSnapshot)) {
+            if (m_policy != nullptr) {
+                m_policy->observeSnapshot(m_latestSnapshot);
             }
-        }
-        if (m_pendingSnapshot.has_value()
-            && ipcTryPush(m_region.snapshots, *m_pendingSnapshot)) {
-            m_pendingSnapshot.reset();
+            m_snapshotProducer.publish(m_latestSnapshot);
             progressed = true;
         }
 

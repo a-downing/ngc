@@ -18,6 +18,7 @@ namespace ngc {
         Holding,
         Paused,
         StopComplete,
+        Completed,
         Error,
     };
 
@@ -46,10 +47,9 @@ namespace ngc {
 
     private:
         void consumeCommands();
-        void requestControlledStop(const ExecutionSnapshot &snapshot);
-        void requestProgramResume();
-        void requestFeedHold();
-        void requestFeedResume();
+        void requestStop();
+        void clearPause();
+        void observeAcknowledgement(const ExecutionSnapshot &snapshot);
         void observeDriverStateUnlocked();
         void beginFailureStop(std::string error);
         [[nodiscard]] bool activeUnlocked() const noexcept;
@@ -62,15 +62,10 @@ namespace ngc {
         ProgramExecutionState m_state = ProgramExecutionState::Inactive;
         EpochId m_epoch = 0;
         bool m_stopRequested = false;
-        bool m_controlledStopInProgress = false;
         bool m_programPaused = false;
-        bool m_programResumeRequested = false;
-        bool m_feedHoldRequested = false;
         bool m_feedHoldInProgress = false;
         bool m_feedHoldHeld = false;
-        bool m_feedResumeRequested = false;
         bool m_feedResumeInProgress = false;
-        bool m_failureStopComplete = false;
         std::optional<position_t> m_stoppedPosition;
         std::optional<std::string> m_error;
     };

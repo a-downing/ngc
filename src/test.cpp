@@ -797,19 +797,23 @@ sub _tool_change[#tool_number] {
                 "session program servicing should defer backend work at its runtime boundary");
         require(session.coordinator().commands().tryPush(ngc::Stop {}),
                 "the active session should accept a queued program Stop");
-        const auto operation = session.serviceProgramOperation(
-            stationary, false, 0,
-            [] {
-                return true;
-            },
-            [](auto &&updatePresentation) {
-                updatePresentation();
-            },
-            [](const auto &, const auto &, const auto &, const auto) {});
-        require(operation.update.state == ngc::ProgramOperationState::StopComplete
-                    && operation.update.stoppedPosition
-                    && operation.update.stoppedPosition->x == 0.25,
-                "session-owned program servicing should complete Stop from a stationary backend");
+        const auto service = [&](const ngc::ExecutionSnapshot &observation) {
+            return session.serviceProgramOperation(
+                observation, false, 0, [] { return true; },
+                [](auto &&update) { update(); },
+                [](const auto &, const auto &, const auto &, const auto) {}).update;
+        };
+        require(service(stationary).state == ngc::ProgramOperationState::Holding
+                    && service(stationary).state == ngc::ProgramOperationState::Holding,
+                "a held observation predating Stop must not release the session");
+        runtime.serviceImmediate();
+        ngc::ExecutionSnapshot acknowledged;
+        require(endpoint->tryTakeSnapshot(acknowledged) && acknowledged.demandedMode == ngc::ExecutorDemandMode::Stop,
+                "Stop should supersede Run even before the first servo tick");
+        const auto operation = service(acknowledged);
+        require(operation.state == ngc::ProgramOperationState::StopComplete
+                    && operation.stoppedPosition && operation.stoppedPosition->x == acknowledged.commanded.position.x,
+                "Stop must use the executor's acknowledged position");
         require(session.coordinator().activity() == ngc::MachineActivity::Mdi,
                 "MachineSession should expose the active MDI operation");
         (void)session.finishExecutionEpoch(ngc::ExecutionEpochOutcome::Stopped);
@@ -2223,18 +2227,9 @@ sub _tool_change[#tool_number] {
         ngc::initializeIpcSharedRegion(*region, {}, 1);
         ngc::IpcExecutorBridge bridge(*region, runtime, runtime.endpoint());
 
-        const auto stale = ngc::ExecutionSnapshot{};
-        for (std::size_t index = 0; index < ngc::IPC_SNAPSHOT_CAPACITY; ++index) {
-            require(ngc::ipcTryPush(region->snapshots, stale),
-                    "IPC shutdown fixture should fill its snapshot ring");
-        }
+        // Leave observations unread while lifecycle demands cross the bridge.
         runtime.serviceImmediate();
-        require(bridge.service(false),
-                "IPC shutdown fixture should retain a blocked snapshot");
-        // Publish newer observations while the IPC snapshot ring remains blocked.
-        for (int index = 0; index < 4; ++index) {
-            runtime.serviceImmediate();
-        }
+        require(bridge.service(false), "IPC bridge should publish its initial observation");
 
         ngc::SharedLatestValueProducer<ngc::ExecutorDemand> producer(region->demand);
         producer.publish({
@@ -2244,6 +2239,13 @@ sub _tool_change[#tool_number] {
         });
         require(bridge.service(true),
                 "IPC bridge should forward the remote demand");
+
+        runtime.serviceImmediate();
+        require(bridge.service(false), "IPC bridge should replace the unread observation");
+        ngc::SharedLatestValueConsumer<ngc::ExecutionSnapshot> reader(region->snapshots);
+        ngc::ExecutionSnapshot snapshot;
+        require(reader.consumeLatest(snapshot) && snapshot.acknowledgedDemandGeneration == 17,
+                "a delayed IPC reader must see the acknowledged generation");
 
         const auto stopped = bridge.shutdown();
         require(stopped
@@ -2983,6 +2985,17 @@ sub _tool_change[#tool_number] {
     }
 
     void testUnsupportedCodesProduceInterpreterErrors() {
+        requireInterpreterError("N1 N2 G0 X1\n", "duplicate N");
+        requireInterpreterError("G1 G0 F10 X1\n", "same modal group");
+        requireInterpreterError("G90 G91 X1\n", "same modal group");
+        requireInterpreterError("M3 M5\n", "same modal group");
+        requireInterpreterError("G0 X1 X2\n", "duplicate X");
+        requireInterpreterError("G1 F[0/0] X1\n", "finite");
+        requireInterpreterError("G1 F1 X[1/0]\n", "finite");
+        requireInterpreterError("G10 L2 P1 X[0/0]\n", "finite");
+        requireInterpreterError("G64 P[1/0]\n", "finite");
+        requireInterpreterError("S[1/0] M3\n", "finite");
+        requireInterpreterError("S-1\n", "non-negative");
         requireInterpreterError("G99\n", "unsupported G-code G99");
         requireInterpreterError("M99\n", "unsupported M-code M99");
         requireInterpreterError("G59.31\n", "unsupported G-code G59.31");
@@ -2992,6 +3005,44 @@ sub _tool_change[#tool_number] {
         requireInterpreterError("G93\n", "unsupported feed mode G93");
         requireInterpreterError("G10 L20 P1 X1\n", "unsupported G10 L20");
         requireInterpreterError("G0 O1\n", "unsupported word O1");
+    }
+
+    void testProgramEndAndDeletedBlocks() {
+        for (const auto mode : {ngc::InterpretationMode::Simulation, ngc::InterpretationMode::MachineRun}) {
+            for (const auto end : {"M2", "M30"}) {
+                ngc::InterpreterSession session(UNIT, mode);
+                session.machine().toolTable() = fixtureToolTable();
+                session.setPrograms({{
+                    "sub _tool_change[#tool] { G0 X6\n return 1 }\n"
+                    "/T1 M6\n/M0\n/G0 X[1/0]\nS1000 M3\nG0 X1 " + std::string(end) + "\nG0 X2\n",
+                    "end.ngc"}, {"G0 X3\n", "later.ngc"}});
+                session.compile([](const auto &callback) { callback(); });
+                const auto start = session.next();
+                const auto motion = session.next();
+                const auto stop = session.next();
+                require(std::holds_alternative<ngc::SpindleStart>(std::get<ngc::MachineCommand>(start)),
+                        "deleted tool change must not execute");
+                requireNear(std::get<ngc::MoveLine>(std::get<ngc::MachineCommand>(motion)).to().x, 1.0,
+                            "program end must retain motion on its own block");
+                require(std::holds_alternative<ngc::SpindleStop>(std::get<ngc::MachineCommand>(stop)),
+                        "program end must stop the spindle after motion");
+                require(std::holds_alternative<ngc::InterpreterCompleted>(session.next()),
+                        "program end must skip all later blocks and sources");
+            }
+        }
+    }
+
+    void testModalSpindleSpeedChanges() {
+        const auto commands = run("S1000 M4\nS500\nS0\nS700\nM5\nS900\n");
+        require(commands.size() == 5, "only active spindle speed changes should generate commands");
+        const auto &update = std::get<ngc::SpindleStart>(commands[1]);
+        const auto &restart = std::get<ngc::SpindleStart>(commands[3]);
+        require(update.speed() == 500 && update.direction() == ngc::Direction::CCW
+                    && restart.speed() == 700 && restart.direction() == ngc::Direction::CCW,
+                "S updates should preserve spindle direction across zero");
+        require(std::holds_alternative<ngc::SpindleStop>(commands[2])
+                    && std::holds_alternative<ngc::SpindleStop>(commands[4]),
+                "S0 and M5 must both stop spindle output");
     }
 
     void testIntegerValuedWordsRejectInvalidValues() {
@@ -4793,6 +4844,17 @@ G1 F60 X2
     }
 
     void testLinearUnitConversion() {
+        ngc::Machine metric(ngc::Machine::Unit::Millimeter);
+        const auto huge = "1" + std::string(307, '0');
+        bool rejected = false;
+        try {
+            static_cast<void>(execute(metric, "G20 G10 L2 P1 X2 Y" + huge + "\n"));
+        } catch (const std::exception &error) {
+            rejected = std::string_view(error.what()).contains("finite");
+        }
+        require(rejected && metric.memory().read(ngc::Var::G54_X) == 0.0,
+                "overflow during unit conversion must reject the entire offset update");
+
         struct Case {
             ngc::Machine::Unit machineUnit;
             std::string_view gcodeUnit;
@@ -5527,6 +5589,78 @@ G1 F60 X2
         span.origin.x = from;
         span.coefficients[0].x = to - from;
         return span;
+    }
+
+    void testProgramControlsRequireFreshAcknowledgement() {
+        ngc::SimulationExecutor executor(0.001);
+        ngc::ExecutorDemandController demand(executor);
+        ngc::PreparedGeometryForwardChannel forward;
+        ngc::GeometryFeedbackChannel feedback;
+        std::atomic<bool> cancelled = false;
+        ngc::PreparedTrajectoryExecutionDriver driver(executor, demand, forward, feedback, cancelled);
+        ngc::SessionCommandQueue commands;
+        ngc::ProgramExecutionController controller(demand, driver, commands);
+        require(driver.begin(7), "control fixture should begin");
+        controller.begin(7);
+        executor.serviceImmediate();
+        const auto held = executor.currentSnapshot();
+        require(commands.tryPush(ngc::FeedHold{}), "hold should queue");
+        controller.service(held, false);
+        require(!controller.paused(), "a prior held snapshot cannot acknowledge a new hold");
+        executor.serviceImmediate();
+        controller.service(executor.currentSnapshot(), false);
+        require(controller.paused(), "an already stationary executor must acknowledge Feed Hold");
+        require(commands.tryPush(ngc::Resume{}), "resume should queue");
+        controller.service(executor.currentSnapshot(), false);
+        executor.serviceImmediate();
+        const auto beforeMotion = executor.currentSnapshot();
+        controller.service(beforeMotion, false);
+
+        ngc::PlanChunk chunk;
+        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.epoch = 7;
+        chunk.id = 11;
+        chunk.branch = 21;
+        require(chunk.normalMotion.push(linearSpan(100, 0.0, 1.0, 1.0))
+                    && chunk.stopTail.push(linearSpan(101, 1.0, 1.0, 0.005)),
+                "control fixture motion should fit");
+        chunk.branchState.position.x = 1.0;
+        chunk.stopState.position.x = 1.0;
+        require(executor.tryPublish(chunk) == ngc::PublishResult::Published, "motion should publish");
+        executor.advanceTick();
+        require(executor.currentSnapshot().commanded.position.x > 0.0, "motion should have started");
+        require(commands.tryPush(ngc::Stop{}), "stop should queue");
+        controller.service(beforeMotion, false);
+        require(controller.state() == ngc::ProgramExecutionState::Holding && demand.mode() == ngc::ExecutorDemandMode::Stop,
+                "stale Held must not complete Stop or leave Run active");
+        for (int i = 0; i < 5000 && controller.active(); ++i) {
+            executor.advanceTick();
+            controller.service(executor.currentSnapshot(), false);
+        }
+        require(controller.state() == ngc::ProgramExecutionState::StopComplete && controller.stoppedPosition(),
+                "controlled stop must converge");
+        const auto stopped = controller.stoppedPosition()->x;
+        require(stopped > 0.0 && stopped < 1.0, "controlled stop must abandon the remaining motion");
+        executor.advance(0.1);
+        requireNear(executor.currentSnapshot().commanded.position.x, stopped, "motion must not continue after Stop");
+
+        controller.finish();
+        require(driver.begin(8), "completion fixture should begin");
+        controller.begin(8);
+        executor.serviceImmediate();
+        const auto old = executor.currentSnapshot();
+        require(forward.tryPush(std::make_unique<ngc::PreparedStreamMessage>(ngc::PreparedProgramEnd{8, 1})),
+                "program end must fit");
+        require(driver.pumpOne([](const auto &, const auto &, const auto &, const auto &, const auto) {}),
+                "driver should process the end of the stream");
+        controller.observeDriverState();
+        controller.service(old, false);
+        require(controller.active() && demand.mode() == ngc::ExecutorDemandMode::Idle,
+                "a held snapshot preceding program end must not complete the epoch");
+        executor.serviceImmediate();
+        controller.service(executor.currentSnapshot(), false);
+        require(controller.state() == ngc::ProgramExecutionState::Completed,
+                "a fresh Idle acknowledgement should release completion");
     }
 
     void testDelayedSnapshotReaderSeesCompletedMotion() {
@@ -6270,7 +6404,7 @@ G1 F60 X2
                 "requesting the controlled stop should remain nonterminal");
 
         auto sawControlledStop = false;
-        auto heldReachedTerminal = false;
+        auto waitedForSnapshot = false;
         for (auto tick = 0; tick < 5'000
              && controller.state() != ngc::ProgramExecutionState::Error;
              ++tick) {
@@ -6283,16 +6417,14 @@ G1 F60 X2
                     if (held->reason
                         == ngc::BackendHoldReason::ControlledStop) {
                         sawControlledStop = true;
-                        heldReachedTerminal =
-                            controller.state()
-                            == ngc::ProgramExecutionState::Error;
+                        waitedForSnapshot = controller.state() == ngc::ProgramExecutionState::Holding;
                     }
                 }
             });
             controller.service(snapshot, false);
         }
 
-        require(sawControlledStop && heldReachedTerminal,
+        require(sawControlledStop && waitedForSnapshot,
                 "driver failure should terminalize only after reaching rest");
         require(controller.state() == ngc::ProgramExecutionState::Error
                     && controller.error()
@@ -9204,6 +9336,7 @@ int main() {
         testMachineSessionManagerPublishesOwnedParameterSnapshot();
         testPreviewImportsSelectedPersistentWorkOffsets();
         testMachineSessionViewDerivesOperatorControls();
+        testProgramControlsRequireFreshAcknowledgement();
         testDelayedSnapshotReaderSeesCompletedMotion();
         testInProcessSimulationRuntimePersistsAcrossTimedEpochs();
         testInProcessSimulationServiceRequestsSerializeEmergencyStop();
@@ -9246,6 +9379,8 @@ int main() {
         testG64BlendScaleGeometryProgramIsValid();
         testFeedMotionRequiresFeedrate();
         testUnsupportedCodesProduceInterpreterErrors();
+        testProgramEndAndDeletedBlocks();
+        testModalSpindleSpeedChanges();
         testIntegerValuedWordsRejectInvalidValues();
         testM6UsesModalToolSelectionAndRejectsInvalidSelection();
         testFailedBlockRollsBackMachineState();

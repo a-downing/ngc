@@ -148,10 +148,8 @@ namespace ngc {
             }
 
             bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override {
-                m_owner.refreshPeerState();
-
-                return m_owner.m_region != nullptr
-                    && ipcTryPop(m_owner.m_region->snapshots, snapshot);
+                // The observation thread must not mutate the event owner's peer-loss state.
+                return m_owner.m_snapshotConsumer && m_owner.m_snapshotConsumer->consumeLatest(snapshot);
             }
 
         private:
@@ -185,6 +183,7 @@ namespace ngc {
                 *m_region, m_configuration.identity,
                 ipc_detail::currentProcessId());
             m_demandProducer.emplace(m_region->demand);
+            m_snapshotConsumer.emplace(m_region->snapshots);
             m_lastDemandGeneration = 0;
 
             std::vector<std::string> arguments{
@@ -294,8 +293,6 @@ namespace ngc {
 
         bool tryTakeRealtimeTiming(
             RealtimeTimingSummary &summary) noexcept {
-            refreshPeerState();
-
             return m_region != nullptr
                 && ipcTryPop(m_region->realtimeTiming, summary);
         }
@@ -383,6 +380,7 @@ namespace ngc {
 
         void closeConnection() noexcept {
             m_demandProducer.reset();
+            m_snapshotConsumer.reset();
             m_region = nullptr;
             m_process.close();
             m_sharedMemory.close();
@@ -397,6 +395,7 @@ namespace ngc {
         ipc_detail::ChildProcess m_process;
         IpcSharedRegion *m_region = nullptr;
         Endpoint m_endpoint;
+        std::optional<SharedLatestValueConsumer<ExecutionSnapshot>> m_snapshotConsumer;
         std::optional<SharedLatestValueProducer<ExecutorDemand>>
             m_demandProducer;
         DemandGeneration m_lastDemandGeneration = 0;

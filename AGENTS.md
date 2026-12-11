@@ -350,9 +350,14 @@ returns the session to Off; a separate On action starts it again. Each program
 or MDI epoch copies the latest stationary backend commanded position into the
 interpreter's canonical pose and the trajectory planner origin before
 evaluation begins; epoch reset never overwrites backend position from frontend
-state. The program
-controller owns queued Feed Hold, Resume, and Stop translation plus backend
-acknowledgement and held-state transitions; `MachineSession` routes timed
+state. The program controller matches Feed Hold and Stop acknowledgements
+to the current epoch, demand generation, and mode. An already held executor
+can acknowledge Feed Hold without a new transition. Stop and failure cleanup
+retain ownership until the executor acknowledges Stop at rest with no queued
+motion, or the backend reports a terminal fault or loss. After the driver retires
+the program, a fresh Idle acknowledgement supplies the final position before
+completion. A paused session continues servicing faults and peer loss.
+`MachineSession` routes timed
 backend events and presentation-aware bounded driver pumping through one
 backend-neutral program operation service step and returns both normalized
 running, held, stopped, completed, or failed outcomes and owned host-publication
@@ -398,9 +403,10 @@ persistence boundaries. Program and MDI epochs reuse that session-owned table
 instead of receiving an application-owned copy. Synthetic homing input policy
 and service-clock advancement for homing and jogging remain in
 `InProcessSimulationRuntime`.
-The executor core publishes observations through a single-producer,
-single-consumer latest-value mailbox so a delayed reader retains the final
-commanded position when ticking stops. Execution events remain ordered.
+The executor core and the IPC bridge each publish execution snapshots
+through a single-producer, single-consumer latest-value mailbox so a delayed
+reader retains the final commanded position. Execution events remain ordered.
+Rebuild both IPC endpoints together whenever the shared-memory ABI changes.
 During timed program epochs, the facade's dedicated snapshot service is the
 sole consumer of backend execution snapshots and maintains a latest-value NRT
 observation independently of geometry and trajectory-planning work. GUI
@@ -473,6 +479,9 @@ Project warning flags are target-scoped; dependency targets must not inherit the
 
 Preserve these interpreter decisions:
 
+- Skip block-deleted statements before evaluating expressions or performing any special handling. Reject duplicate words, conflicting codes within one modal group, and non-finite numeric values, including conversion overflow.
+- Simulation and MachineRun finish the current block on M2 or M30 and skip all later blocks and sources. Preview continues through the source for inspection.
+- An S word under M3 or M4 updates spindle output in command order. S0 stops output and retains direction for a later positive S. M5 cancels the direction, so S alone cannot restart the spindle after M5.
 - G20/G21 program values are converted into the configured machine unit as blocks are consumed. Scale X/Y/Z, I/J/K, G94 F, and G10 linear offsets; do not scale A/B/C or selector/index words.
 - Tool-table values and persistent coordinate offsets are already in configured machine units and are not rescaled when G20/G21 changes. Startup/application code owns tool-table disk I/O and injects the resulting table; `Machine` construction performs no filesystem access.
 - `beginProgramRun()` resets transient pose, modal state, tool offset, dynamically allocated program storage, and the local stack while preserving the tool table and predefined parameter cells through address 6000. `Machine` does not retain generated commands.

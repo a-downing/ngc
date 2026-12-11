@@ -420,33 +420,74 @@ namespace ngc {
             A = B = C = D = H = I = J = K = L = P = Q = R = X = Y = Z = std::nullopt;
         }
 
+        [[nodiscard]] bool endsProgram() const {
+            return modeStop == MCStop::M2 || modeStop == MCStop::M30;
+        }
+
+        static GCodeState decode(const Block &block) {
+            GCodeState state;
+            bool numbered = false;
+            for (const auto &word : block.words()) {
+                if (word.letter() == Letter::N && std::exchange(numbered, true)) {
+                    throw std::runtime_error("duplicate N word");
+                }
+                state.affectState(word);
+            }
+
+            return state;
+        }
+
         void affectState(const Word &word) {
+            const auto assign = [&](std::optional<double> &slot) {
+                if (slot) {
+                    throw std::runtime_error(std::format("duplicate {} word", name(word.letter())));
+                }
+                // Integer selectors retain their more specific diagnostics.
+                if (!std::isfinite(word.real()) && word.letter() != Letter::T
+                    && word.letter() != Letter::H && word.letter() != Letter::P) {
+                    throw std::runtime_error(std::format("{} must be finite", name(word.letter())));
+                }
+                slot = word.real();
+            };
             switch (word.letter()) {
-                case Letter::A: A = word.real(); return;
-                case Letter::B: B = word.real(); return;
-                case Letter::C: C = word.real(); return;
-                case Letter::D: D = word.real(); return;
-                case Letter::F: F = word.real(); return;
+                case Letter::A: return assign(A);
+                case Letter::B: return assign(B);
+                case Letter::C: return assign(C);
+                case Letter::D: return assign(D);
+                case Letter::F: return assign(F);
                 case Letter::G: return affectState(convertGCode(word.real()));
-                case Letter::H: H = word.real(); return;
-                case Letter::I: I = word.real(); return;
-                case Letter::J: J = word.real(); return;
-                case Letter::K: K = word.real(); return;
-                case Letter::L: L = word.real(); return;
+                case Letter::H: return assign(H);
+                case Letter::I: return assign(I);
+                case Letter::J: return assign(J);
+                case Letter::K: return assign(K);
+                case Letter::L: return assign(L);
                 case Letter::M: return affectState(convertMCode(word.real()));
-                case Letter::N: return;
+                case Letter::N:
+                    if (!std::isfinite(word.real())) {
+                        throw std::runtime_error("N must be finite");
+                    }
+                    return;
                 case Letter::O: break;
-                case Letter::P: P = word.real(); return;
-                case Letter::Q: Q = word.real(); return;
-                case Letter::R: R = word.real(); return;
-                case Letter::S: S = word.real(); return;
-                case Letter::T: T = word.real(); return;
-                case Letter::X: X = word.real(); return;
-                case Letter::Y: Y = word.real(); return;
-                case Letter::Z: Z = word.real(); return;
+                case Letter::P: return assign(P);
+                case Letter::Q: return assign(Q);
+                case Letter::R: return assign(R);
+                case Letter::S: return assign(S);
+                case Letter::T: return assign(T);
+                case Letter::X: return assign(X);
+                case Letter::Y: return assign(Y);
+                case Letter::Z: return assign(Z);
             }
 
             throw std::runtime_error(std::format("unsupported word {}", word.text()));
+        }
+
+        template<typename Code>
+        static void setCode(std::optional<Code> &slot, const Code code) {
+            if (slot) {
+                throw std::runtime_error(std::format("{} and {} belong to the same modal group",
+                                                     name(*slot), name(code)));
+            }
+            slot = code;
         }
 
         void affectState(const GCode code) {
@@ -456,33 +497,26 @@ namespace ngc {
                 case GCode::G2:
                 case GCode::G3:
                 case GCode::G38_3:
-                    modeMotion = static_cast<GCMotion>(code);
-                    return;
+                    return setCode(modeMotion, static_cast<GCMotion>(code));
                 case GCode::G17:
                 case GCode::G18:
                 case GCode::G19:
-                    modePlane = static_cast<GCPlane>(code);
-                    return;
+                    return setCode(modePlane, static_cast<GCPlane>(code));
                 case GCode::G90:
                 case GCode::G91:
-                    modeDistance = static_cast<GCDist>(code);
-                    return;
+                    return setCode(modeDistance, static_cast<GCDist>(code));
                 case GCode::G90_1:
                 case GCode::G91_1:
-                    modeArcDistance = static_cast<GCArcDist>(code);
-                    return;
+                    return setCode(modeArcDistance, static_cast<GCArcDist>(code));
                 case GCode::G93:
                 case GCode::G94:
-                    modeFeedrate = static_cast<GCFeed>(code);
-                    return;
+                    return setCode(modeFeedrate, static_cast<GCFeed>(code));
                 case GCode::G20:
                 case GCode::G21:
-                    modeUnits = static_cast<GCUnits>(code);
-                    return;
+                    return setCode(modeUnits, static_cast<GCUnits>(code));
                 case GCode::G43:
                 case GCode::G49:
-                    modeToolOffset = static_cast<GCTLen>(code);
-                    return;
+                    return setCode(modeToolOffset, static_cast<GCTLen>(code));
                 case GCode::G54:
                 case GCode::G55:
                 case GCode::G56:
@@ -492,17 +526,14 @@ namespace ngc {
                 case GCode::G59_1:
                 case GCode::G59_2:
                 case GCode::G59_3:
-                    modeCoordSys = static_cast<GCCoord>(code);
-                    return;
+                    return setCode(modeCoordSys, static_cast<GCCoord>(code));
                 case GCode::G61:
                 case GCode::G61_1:
                 case GCode::G64:
-                    modePath = static_cast<GCPath>(code);
-                    return;
+                    return setCode(modePath, static_cast<GCPath>(code));
                 case GCode::G53:
                 case GCode::G10:
-                    nonModal = static_cast<GCNonModal>(code);
-                    return;
+                    return setCode(nonModal, static_cast<GCNonModal>(code));
             }
 
             PANIC("invalid g-code {}", name(code));
@@ -514,16 +545,13 @@ namespace ngc {
                 case MCode::M1:
                 case MCode::M2:
                 case MCode::M30:
-                    modeStop = static_cast<MCStop>(code);
-                    return;
+                    return setCode(modeStop, static_cast<MCStop>(code));
                 case MCode::M3:
                 case MCode::M4:
                 case MCode::M5:
-                    modeSpindle = static_cast<MCSpindle>(code);
-                    return;
+                    return setCode(modeSpindle, static_cast<MCSpindle>(code));
                 case MCode::M6:
-                    modeToolChange = static_cast<MCToolChange>(code);
-                    return;
+                    return setCode(modeToolChange, static_cast<MCToolChange>(code));
             }
 
             PANIC("invalid m-code {}", name(code));

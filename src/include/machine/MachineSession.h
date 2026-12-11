@@ -288,8 +288,7 @@ namespace ngc {
             m_programExecution.service(snapshot, shutdownRequested);
             result.update = programOperationUpdate();
             auto &update = result.update;
-            if (update.state == ProgramOperationState::Paused
-                || update.state == ProgramOperationState::StopComplete
+            if (update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Completed
                 || update.state == ProgramOperationState::Error) {
                 return result;
@@ -328,6 +327,9 @@ namespace ngc {
             if (!backendWorkAllowed()) {
                 update.workDeferred = true;
 
+                return result;
+            }
+            if (m_programExecution.stopRequested() || m_driver.state() == PreparedDriverState::Completed) {
                 return result;
             }
             for (std::size_t fill = 0; fill < pumpLimit; ++fill) {

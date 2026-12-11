@@ -442,9 +442,7 @@ namespace ngc {
                         GCodeState state;
 
                         try {
-                            for(const auto &word : blockMessage->block().words()) {
-                                state.affectState(word);
-                            }
+                            state = GCodeState::decode(blockMessage->block());
                         } catch(const std::exception &error) {
                             throw std::runtime_error(std::format("{}: {}", token.location(), error.what()));
                         }
@@ -496,14 +494,17 @@ namespace ngc {
                                     "tool-change routine returned failure for tool {}",
                                     toolNumber));
                             }
-                            publishBlockLifecycle({ execution, BlockLifecyclePhase::Completed });
-                            return;
+                        } else {
+                            publishMessage(std::move(message), execution);
                         }
 
-                        publishMessage(std::move(message), execution);
                         publishBlockLifecycle({ execution, BlockLifecyclePhase::Completed });
                         if (programPause) {
                             evaluator.pauseProgram();
+                        }
+                        if (m_mode != InterpretationMode::Preview && state.endsProgram()) {
+                            // Unwind nested calls and skip the remaining program sources.
+                            throw ExecutionStopped{};
                         }
                         return;
                     }
