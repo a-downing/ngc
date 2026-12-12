@@ -52,12 +52,15 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
-nonlinear = "--nonlinear" in sys.argv
+feasibility = "--feasibility" in sys.argv
+timing = feasibility or "--timing" in sys.argv
+duration_mode = timing or "--duration" in sys.argv
+nonlinear = duration_mode or "--nonlinear" in sys.argv
 spatial = nonlinear or "--spatial" in sys.argv
 root = Path(__file__).resolve().parents[1]
 pt = root / "path_tempo"
 build = root / "build" / "path_tempo"
-work = build / ("spatial" if spatial else "experiment")
+work = build / ("timing" if timing else "duration" if duration_mode else "spatial" if spatial else "experiment")
 work.mkdir(exist_ok=True)
 source = (pt / "src/Planner.cpp").read_text()
 example = (pt / "examples/continuous_path.cpp").read_text()
@@ -483,21 +486,28 @@ if spatial:
 #include "SpatialSeed.h"
 #include <chrono>
 """
-    source = source.replace("mode <= 14", "mode <= 24")
-    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23)) &&")
+    source = source.replace("mode <= 14", "mode <= 36")
+    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35))) &&")
     source = source.replace("mode >= 5 ? 6 :", "mode >= 15 ? 0 : mode >= 5 ? 6 :")
     mark = "const auto proposedBoundaryStates ="
     assert source.count(mark) == 1
     source = source.replace(mark, r"""
                 if (mode == 16 || mode >= 18) {
                     using spatial::Model;
-                    const auto model = mode == 20 || mode == 22 ? Model::Scalar
+                    const auto model = mode == 35 || mode == 36 ? Model::Midpoint
+                        : mode == 31 || mode == 33 ? Model::Envelope
+                        : mode == 32 || mode == 34 ? Model::Ramp
+                        : mode == 25 || mode == 28 ? Model::Duration
+                        : mode == 26 || mode == 29 ? Model::Adaptive
+                        : mode == 27 || mode == 30 ? Model::Temporal
+                        : mode == 20 || mode == 22 ? Model::Scalar
                         : mode == 21 || mode == 23 ? Model::Coupled
                         : mode == 24 ? Model::ShortFrozen : Model::Frozen;
                     const auto start = std::chrono::steady_clock::now();
-                    const auto ok = spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, model);
+                    spatial::Progress progress;
+                    const auto ok = spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits, model, progress);
                     const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now()-start);
-                    std::printf("spatial %s %.6f\n", ok ? "solved" : "fallback", elapsed.count());
+                    std::printf("spatial %s %d %.6f %.6f\n", ok ? "solved" : "fallback", progress.steps, progress.seconds, elapsed.count());
                 }
                 """ + mark)
     # The spatial profile sometimes admits a gentle transition where the
@@ -567,6 +577,15 @@ if spatial:
                             }""", source)
         assert changes == 1
 
+if duration_mode:
+    mark = "if (repairRound == maximumRepairRounds)"
+    assert source.count(mark) == 1
+    source = source.replace(mark, r'std::printf("repair %zu\n", failed.size()); ' + mark)
+
+if timing:
+    from trajectory_timing import instrument, report
+    source = instrument(source)
+
 (work / "probe.cpp").write_text(source.replace("namespace path_tempo {",probe+"\nnamespace path_tempo {",1))
 (work / "main.cpp").write_text(example)
 objects = sorted((build / "CMakeFiles/path_tempo_continuous_path_example.dir/examples").glob("*.obj"))
@@ -594,13 +613,42 @@ link(exe, "main.cpp", *objects)
 test = work / "test.exe"
 version = (pt / "CMakeLists.txt").read_text().split("project(PathTempo VERSION ")[1].split()[0]
 link(test, f'-DPATH_TEMPO_EXPECTED_VERSION="{version}"', pt / "test/test.cpp", build / "PathTempo.lib")
-test_modes = (20, 21, 24) if nonlinear else (15, 16, 17, 18) if spatial else (11, 12)
+# The first benchmark mode is the reference for independent cubic checks.
+# Each replay disables pruning for the corresponding model.
+if feasibility:
+    benchmark_modes = (21, 32, 35)
+    test_modes = (32, 35)
+    replays = {21: 23, 32: 34, 35: 36}
+elif timing:
+    benchmark_modes = (21, 31, 32)
+    test_modes = (31, 32)
+    replays = {21: 23, 31: 33, 32: 34}
+elif duration_mode:
+    benchmark_modes = (21, 25, 26, 27)
+    test_modes = (25, 26, 27)
+    replays = {25: 28, 26: 29, 27: 30}
+elif nonlinear:
+    benchmark_modes = (18, 24, 20, 21)
+    test_modes = (20, 21, 24)
+    replays = {20: 22, 21: 23}
+elif spatial:
+    benchmark_modes = (11, 15, 16, 17, 18)
+    test_modes = (15, 16, 17, 18)
+    replays = {18: 19}
+else:
+    benchmark_modes = (8, 11, 12)
+    test_modes = (11, 12)
+    replays = {11: 13, 12: 14}
+
 for test_mode in test_modes:
     subprocess.run([test], cwd=work, env=dict(os.environ, PROBE_MODE=str(test_mode)), check=True)
 
-def run(mode, case, extend=False, trace=False, zero=False):
+def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None):
     a, j, scale = case
     env = dict(os.environ, PROBE_MODE=str(mode))
+    env.pop("PIECE_TRACE", None)
+    if profile:
+        env["PIECE_TRACE"] = "1"
     env.pop("EXTEND_PASSES", None)
     env.pop("TRACE_PASSES", None)
     if extend:
@@ -609,7 +657,7 @@ def run(mode, case, extend=False, trace=False, zero=False):
         env["TRACE_PASSES"] = "1"
     result = subprocess.run([exe, "-m", "zero" if zero else "optimized", "-u", "inch",
                              "-a", str(a), "-j", str(j), "-v", str(scale),
-                             pt / "examples/data/continuous_path.txt"],
+                             path or pt / "examples/data/continuous_path.txt"],
                             env=env, cwd=work, text=True, capture_output=True)
     if trace:
         (work / f"passes-{mode}.txt").write_text(result.stdout)
@@ -618,14 +666,18 @@ def run(mode, case, extend=False, trace=False, zero=False):
     calls, rejected, errors, groups, wins = map(int, result.stderr.split())
     lines = result.stdout.splitlines()
     duration = float(lines[-4].split()[-2])
+    if profile:
+        report(lines, profile, duration)
     planning = float(lines[-1].split()[-2])
     passes = int(lines[-2].split()[-1])
     data = (work / "trajectory.txt").read_bytes()
     assert len(data.splitlines()) == int(lines[-3].split()[-1]) > 0
     seed_time = [float(line.split()[-1]) for line in lines if line.startswith("spatial solved ")]
-    if (mode == 16 or mode >= 18) and not seed_time:
+    if (mode == 16 or mode >= 18) and (not seed_time or any(line.startswith("spatial fallback") for line in lines)):
         raise RuntimeError("Spatial solver did not produce a proposal")
-    return planning, duration, calls, rejected, errors, data, passes, groups, wins, sum(seed_time)
+    steps = sum(int(line.split()[2]) for line in lines if line.startswith("spatial solved "))
+    repairs = sum(int(line.split()[1]) for line in lines if line.startswith("repair "))
+    return planning, duration, calls, rejected, errors, data, passes, groups, wins, sum(seed_time), steps, repairs
 
 
 def check_cubics(data, limits):
@@ -656,7 +708,7 @@ def check_cubics(data, limits):
 
 
 def check_groups(case, runs):
-    ref = check_cubics(runs[18 if nonlinear else 11 if spatial else 8][0][5], case)
+    ref = check_cubics(runs[benchmark_modes[0]][0][5], case)
     for mode in test_modes:
         ends = check_cubics(runs[mode][0][5], case)
         assert list(ends) == list(ref)
@@ -665,7 +717,8 @@ def check_groups(case, runs):
 
 half = (10, 500, 0.5)
 try:
-    run(0, half)
+    if not duration_mode:
+        run(0, half)
 except RuntimeError as e:
     if "did not converge after 128 passes" not in str(e):
         raise
@@ -680,34 +733,70 @@ if "--extra" in sys.argv:
     cases += [(7, 275, 0.85), (20, 800, 1.25), (4, 70, 1)]
 names += ["audit11", "audit12", "control", "seed", "pair", "spatial", "audit18"]
 names += ["scalar", "coupled", "audit20", "audit21", "frozen20"]
-for case in cases:
-    print("A, J, speed scale", case, flush=True)
-    modes = [11, 15, 16, 17, 18] if spatial else [8, 11, 12]
-    if nonlinear:
-        modes = [18, 24, 20, 21]
+names += ["duration", "adaptive", "temporal", "audit25", "audit26", "audit27", "envelope", "weighted"]
+names += ["audit31", "audit32", "midpointA", "audit35"]
+
+
+def geometry_cases():
+    """Exercise the same loader and planner on known tangent-continuous paths."""
+    from math import hypot, pi
+    for name, count in (("short-lines", 256), ("mixed-lines", 96), ("circle", 32), ("helix", 32)):
+        lines = ["ngc_g64_geometry 1", "units inch", f"curve_count {count}"]
+        x, y, z = (0.5 if name in ("circle", "helix") else 0), 0, 0
+        for i in range(count):
+            start = f"from {x} {y} {z}"
+            if name.endswith("lines"):
+                length = 0.015625 if name == "short-lines" else (0.03125, 0.25, 1, 0.0625)[i % 4]
+                x += length
+                curve = ["curve line", start, f"to {x} 0 0"]
+            else:
+                rise = 0.03125 if name == "helix" else 0
+                length = hypot(pi / 4, rise)
+                x, y = -y, x
+                curve = ["curve arc", start, f"to {x} {y} {z + rise}", f"center 0 0 {z}", "axis 0 0 1"]
+                z += rise
+            feed = 1.5 if name == "circle" else (1.5, 0.65, 2, 1)[i // 4 % 4]
+            lines.extend([f"curve_interval 0 {length}", "feed_count 1", f"feed {feed}", *curve, "end_curve"])
+        path = work / f"{name}.txt"
+        lines.append("end_geometry")
+        path.write_text("\n".join(lines) + "\n")
+        yield (10, 500, 1), path
+
+
+inputs = [(case, None) for case in cases]
+if duration_mode:
+    inputs.extend(geometry_cases())
+for case, path in inputs:
+    print("A, J, speed scale", case, path.name if path else "example", flush=True)
+    modes = list(benchmark_modes)
     if "--extended" in sys.argv and case != half and not spatial:
         modes += [0, 1, 2, 3, 4, 5, 6, 9]
     runs = {i: [] for i in modes}
     for order in (modes, reversed(modes), modes):
         for mode in order:
-            runs[mode].append(run(mode, case, case == half and mode == 0))
+            runs[mode].append(run(mode, case, case == half and mode == 0, path=path))
     check_groups(case, runs)
     # Replay the new search with the rejection filter disabled but counted.
     # The filter must agree with Ruckig on the new proposals as well.
-    for mode in ((20, 21) if nonlinear else (18,) if spatial else (11, 12)):
-        audit = run(19 if mode == 18 else mode + 2, case)
+    for mode, replay in replays.items():
+        profile = None
+        if timing:
+            label = path.stem if path else "example"
+            profile = work / f"{label}-{case[0]}-{case[1]}-{case[2]}-{names[mode]}.csv"
+        audit = run(replay, case, path=path, profile=profile)
         if audit[4] or audit[5] != runs[mode][0][5]:
             raise RuntimeError("Filter changed the group search")
     if not spatial and runs[12][0][1] > runs[8][0][1]:
         raise RuntimeError("A group increased total duration")
     baseline = runs[0][0] if 0 in runs else runs[modes[0]][0]
     for mode, trials in runs.items():
-        _, duration, calls, rejected, errors, data, passes, groups, wins, _ = trials[0]
+        _, duration, calls, rejected, errors, data, passes, groups, wins, _, steps, repairs = trials[0]
         elapsed = median(t[0] for t in trials)
         assert all(t[5] == data for t in trials)
         print(f"{names[mode]:9} {elapsed:.4f}s motion {duration:.6f}s passes {passes} solves "
               f"{calls - (rejected if mode >= 2 and mode != 7 else 0) + groups} groups {wins}/{groups}"
-              f" seed {median(t[9] for t in trials):.4f}s", flush=True)
+              f" seed {median(t[9] for t in trials):.4f}s"
+              + (f" steps {steps} repairs {repairs}" if duration_mode else ""), flush=True)
         if mode == 1:
             print("shadow rejections", rejected, "false positives", errors, flush=True)
         if mode <= 2 and (errors or data != baseline[5]):

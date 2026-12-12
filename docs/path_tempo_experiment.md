@@ -291,6 +291,240 @@ case where geometric jerk alone rules out a proposal. The harness also
 replays both new searches with analytical rejection disabled and compares
 the emitted cubic coefficients.
 
+## Two-phase duration experiment
+
+Run `python tools/path_tempo_experiment.py --duration --extra` with the
+same Release build. This compares the coupled proposal with three variants.
+The production planner is unchanged.
+
+* **Duration** replaces station quadrature with the exact time of the
+  two-phase interpolant used during repair. It keeps 20 iterations.
+* **Adaptive** stops after two consecutive accepted steps that each change
+  predicted time by less than 2% and take at least 10% of the Newton step.
+  The cap is 28 iterations. This heuristic measures diminishing changes,
+  without certifying optimality.
+* **Temporal** also replaces the spatial acceleration and jerk estimates
+  with the interpolant's midpoint acceleration and two constant jerks.
+  It evaluates coupled constraints at the piece endpoints and bounds
+  speed throughout both halves using quadratic Bézier control values.
+  This bound can exclude feasible curves.
+
+For length L, speeds v and w, and accelerations a and b, define
+
+```text
+u = (v + w)/2
+c = (a - b)/3
+s = sqrt(u² + c L)
+h = L/(u + s)
+T = 2h
+dh/du = -h/s
+dh/dc = -h²/(2s)
+```
+
+Differentiating again gives the local time Hessian. Each term still
+touches only four variables, preserving the banded solve. Trials with
+nonpositive discriminant are rejected. This time is exact for two equal
+jerk-phase durations. Ruckig, repair and group retiming can all produce
+different motion. In particular the interpolant cannot represent a long
+cruise between short ramps.
+
+### Results
+
+Totals across the seven example-path settings above, summing median
+planning times from three runs per setting. Repair entries count pieces
+queued at the start of each repair round, including repeat visits.
+
+| Model | Planning (s) | Motion (s) | Iterations | Repair entries |
+| --- | ---: | ---: | ---: | ---: |
+| Coupled | 1.6040 | 1371.976 | 140 | 5531 |
+| Duration | 1.6755 | 1375.971 | 140 | 3615 |
+| Adaptive | 1.6516 | 1380.075 | 124 | 2780 |
+| Temporal | 1.7680 | 1378.039 | 138 | 2004 |
+
+Temporal reduced repair entries by 64% while increasing planning time
+by 10% and motion time by 0.44%. Adaptive at half feed cut planning from
+150.3 to 141.0 ms while adding 0.063 s of motion. All three variants
+lengthened motion at every example-path setting.
+
+The harness also generates two variable-feed line sequences, a circle
+and a helix. All models tied on motion time for the circle and helix.
+Coupled was shortest on both line sequences. Keep coupled as the
+reference. A useful next measurement is the difference between predicted
+and emitted time per piece, split by cruise length and retiming stage.
+
+The standalone checks cover 384 gradient components, the duration
+Hessian, and an interior speed peak. Each variant runs the core tests
+and must reproduce its cubics with pruning disabled.
+
+## Per-piece time prediction and cruise weighting
+
+Run `python -B tools/path_tempo_experiment.py --timing --extra`. The
+unpruned replay writes one CSV per path, setting and model under
+`build/path_tempo/timing/`. The timed runs skip these snapshots. The
+replay must emit the same cubics as the timed run. Each row describes a
+piece on the last correction pass. Predictions use proposed boundary
+states after snapping. The three estimates are evaluated on the same
+states so their residuals can be compared directly.
+
+* `initial` is the first accepted scalar transition, including a successful
+  two-phase fallback. A value of -1 means it failed and has no duration.
+* `repaired`, `grouped` and `emitted` are successive durations after
+  local repair, group retiming and the whole-path baseline comparison.
+  A blank repair delta means no valid initial comparison was possible.
+* Errors are predicted minus emitted seconds. Categories separate initial
+  failures, initially valid pieces whose time changed in repair, and the
+  remaining pieces with or without a constant-speed phase at the cap.
+  These categories describe the observed motion. They cannot isolate
+  every cause of prediction error.
+
+### What the coupled objective misses
+
+At A = 10, J = 500 and full feed, the coupled solver proposes 7,759
+pieces. Its station quadrature assigns each piece half its length times
+the sum of inverse endpoint speeds, omitting fixed rest endpoints.
+
+| Category | Pieces | Predicted (s) | Repaired (s) | Emitted (s) | Sum of absolute errors (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cruise | 1835 | 121.267 | 64.075 | 63.650 | 57.853 |
+| No cruise | 5849 | 98.041 | 95.624 | 94.485 | 3.677 |
+| Changed in repair | 68 | 6.275 | 2.558 | 2.380 | 3.924 |
+| Initially failed | 7 | 0.071 | 0.079 | 0.075 | 0.004 |
+
+Long cruises expose the main error. Slow endpoints get charged for
+distance traversed at the cap. Group retiming saved 1.747 s after repair.
+The whole-path comparison left that result unchanged.
+
+### Two alternative objectives
+
+**Envelope** integrates the fastest speed allowed by scalar acceleration
+and the speed cap alone. With endpoint speeds v and w, length L, cap V
+and acceleration limit A, the accelerating and braking curves meet at
+peak speed P unless clipped by V.
+
+```text
+P = min(V, sqrt((v² + w²)/2 + A L))
+T = L/P + ((P-v)² + (P-w)²)/(2 A P)
+dT/d(v²) = (1/P - 1/v)/(2 A)
+```
+
+The gradient is continuous at cruise onset. The Hessian changes there.
+The proposal still uses the nonlinear coupled constraints. This objective
+ignores jerk and boundary acceleration in its time estimate. On the
+original coupled states it reduced summed absolute error from 65.458 s
+to 2.345 s, yet optimizing it caused many more failures in validation.
+
+**Weighted** estimates ramp distance from the fixed zero-acceleration
+seed. For each endpoint speed u, set d = V - u. A symmetric jerk-limited
+ramp takes 2 sqrt(d/J) when d J <= A² and d/A + A/J otherwise. Multiply
+by (V + u)/2 and sum both distances. Add a heuristic margin of 4 V A/J,
+then clamp to L to get weight W. The objective uses station quadrature
+over W and assigns (L - W)/V to cruise. That constant drops out of the
+derivatives. The margin was selected after exploratory trials on the
+first two settings. On the original coupled states this estimate had
+30.723 s summed absolute error.
+
+### Benchmark
+
+The seven example-path settings used 20 iterations each. Planning times
+sum the medians of three runs. Repair entries include repeated visits
+across rounds and passes.
+
+| Objective | Planning (s) | Motion (s) | Repair entries |
+| --- | ---: | ---: | ---: |
+| Coupled | 1.6357 | 1371.976 | 5531 |
+| Envelope | 1.8597 | 1379.311 | 136879 |
+| Weighted | 1.6882 | 1371.767 | 70627 |
+
+Weighted shortened motion in five settings and regressed most at 150%
+feed (+0.795 s). Half feed improved from 245.141 to 245.005 s. On the
+four generated geometries it saved 0.022 s on mixed-length lines and
+tied on the rest.
+
+Keep coupled as the reference. On the default path, weighted had 559
+initial failures versus seven for coupled. Its 3,140 initially valid
+pieces affected by repair went from 37.699 to 45.250 s, then back to
+38.150 s after grouping. The next useful experiment is to separate
+scalar solve failures from coupled-limit rejections and measure which
+constraints would have prevented those repairs.
+
+## Midpoint acceleration feasibility
+
+Run `python -B tools/path_tempo_experiment.py --feasibility --extra`.
+The three models are the original coupled spatial solver, cruise weighting
+alone and cruise weighting with a midpoint acceleration barrier
+(`midpointA`). All use 20 iterations. Logged CSV files in
+`build/path_tempo/timing/` now include two rejection reasons.
+
+* `primary` records whether the scalar solver failed, the transition passed,
+  or a sampled coupled limit rejected it. If several limits fail, the
+  diagnostic names the one requiring the largest time scale.
+* `recovery` records whether the two-phase interpolant was unused, succeeded
+  or failed. A bare velocity, acceleration or jerk label refers to a
+  scalar check. A path or coordinate prefix identifies a coupled check.
+
+The CSV describes the final correction pass before local repair.
+Replays disable pruning so that a speculative rejection cannot be
+mistaken for a failed scalar solve. Repair entries in the benchmark logs
+include repeated visits across all correction passes.
+
+### Standard path at full feed, A = 10 and J = 500
+
+| Model | Planning (median of three) | Motion | Failed after interpolation |
+| --- | ---: | ---: | ---: |
+| Coupled | 222.6 ms | 160.589 s | 7 |
+| Weighted | 250.4 ms | 160.565 s | 559 |
+| Weighted with midpoint | 215.1 ms | 160.070 s | 29 |
+
+All 7,759 initial scalar solves succeeded in each model. For weighted,
+834 transitions failed the sampled path acceleration check and 1,466
+failed path jerk. After interpolation, 530 still failed path acceleration.
+Slowing just the endpoints of a failed piece by the measured time scale
+also changes the transitions on either side. In a preliminary run this
+raised the weighted motion time to 161.277 s. That approach was discarded.
+
+Instead, the solver now has an optional constraint inside each curved
+piece. Let X and Y be squared endpoint speeds, a and b the endpoint
+accelerations, L the piece length and K the largest sampled curvature
+magnitude on the piece. With linear spatial acceleration on each half,
+
+```text
+midpoint acceleration m = (Y - X)/L - (a + b)/2
+midpoint squared speed Z = (X + Y)/2 + L (a - b)/4
+slack = pathAcceleration² - m² - K² Z²
+gradient = -2 m grad(m) - 2 K² Z grad(Z)
+```
+
+The two squared terms come from orthogonal tangential and normal
+acceleration. K² is computed once per piece per solve. The barrier
+touches the same four variables as the existing jerk constraints.
+Using the largest sampled curvature can be conservative. It does not
+guarantee feasibility between samples or on a different time law.
+The ordinary transition checks remain active. After interpolation the
+new model had 27 path jerk and two scalar acceleration failures on this
+path, with no remaining path acceleration failures.
+
+### Totals across the seven example-path settings
+
+| Model | Sum of median planning times | Total motion | Repair entries |
+| --- | ---: | ---: | ---: |
+| Coupled | 1.6290 s | 1371.976 s | 5531 |
+| Weighted | 1.7202 s | 1371.767 s | 70627 |
+| Weighted with midpoint | 1.6087 s | 1368.873 s | 23921 |
+
+The midpoint variant shortened motion in all seven settings relative
+to coupled, by 0.025 s at half feed to 0.788 s at 150% feed. It saved
+0.022 s on mixed-length lines and tied on short lines, circle and helix.
+The small planning-time difference needs more runs to establish a
+repeatable speedup. The midpoint variant still needed more repairs than
+coupled. Across the seven final passes, path acceleration failures after
+interpolation fell from 2,884 with weighting alone to eight, while path
+jerk failures rose from 275 to 416. Midpoint coupled jerk is the next
+constraint worth testing.
+
+The standalone test checks 512 gradient components and includes a
+curved piece whose endpoints pass while midpoint acceleration exceeds
+the limit. All 11 benchmark cases passed the cubic and replay checks.
+
 ## Validation and limits
 
 The experiment runs PathTempo's core tests against both group variants.
