@@ -8,7 +8,9 @@ motion to **160.76 s** at a planning cost of **467 ms**.
 These results compare three experimental versions of optimized mode. The
 [standalone experiment](../tools/path_tempo_experiment.py) builds a private
 copy of PathTempo at revision `253c046`. NGC still uses the unmodified
-submodule. The timings cover the scalar planner on one geometry dataset.
+submodule. The opening comparison covers one geometry dataset.
+The [straight-line benchmark](#straight-line-optimality) measures the gap
+to a known global optimum as subdivision increases.
 
 ## What the comparison measures
 
@@ -631,6 +633,183 @@ derivatives improved planning time on these three additional settings,
 but the first row shows a real motion-time regression. These settings
 reuse the same example geometry. Keep the full model as the reference
 when testing on other paths.
+
+## Straight-line optimality
+
+After the same Release build, run
+`python -B tools/path_tempo_experiment.py --optimality`.
+The [oracle and generator](../tools/straight_line_optimality.py) write
+`build/path_tempo/optimality/optimality.csv`. The zero and original
+optimized controls compile the unmodified PathTempo planner. The third
+planner uses selective spatial optimization with group retiming. With one
+piece there are no interior states to optimize.
+
+All three start and end at rest with zero acceleration and follow the
+positive X axis. The limits are V = 2 in/s, A = 10 in/s² and J = 500 in/s³.
+Each subdivision preserves direction and feed. An optimal cubic can be
+split at any boundary by shifting its time origin. The global optimum
+therefore stays fixed. Zero mode additionally forces zero acceleration
+at every boundary, so its gap includes the cost of this restriction.
+
+| Profile | Length (in) | Peak acceleration (in/s²) | Peak speed (in/s) | Minimum time (s) |
+| --- | ---: | ---: | ---: | ---: |
+| Short | 0.001 | 5 | 0.05 | 0.040 |
+| Medium | 0.12 | 10 | 1 | 0.240 |
+| Long | 1 | 10 | 2 | 0.720 |
+
+### Why the reference is optimal
+
+For a candidate duration T, averaging any feasible velocity curve with
+its time reversal preserves distance and all scalar limits. The symmetric
+curve has zero acceleration at T/2. Over the first half its acceleration
+cannot exceed min(J t, A, J (T/2 - t)). Following that envelope and
+reflecting it maximizes distance until the velocity cap binds. With a
+cap, positive acceleration also requires v + a²/(2 J) <= V so that it
+can unwind before overspeed. Following the fastest rise until this bound
+binds, unwinding at -J and cruising gives the maximal first-half speed,
+with symmetric braking at the end.
+
+For these limits, the short profile has four equal jerk phases of length
+(L/(2 J))^(1/3). Once acceleration saturates, the time to peak speed P
+is P/A + A/J. Solve L = P (P/A + A/J), cap P at V and cruise over any
+remaining distance. The benchmark independently integrates the phases
+and verifies the peak limits, rest endpoints and distance.
+
+### Measurement
+
+The random layouts use integer weights from 1 through 9, seeded by
+20261212 plus the piece count. Each profile reuses the same normalized
+layout. The one-piece uniform and random cases coincide. For each case
+the harness rotates launch order across three runs and reports median
+planning time excluding file I/O and geometry sampling. It requires
+identical cubic output across repeats. Duration is summed from the
+hexadecimal cubic dump. Checks cover position, velocity and acceleration
+continuity, every piece endpoint, interior speed extrema, acceleration
+and jerk limits, and independent distance integration from velocity.
+The percentage gap is 100 times (duration / minimum - 1).
+
+### Observed segmentation penalty
+
+All 90 cases completed in one sampled correction pass. The three
+planners matched all three single-piece minimum times. The one-inch
+uniform results show where subdivision starts to dominate.
+
+| Pieces | Zero (s) | Original (s) | Selective (s) | Selective gap | Selective planning (ms) | Selective peak (in/s) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 0.720000 | 0.720000 | 0.720000 | 0% | 0.052 | 2.000 |
+| 10 | 0.738320 | 0.725726 | 0.720000 | 0% | 0.163 | 2.000 |
+| 100 | 1.229197 | 0.727816 | 0.720000 | 0% | 1.060 | 2.000 |
+| 1000 | 2.621932 | 2.590244 | 0.850113 | 18.07% | 14.945 | 1.721 |
+| 10000 | 5.646476 | 5.646476 | 2.239550 | 211.05% | 146.309 | 0.638 |
+
+At 10,000 pieces, original optimized mode took the same motion time as
+zero mode in every profile and layout. The selective solver was faster
+than both in motion time, with a substantial gap still remaining.
+
+| Profile | Layout | Zero and original (s) | Selective (s) | Selective gap |
+| --- | --- | ---: | ---: | ---: |
+| Short | Uniform | 0.564651 | 0.276452 | 591.13% |
+| Short | Random | 0.524690 | 0.291896 | 629.74% |
+| Medium | Uniform | 2.785081 | 1.186576 | 394.41% |
+| Medium | Random | 2.587980 | 1.319686 | 449.87% |
+| Long | Uniform | 5.646476 | 2.239550 | 211.05% |
+| Long | Random | 5.246872 | 2.629548 | 265.21% |
+
+For the one-inch randomized case at 10,000 pieces, median planning took
+16.239 ms in zero mode, 244.361 ms in original optimized mode and
+145.120 ms in selective mode. Selective peak speed was 0.535 in/s.
+
+The next useful comparison is to time a whole collinear constant-limit
+run and split the resulting cubics back at the original distances.
+The current group search considers at most 32 pieces at a time. On the
+densest uniform one-inch path that covers 0.0032 in, while the optimal
+acceleration ramp covers 0.22 in. This suggests a limitation worth
+isolating. The benchmark alone cannot attribute the loss to group size,
+the initial proposal or repair.
+
+## Adaptive timing grid
+
+Run `python -B tools/path_tempo_experiment.py --mesh --extra` for the
+paired selective and adaptive benchmark. Use `--mesh --optimality` for
+the same straight-line oracle with an additional adaptive column in
+`build/path_tempo/mesh/optimality.csv`.
+
+The [grid experiment](../tools/adaptive_mesh.py) uses the same scalar
+limits and differential samples for lines, arcs and splines. It keeps
+the original conservative pass. The following steps change only how
+optimized timing is proposed.
+
+1. Try one transition with the largest velocity, acceleration and jerk
+   limits on the path. This is a relaxation. Accept it only if it improves
+   the conservative time and passes validation on every original piece.
+2. Otherwise, build timing intervals greedily. At the first piece of each
+   interval, estimate a ramp distance V (V/A + A/J). Stop growing the
+   interval after one eighth of that distance, a speed cap change over
+   1%, or an acceleration or jerk limit change over 10%. Original pieces
+   remain indivisible during this step.
+3. Merge only intervals containing at least eight pieces. Keep the
+   original grid elsewhere. Try the smaller grid if this removes at least
+   half the variables overall. Take the minimum scalar limits in each
+   merged interval and translate all
+   original station distances into interval coordinates. Solve with the
+   selective spatial model. Disable further coarsening in the inner solve.
+4. If the smaller grid is unavailable or rejected, run the full selective
+   solve. Try longer windows on that result, splitting rejected windows
+   near a conflicting piece or a speed limit change. Stop at 32 pieces,
+   which the ordinary group sweeps already cover. These local splits
+   operate on an existing trajectory. The prototype does not repeatedly
+   rebuild and solve the coarse grid after each violation.
+
+The [shared splitter](../tools/GroupTiming.inc) cuts each candidate back
+at original piece distances. It preserves IDs, checks boundary states,
+scalar extrema and sampled coupled limits, and publishes only a complete
+improvement. The outer solve retains materialization corrections on the
+original pieces. A successful early candidate beats the conservative
+time. It may still be slower than a full selective solve, which is
+skipped in that case. The grid thresholds are experimental.
+
+### Dense 3D spline results
+
+The first curve is a single spatial cubic with uniform knots. The second
+has four distinct cubic sections with continuous first and second
+derivatives and uneven knot spacing. The generator preserves each curve
+at 16, 256 and 2,048 knot intervals. A fourth layout uses 16, 16, 256
+and 16 intervals in successive parameter quarters. This isolates the
+effect of one dense region between sparsely sampled sections.
+Constant feed is 1.5 in/s. Variable
+feed uses 1.4, 0.8, 1.8 and 1.1 in/s on successive parameter quarters.
+
+| 2,048 original pieces | Timing intervals | Selective planning | Mesh planning | Selective motion | Mesh motion |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform knots, constant feed | 38 | 110.1 ms | 31.7 ms | 1.164899 s | 0.987423 s |
+| Uniform knots, variable feed | 64 | 89.6 ms | 35.7 ms | 1.344259 s | 1.258372 s |
+| Uneven knots, constant feed | 33 | 111.5 ms | 28.3 ms | 1.131550 s | 0.873095 s |
+| Uneven knots, variable feed | 57 | 94.7 ms | 33.0 ms | 1.290015 s | 1.118015 s |
+
+On the 304-piece layouts only the third quarter is dense. Local
+coarsening kept the other quarters intact. Planning took 4.4 to 7.7 ms
+compared with 6.2 to 15.9 ms for selective. Constant-feed motion tied.
+Variable-feed motion fell from 1.309150 to 1.259527 s with uniform
+spacing within each quarter and from 1.171858 to 1.124253 s with
+uneven spacing.
+
+The 16- and 256-piece versions saw little change. Across the seven
+settings on the existing 7,759-piece mixed path, summed planning medians
+were 1.6651 s for selective and 1.6712 s for adaptive. Total motion
+changed by only 0.000016 s. On the standard setting, planning took
+226.9 versus 224.4 ms and both produced 159.876478 s of motion.
+The circle, helix and two variable-feed line sequences also tied on
+motion duration.
+
+The standard mixed path provides a useful counterexample. On its final
+correction pass the length and limit tests alone left 7,550 candidate
+intervals for 7,759 pieces. The longest contained just four pieces.
+Lowering only the whole-path reduction threshold cannot help here.
+
+All 27 paired cases passed repeatability, cubic, piece-end and unpruned
+replay checks. Adaptive timing matched the analytical minimum in all
+30 straight-line cases. The curved tests establish improvements on dense
+examples, with no certificate of curved-path optimality.
 
 ## Validation and limits
 

@@ -52,7 +52,9 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
-selective = "--selective" in sys.argv
+mesh = "--mesh" in sys.argv
+optimality = "--optimality" in sys.argv
+selective = mesh or optimality or "--selective" in sys.argv
 midpoint_jerk = selective or "--midpoint-jerk" in sys.argv
 feasibility = midpoint_jerk or "--feasibility" in sys.argv
 timing = feasibility or "--timing" in sys.argv
@@ -62,7 +64,10 @@ spatial = nonlinear or "--spatial" in sys.argv
 root = Path(__file__).resolve().parents[1]
 pt = root / "path_tempo"
 build = root / "build" / "path_tempo"
-work = build / ("timing" if timing else "duration" if duration_mode else "spatial" if spatial else "experiment")
+work = build / next(name for enabled, name in (
+    (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
+    (duration_mode, "duration"), (spatial, "spatial"), (True, "experiment")
+) if enabled)
 work.mkdir(exist_ok=True)
 source = (pt / "src/Planner.cpp").read_text()
 example = (pt / "examples/continuous_path.cpp").read_text()
@@ -339,133 +344,7 @@ marker = "                const auto transitionDuration ="
 assert source.count(marker) == 1
 source = source.replace(marker, r"""
                 if (mode >= 11 && mode <= 14) {
-                    // Fixed outer states isolate the group from both neighbors.
-                    // Reuse storage. Only publish after validating the entire group.
-                    std::array<ScalarTransition, 32> trial;
-                    const auto improve = [&](size_t first, size_t end, double f) {
-                        double length = 0, old = 0;
-                        double V = INFINITY, A = INFINITY, J = INFINITY;
-                        for (size_t k = first; k < end; ++k) {
-                            const auto &p = localPieces[k];
-                            V = std::min(V, p.maximumVelocity);
-                            A = std::min(A, p.maximumAcceleration);
-                            J = std::min(J, p.maximumJerk);
-                            length += p.length;
-                            old += transitions[k].duration();
-                        }
-                        const auto start = boundaryStates[first], finish = boundaryStates[end];
-                        A = std::max(A * f, std::max(std::abs(start.acceleration), std::abs(finish.acceleration)));
-                        J *= f;
-                        if (end - first <= 6) {
-                            V = std::max({V, start.velocity, finish.velocity});
-                        }
-                        if (!std::isfinite(V) || !std::isfinite(A) || !std::isfinite(J)) {
-                            return;
-                        }
-                        if (length >= V * (old - 1e-8) || std::max(start.velocity, finish.velocity) > V ||
-                            std::max(std::abs(start.acceleration), std::abs(finish.acceleration)) > A) {
-                            return;
-                        }
-                        ++countTrials.groups;
-                        const auto proposal =
-                            m_implementation->transitionPlanner.solveSpeculative({.piece = localPieces[first].id,
-                                                                                  .length = length,
-                                                                                  .beginning = start,
-                                                                                  .ending = finish,
-                                                                                  .maximumVelocity = V,
-                                                                                  .maximumAcceleration = A,
-                                                                                  .maximumJerk = J});
-                        if (!proposal || proposal->duration() + 1e-8 >= old) {
-                            return;
-                        }
-
-                        auto from = start;
-                        double pos = 0, duration = 0, offset = 0;
-                        size_t idx = 0;
-                        for (size_t k = first; k < end; ++k) {
-                            const auto &p = localPieces[k];
-                            auto &part = trial[k - first];
-                            part = {};
-                            part.beginning = from;
-                            const double stop = pos + p.length;
-                            const double tol = transitionDistanceTolerance(p.length);
-                            while (idx < proposal->size()) {
-                                // Rebase each cubic exactly at the cut. Keep the original
-                                // jerk, position relative to the piece and the original ID.
-                                const auto &s = (*proposal)[idx];
-                                if (s.position(s.duration) < s.position(0)) {
-                                    return;
-                                }
-                                const bool cut = k + 1 < end && s.position(s.duration) > stop;
-                                const auto until = cut ? stationTime(s, stop) : s.duration;
-                                if (until > offset && !part.push({.piece = p.id,
-                                                                  .duration = until - offset,
-                                                                  .c0 = s.position(offset) - pos,
-                                                                  .c1 = s.velocity(offset),
-                                                                  .c2 = s.acceleration(offset) / 2,
-                                                                  .c3 = s.c3})) {
-                                    return;
-                                }
-                                if (cut) {
-                                    offset = until;
-                                    break;
-                                }
-                                ++idx;
-                                offset = 0;
-                                if (k + 1 < end && s.position(s.duration) == stop) {
-                                    break;
-                                }
-                            }
-                            if (part.empty() || std::abs(part.front().c0) > tol) {
-                                return;
-                            }
-                            const auto &last = part.back();
-                            if (std::abs(last.position(last.duration) - p.length) > tol) {
-                                return;
-                            }
-                            part.ending = {.velocity = last.velocity(last.duration),
-                                           .acceleration = last.acceleration(last.duration)};
-                            const double vt = std::max(1e-12, p.maximumVelocity * 1e-10);
-                            const double at = std::max(1e-12, p.maximumAcceleration * 1e-10);
-                            const auto &head = part.front();
-                            if (std::abs(head.velocity(0) - from.velocity) > vt ||
-                                std::abs(head.acceleration(0) - from.acceleration) > at) {
-                                return;
-                            }
-                            if (k + 1 == end && (std::abs(part.ending.velocity - finish.velocity) > vt ||
-                                                 std::abs(part.ending.acceleration - finish.acceleration) > at)) {
-                                return;
-                            }
-                            for (const auto &seg : part) {
-                                const auto q = seg.jerk();
-                                if (!(seg.duration > 0) || std::abs(q) > p.maximumJerk * (1 + 1e-10) + 1e-12) {
-                                    return;
-                                }
-                                const auto extremum = q == 0 ? 0. : std::clamp(-seg.acceleration(0) / q, 0., seg.duration);
-                                for (double t : {0., seg.duration, extremum}) {
-                                    if (!(seg.velocity(t) >= -vt && seg.velocity(t) <= p.maximumVelocity + vt &&
-                                          std::abs(seg.acceleration(t)) <= p.maximumAcceleration + at)) {
-                                        return;
-                                    }
-                                }
-                            }
-                            if (settings.applySampledCorrections && !coupledFeasible(p, part)) {
-                                return;
-                            }
-                            duration += part.duration();
-                            from = part.ending;
-                            pos = stop;
-                        }
-                        if (idx != proposal->size() || duration + 1e-8 >= old) {
-                            return;
-                        }
-                        ++countTrials.wins;
-                        trial[end - first - 1].ending = finish;
-                        for (size_t k = first; k < end; ++k) {
-                            transitions[k] = trial[k - first];
-                            boundaryStates[k] = transitions[k].beginning;
-                        }
-                    };
+""" + ("" if mesh else '                    constexpr bool mesh = false;\n#include "GroupTiming.inc"\n') + r"""
                     // Sweep large windows first. Retry in reverse with more
                     // headroom for the coupled path constraints on curved sections.
                     for (size_t width : {32, 16, 8, 5, 3, 2}) {
@@ -488,15 +367,15 @@ if spatial:
 #include "SpatialSeed.h"
 #include <chrono>
 """
-    source = source.replace("mode <= 14", "mode <= 40")
-    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35 || mode == 37 || mode == 39))) &&")
+    source = source.replace("mode <= 14", "mode <= 42")
+    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35 || mode == 37 || mode == 39 || mode == 41))) &&")
     source = source.replace("mode >= 5 ? 6 :", "mode >= 15 ? 0 : mode >= 5 ? 6 :")
     mark = "const auto proposedBoundaryStates ="
     assert source.count(mark) == 1
     source = source.replace(mark, r"""
                 if (mode == 16 || mode >= 18) {
                     using spatial::Model;
-                    const auto model = mode == 39 || mode == 40 ? Model::Selective
+                    const auto model = mode >= 39 ? Model::Selective
                         : mode == 37 || mode == 38 ? Model::MidpointJerk
                         : mode == 35 || mode == 36 ? Model::Midpoint
                         : mode == 31 || mode == 33 ? Model::Envelope
@@ -586,7 +465,10 @@ if duration_mode:
     assert source.count(mark) == 1
     source = source.replace(mark, r'std::printf("repair %zu\n", failed.size()); ' + mark)
 
-if timing:
+if mesh:
+    from adaptive_mesh import add_coarse_grid, spline_cases
+    source = add_coarse_grid(source, folder / "Planner.h")
+elif timing:
     from trajectory_timing import instrument, report
     source = instrument(source)
 
@@ -619,7 +501,18 @@ version = (pt / "CMakeLists.txt").read_text().split("project(PathTempo VERSION "
 link(test, f'-DPATH_TEMPO_EXPECTED_VERSION="{version}"', pt / "test/test.cpp", build / "PathTempo.lib")
 # The first benchmark mode is the reference for independent cubic checks.
 # Each replay disables pruning for the corresponding model.
-if selective:
+if optimality:
+    # Same example, compiler and flags, with the unmodified planner for both controls.
+    original = work / "original.exe"
+    subprocess.run([flags[0], "-I" + str(pt / "include"), *flags[1:], "-fuse-ld=lld-link",
+                    pt / "src/Planner.cpp", "main.cpp", *objects,
+                    build / "third_party/ruckig/ruckig.lib", "-o", original], cwd=work, check=True)
+    test_modes = (39, 41) if mesh else (39,)
+elif mesh:
+    benchmark_modes = (39, 41)
+    test_modes = (39, 41)
+    replays = {39: 40, 41: 42}
+elif selective:
     benchmark_modes = (37, 39)
     test_modes = (37, 39)
     replays = {37: 38, 39: 40}
@@ -655,7 +548,7 @@ else:
 for test_mode in test_modes:
     subprocess.run([test], cwd=work, env=dict(os.environ, PROBE_MODE=str(test_mode)), check=True)
 
-def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None):
+def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None, single=False):
     a, j, scale = case
     env = dict(os.environ, PROBE_MODE=str(mode))
     env.pop("PIECE_TRACE", None)
@@ -667,7 +560,8 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
         env["EXTEND_PASSES"] = "1"
     if trace:
         env["TRACE_PASSES"] = "1"
-    result = subprocess.run([exe, "-m", "zero" if zero else "optimized", "-u", "inch",
+    stock = optimality and mode == 0
+    result = subprocess.run([original if stock else exe, "-m", "zero" if zero else "optimized", "-u", "inch",
                              "-a", str(a), "-j", str(j), "-v", str(scale),
                              path or pt / "examples/data/continuous_path.txt"],
                             env=env, cwd=work, text=True, capture_output=True)
@@ -675,7 +569,7 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
         (work / f"passes-{mode}.txt").write_text(result.stdout)
     if result.returncode:
         raise RuntimeError(result.stderr)
-    calls, rejected, errors, groups, wins = map(int, result.stderr.split())
+    calls, rejected, errors, groups, wins = (0,) * 5 if stock else map(int, result.stderr.split())
     lines = result.stdout.splitlines()
     duration = float(lines[-4].split()[-2])
     if profile:
@@ -685,25 +579,32 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
     data = (work / "trajectory.txt").read_bytes()
     assert len(data.splitlines()) == int(lines[-3].split()[-1]) > 0
     seed_time = [float(line.split()[-1]) for line in lines if line.startswith("spatial solved ")]
-    if (mode == 16 or mode >= 18) and (not seed_time or any(line.startswith("spatial fallback") for line in lines)):
+    accepted = [line for line in lines if line.startswith("mesh ")]
+    if mode == 42:
+        print("Timing grid", accepted[-1].removeprefix("mesh ") if accepted else "full")
+    if not single and not accepted and (mode == 16 or mode >= 18) and (
+            not seed_time or any(line.startswith("spatial fallback") for line in lines)):
         raise RuntimeError("Spatial solver did not produce a proposal")
     steps = sum(int(line.split()[2]) for line in lines if line.startswith("spatial solved "))
     repairs = sum(int(line.split()[1]) for line in lines if line.startswith("repair "))
     return planning, duration, calls, rejected, errors, data, passes, groups, wins, sum(seed_time), steps, repairs
 
 
-def check_cubics(data, limits):
+def check_cubics(data, limits, vmax=float("inf"), zero=False):
     """Reconstruct PVA and piece ends independently from the output dump."""
-    from math import isfinite
+    from math import fsum, isfinite
     amax, jmax, _ = limits
     ends = {}
-    pos = vel = acc = 0.0
+    pos = vel = acc = peak = 0.0
+    times = []
+    distances = []
     previous = None
     for line in data.decode().splitlines():
         piece, *fields = line.split()
         t, p, v, c, d = map(float.fromhex, fields)
         if piece != previous:
             assert piece not in ends
+            assert not zero or abs(acc) < 1e-8
             previous = piece
         assert t > 0 and abs(p-pos) < 1e-8 and abs(v-vel) < 1e-8 and abs(2*c-acc) < 1e-8
         pos = p + t*(v + t*(c + t*d))
@@ -711,18 +612,35 @@ def check_cubics(data, limits):
         acc = 2*c + 6*d*t
         assert isfinite(pos) and pos >= p-1e-9
         assert abs(6*d) <= jmax + 1e-8 and max(abs(acc), abs(2*c)) <= amax + 1e-8
+        times.append(t)
+        # Simpson integration is exact for each quadratic velocity segment.
+        if isfinite(vmax):
+            mid = v + t * (c + 0.75*d*t)
+            distances.append(t * (v + 4*mid + vel) / 6)
+        peak = max(peak, v, vel)
         assert min(v, vel) >= -1e-9
-        if d > 0 and 0 < -c/(3*d) < t:
-            assert v-c*c/(3*d) >= -1e-9
+        if d != 0 and 0 < -c/(3*d) < t:
+            extremum = v-c*c/(3*d)
+            assert extremum >= -1e-9
+            peak = max(peak, extremum)
         ends[piece] = pos
     assert abs(vel) < 1e-8 and abs(acc) < 1e-8
-    return ends
+    assert peak <= vmax + 1e-9
+    if distances:
+        assert abs(fsum(distances) - pos) < 1e-9
+    return ends, fsum(times), peak
+
+
+if optimality:
+    from straight_line_optimality import benchmark
+    benchmark(work, run, check_cubics, mesh)
+    sys.exit(0)
 
 
 def check_groups(case, runs):
-    ref = check_cubics(runs[benchmark_modes[0]][0][5], case)
+    ref, _, _ = check_cubics(runs[benchmark_modes[0]][0][5], case)
     for mode in test_modes:
-        ends = check_cubics(runs[mode][0][5], case)
+        ends, _, _ = check_cubics(runs[mode][0][5], case)
         assert list(ends) == list(ref)
         assert all(abs(ends[k]-ref[k]) < 1e-8 for k in ref)
 
@@ -743,13 +661,13 @@ names = ["baseline", "shadow", "filter", "control", "balanced", "predict", "midp
 cases = [(10, 500, 1), (5.1, 101, 1), (10, 500, 1.5), half]
 if "--extra" in sys.argv:
     cases += [(7, 275, 0.85), (20, 800, 1.25), (4, 70, 1)]
-    if selective:
+    if selective and not mesh:
         # Additional settings chosen after fixing the activation threshold.
         cases += [(8, 180, 1.1), (15, 350, 0.7), (12, 650, 1.4)]
 names += ["audit11", "audit12", "control", "seed", "pair", "spatial", "audit18"]
 names += ["scalar", "coupled", "audit20", "audit21", "frozen20"]
 names += ["duration", "adaptive", "temporal", "audit25", "audit26", "audit27", "envelope", "weighted"]
-names += ["audit31", "audit32", "midpointA", "audit35", "midpointJ", "audit37", "selective", "audit39"]
+names += ["audit31", "audit32", "midpointA", "audit35", "midpointJ", "audit37", "selective", "audit39", "mesh", "audit41"]
 
 
 def geometry_cases():
@@ -781,6 +699,8 @@ def geometry_cases():
 inputs = [(case, None) for case in cases]
 if duration_mode:
     inputs.extend(geometry_cases())
+if mesh:
+    inputs.extend(spline_cases(work))
 for case, path in inputs:
     print("A, J, speed scale", case, path.name if path else "example", flush=True)
     modes = list(benchmark_modes)
@@ -795,7 +715,7 @@ for case, path in inputs:
     # The filter must agree with Ruckig on the new proposals as well.
     for mode, replay in replays.items():
         profile = None
-        if timing:
+        if timing and not mesh:
             label = path.stem if path else "example"
             profile = work / f"{label}-{case[0]}-{case[1]}-{case[2]}-{names[mode]}.csv"
         audit = run(replay, case, path=path, profile=profile)
