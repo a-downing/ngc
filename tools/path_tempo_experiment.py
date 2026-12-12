@@ -52,7 +52,9 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
-feasibility = "--feasibility" in sys.argv
+selective = "--selective" in sys.argv
+midpoint_jerk = selective or "--midpoint-jerk" in sys.argv
+feasibility = midpoint_jerk or "--feasibility" in sys.argv
 timing = feasibility or "--timing" in sys.argv
 duration_mode = timing or "--duration" in sys.argv
 nonlinear = duration_mode or "--nonlinear" in sys.argv
@@ -486,15 +488,17 @@ if spatial:
 #include "SpatialSeed.h"
 #include <chrono>
 """
-    source = source.replace("mode <= 14", "mode <= 36")
-    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35))) &&")
+    source = source.replace("mode <= 14", "mode <= 40")
+    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35 || mode == 37 || mode == 39))) &&")
     source = source.replace("mode >= 5 ? 6 :", "mode >= 15 ? 0 : mode >= 5 ? 6 :")
     mark = "const auto proposedBoundaryStates ="
     assert source.count(mark) == 1
     source = source.replace(mark, r"""
                 if (mode == 16 || mode >= 18) {
                     using spatial::Model;
-                    const auto model = mode == 35 || mode == 36 ? Model::Midpoint
+                    const auto model = mode == 39 || mode == 40 ? Model::Selective
+                        : mode == 37 || mode == 38 ? Model::MidpointJerk
+                        : mode == 35 || mode == 36 ? Model::Midpoint
                         : mode == 31 || mode == 33 ? Model::Envelope
                         : mode == 32 || mode == 34 ? Model::Ramp
                         : mode == 25 || mode == 28 ? Model::Duration
@@ -615,7 +619,15 @@ version = (pt / "CMakeLists.txt").read_text().split("project(PathTempo VERSION "
 link(test, f'-DPATH_TEMPO_EXPECTED_VERSION="{version}"', pt / "test/test.cpp", build / "PathTempo.lib")
 # The first benchmark mode is the reference for independent cubic checks.
 # Each replay disables pruning for the corresponding model.
-if feasibility:
+if selective:
+    benchmark_modes = (37, 39)
+    test_modes = (37, 39)
+    replays = {37: 38, 39: 40}
+elif midpoint_jerk:
+    benchmark_modes = (35, 37)
+    test_modes = (35, 37)
+    replays = {35: 36, 37: 38}
+elif feasibility:
     benchmark_modes = (21, 32, 35)
     test_modes = (32, 35)
     replays = {21: 23, 32: 34, 35: 36}
@@ -731,10 +743,13 @@ names = ["baseline", "shadow", "filter", "control", "balanced", "predict", "midp
 cases = [(10, 500, 1), (5.1, 101, 1), (10, 500, 1.5), half]
 if "--extra" in sys.argv:
     cases += [(7, 275, 0.85), (20, 800, 1.25), (4, 70, 1)]
+    if selective:
+        # Additional settings chosen after fixing the activation threshold.
+        cases += [(8, 180, 1.1), (15, 350, 0.7), (12, 650, 1.4)]
 names += ["audit11", "audit12", "control", "seed", "pair", "spatial", "audit18"]
 names += ["scalar", "coupled", "audit20", "audit21", "frozen20"]
 names += ["duration", "adaptive", "temporal", "audit25", "audit26", "audit27", "envelope", "weighted"]
-names += ["audit31", "audit32", "midpointA", "audit35"]
+names += ["audit31", "audit32", "midpointA", "audit35", "midpointJ", "audit37", "selective", "audit39"]
 
 
 def geometry_cases():

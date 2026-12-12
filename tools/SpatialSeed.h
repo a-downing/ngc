@@ -6,6 +6,7 @@
 // The result is a proposal. Actual transitions still require validation.
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <vector>
 
 namespace spatial {
@@ -13,7 +14,7 @@ namespace spatial {
 struct Row {
     double h[4]{}, rhs{};
 };
-enum class Model { Frozen, ShortFrozen, Scalar, Coupled, Duration, Adaptive, Temporal, Envelope, Ramp, Midpoint };
+enum class Model { Frozen, ShortFrozen, Scalar, Coupled, Duration, Adaptive, Temporal, Envelope, Ramp, Midpoint, MidpointJerk, Selective };
 
 // Two constant jerks of equal duration h give L = 2*u*h + c*h^2.
 // Use the smaller root and implicitly differentiate with respect to u,c.
@@ -94,6 +95,43 @@ double rampWeight(const Piece &p, double left, double right) {
     return std::min(p.length, distance + 4 * V * A / J);
 }
 
+// Gram matrix of tangent, three times curvature, and third derivative.
+// Contract it with [da/ds, a, v^2] to evaluate the coupled jerk norm.
+struct JerkMetric {
+    double tt{}, tc{}, td{}, cc{}, cd{}, dd{};
+
+    struct Product {
+        double slope, acceleration, speed2;
+    };
+
+    Product multiply(double slope, double a, double x) const {
+        return {tt * slope + tc * a + td * x,
+                tc * slope + cc * a + cd * x,
+                td * slope + cd * a + dd * x};
+    }
+
+    template <class Station>
+    explicit JerkMetric(const Station &station) {
+        for (std::size_t i = 0; i < station.tangent.size(); ++i) {
+            const double t = station.tangent[i], c = 3 * station.curvature[i], d = station.thirdDerivative[i];
+            tt += t * t;
+            tc += t * c;
+            td += t * d;
+            cc += c * c;
+            cd += c * d;
+            dd += d * d;
+        }
+    }
+};
+
+// Each accepted trial sets the mask for its next Newton system.
+// A rejected trial may overwrite a prefix. The next trial always checks
+// every side again before its mask can be used for derivatives.
+struct JerkActivity {
+    bool active[2]{true, true};
+    static constexpr double fraction = 0.75;
+};
+
 struct Progress {
     int steps{};
     double seconds{};
@@ -118,7 +156,8 @@ double maximumCurvatureSquared(const Piece &piece) {
 // dx/ds = 2a determines the midpoint acceleration and both slopes.
 template <class Piece, class Limits>
 bool spatialPiece(const Piece &p, const Limits &limits, const double *x, Row *rows, Model model,
-                  double *logSlacks = nullptr, const Phase *phase = nullptr, double curvature2 = 0) {
+                  double *logSlacks = nullptr, const Phase *phase = nullptr, double curvature2 = 0,
+                  std::span<const JerkMetric> metrics = {}, JerkActivity *activity = nullptr) {
     const double h = 1 / p.length;
     const double a = x[1], b = x[3], m = (x[2] - x[0]) * h / 2;
     // At the two ends and the midpoint, x means speed squared.
@@ -237,6 +276,35 @@ bool spatialPiece(const Piece &p, const Limits &limits, const double *x, Row *ro
                 }
             }
         }
+        if (!metrics.empty() && (!rows || !activity || activity->active[side / 2])) {
+            // The midpoint has a different one-sided jerk on each half.
+            // Use the largest sampled norm for this side, including its
+            // speed, acceleration and slope derivatives.
+            double worst = -1, dS = 0, dA = 0, dX = 0;
+            for (const auto &q : metrics) {
+                const auto [s, aPart, xPart] = q.multiply(slope, mid, center);
+                const double norm = slope * s + mid * aPart + center * xPart;
+                if (norm > worst) {
+                    worst = norm;
+                    dS = s;
+                    dA = aPart;
+                    dX = xPart;
+                }
+            }
+            if (rows) {
+                for (int i = 0; i < 4; ++i) {
+                    g[i] = -worst * dx[i] - 2 * center * (dS * ds[i] + dA * dm[i] + dX * dx[i]);
+                }
+            }
+            const double squared = center * worst;
+            const double limit = limits.pathJerk * limits.pathJerk;
+            if (!rows && activity) {
+                activity->active[side / 2] = squared >= JerkActivity::fraction * JerkActivity::fraction * limit;
+            }
+            if (!barrier(limit - squared, g, ds, 2 * center)) {
+                return false;
+            }
+        }
         if (model == Model::Scalar || !p.requiresCoupledCheck || X == 0) {
             continue;
         }
@@ -244,16 +312,28 @@ bool spatialPiece(const Piece &p, const Limits &limits, const double *x, Row *ro
         // Differentiate their squared norms. No division by speed is needed.
         const auto &st = side == 0 ? p.stations.front() : p.stations.back();
         double norm = 0, normA = 0, dS = 0, dX = 0, dA = 0, dAx = 0, dAa = 0;
-        for (std::size_t t = 0; t < st.tangent.size(); ++t) {
-            const double T = st.tangent[t], C = st.curvature[t], D = st.thirdDerivative[t];
-            const double B = T * slope + 3 * C * acc + D * X, F = T * acc + C * X;
-            norm += B * B;
-            normA += F * F;
-            dS += B * T;
-            dX += B * D;
-            dA += 3 * B * C;
-            dAx += F * C;
-            dAa += F * T;
+        if (!metrics.empty()) {
+            const auto &q = side == 0 ? metrics.front() : metrics.back();
+            const auto product = q.multiply(slope, acc, X);
+            dS = product.slope;
+            dA = product.acceleration;
+            dX = product.speed2;
+            norm = slope * dS + acc * dA + X * dX;
+            dAa = q.tt * acc + q.tc * X / 3;
+            dAx = q.tc * acc / 3 + q.cc * X / 9;
+            normA = acc * dAa + X * dAx;
+        } else {
+            for (std::size_t t = 0; t < st.tangent.size(); ++t) {
+                const double T = st.tangent[t], C = st.curvature[t], D = st.thirdDerivative[t];
+                const double B = T * slope + 3 * C * acc + D * X, F = T * acc + C * X;
+                norm += B * B;
+                normA += F * F;
+                dS += B * T;
+                dX += B * D;
+                dA += 3 * B * C;
+                dAx += F * C;
+                dAa += F * T;
+            }
         }
         for (int i = 0; i < 4; ++i) {
             g[i] = -2 * X * dS * ds[i];
@@ -284,7 +364,32 @@ bool optimize(const Pieces &pieces, const States &seed, States &states, const Li
     }
     std::vector<double> z(2 * n + 2), dz(z.size()), trial(z.size()), ref(n + 1), weights(n + 1);
     std::vector<double> k(model < Model::Scalar ? n : 0);
-    std::vector<double> curvature2(model == Model::Midpoint ? n : 0);
+    const bool selective = model == Model::Selective;
+    const bool jerk = model == Model::MidpointJerk || selective;
+    const bool midpoint = model == Model::Midpoint || jerk;
+    std::vector<JerkActivity> activity(selective ? n : 0);
+    std::vector<double> curvature2(midpoint ? n : 0);
+    std::vector<JerkMetric> metrics;
+    std::vector<std::size_t> offsets;
+    if (jerk) {
+        offsets.reserve(n + 1);
+        metrics.reserve(2 * n);
+        offsets.push_back(0);
+        for (const auto &piece : pieces) {
+            if (piece.requiresCoupledCheck) {
+                for (const auto &station : piece.stations) {
+                    metrics.emplace_back(station);
+                }
+            }
+            offsets.push_back(metrics.size());
+        }
+    }
+    const auto samplesFor = [&](std::size_t i) -> std::span<const JerkMetric> {
+        if (offsets.empty()) {
+            return {};
+        }
+        return std::span(metrics).subspan(offsets[i], offsets[i + 1] - offsets[i]);
+    };
     std::vector<Row> rows(z.size());
     constexpr double reserve = 0.5;
     const bool timed = model >= Model::Duration && model <= Model::Envelope;
@@ -309,7 +414,7 @@ bool optimize(const Pieces &pieces, const States &seed, States &states, const Li
         if (!curvature2.empty()) {
             curvature2[i] = maximumCurvatureSquared(p);
         }
-        const bool weighted = model == Model::Ramp || model == Model::Midpoint;
+        const bool weighted = model == Model::Ramp || midpoint;
         const double weight = weighted ? rampWeight(p, seed[i].velocity, seed[i + 1].velocity) : p.length;
         weights[i] += weight;
         weights[i + 1] += weight;
@@ -362,7 +467,8 @@ bool optimize(const Pieces &pieces, const States &seed, States &states, const Li
                 }
                 if (!spatialPiece(p, limits, state, block, model, nullptr,
                                   model == Model::Temporal ? &phase : nullptr,
-                                  curvature2.empty() ? 0 : curvature2[i])) {
+                                  midpoint ? curvature2[i] : 0, samplesFor(i),
+                                  selective ? &activity[i] : nullptr)) {
                     return false;
                 }
                 continue;
@@ -469,6 +575,24 @@ bool optimize(const Pieces &pieces, const States &seed, States &states, const Li
         const auto V = std::min(pieces[i - 1].maximumVelocity, pieces[i].maximumVelocity);
         const auto A = std::min(pieces[i - 1].maximumAcceleration, pieces[i].maximumAcceleration);
         if (V - v <= snap * V && std::abs(z[2 * i + 1]) < std::sqrt(snap) * A) {
+            if (selective) {
+                // Snapping changes both adjacent profiles after the last
+                // line search. Recheck them with all derivatives disabled
+                // and all constraints enabled, keeping prior accepted snaps.
+                const auto fits = [&](std::size_t j) {
+                    return spatialPiece(pieces[j], limits, z.data() + 2 * j, nullptr, model, nullptr,
+                                        nullptr, curvature2[j], samplesFor(j));
+                };
+                const double oldX = z[2 * i], oldA = z[2 * i + 1];
+                z[2 * i] = V * V;
+                z[2 * i + 1] = 0;
+                if (!fits(i - 1) || !fits(i)) {
+                    z[2 * i] = oldX;
+                    z[2 * i + 1] = oldA;
+                    states[i] = {.velocity = v, .acceleration = oldA};
+                    continue;
+                }
+            }
             states[i] = {.velocity = V};
         } else {
             states[i] = {.velocity = v, .acceleration = z[2 * i + 1]};

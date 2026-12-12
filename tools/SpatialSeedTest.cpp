@@ -22,8 +22,16 @@ bool evaluate(const Fixture &piece, const Limits &limits, const double *x, spati
         return false;
     }
     value = -2 * phase.h;
-    const double curvature2 = model == spatial::Model::Midpoint ? spatial::maximumCurvatureSquared(piece) : 0;
-    return spatial::spatialPiece(piece, limits, x, rows, model, &value, temporal ? &phase : nullptr, curvature2);
+    std::vector<spatial::JerkMetric> metrics;
+    if (model == spatial::Model::MidpointJerk && piece.requiresCoupledCheck) {
+        for (const auto &station : piece.stations) {
+            metrics.emplace_back(station);
+        }
+    }
+    const bool midpoint = model == spatial::Model::Midpoint || model == spatial::Model::MidpointJerk;
+    const double curvature2 = midpoint ? spatial::maximumCurvatureSquared(piece) : 0;
+    return spatial::spatialPiece(piece, limits, x, rows, model, &value, temporal ? &phase : nullptr,
+                                 curvature2, metrics);
 }
 
 int main() {
@@ -31,7 +39,7 @@ int main() {
     Limits limits;
     double worst = 0;
     for (auto model : {spatial::Model::Scalar, spatial::Model::Coupled, spatial::Model::Temporal,
-                       spatial::Model::Midpoint}) {
+                       spatial::Model::Midpoint, spatial::Model::MidpointJerk}) {
         for (int k = 0; k < 32; ++k) {
             std::array<double, 4> x{0.85 + k * 0.01, 0.12 - 0.01 * k, 0.96 + 0.006 * k, -0.15 + 0.009 * k};
             spatial::Row rows[4]{};
@@ -146,6 +154,51 @@ int main() {
         return 17;
     }
     limits.pathAcceleration = 3;
+    // Unit curvature and equal endpoint speeds. Endpoint jerk is about
+    // 1.682, but the first half reaches 1.698 at the midpoint.
+    Fixture circle;
+    circle.stations.fill(Node{{1, 0}, {0, 1}, {-1, 0}});
+    std::array<double, 4> bend{1, 0.2, 1, -0.2};
+    limits.pathJerk = 1.69;
+    if (!evaluate(circle, limits, bend.data(), nullptr, spatial::Model::Midpoint, value) ||
+        evaluate(circle, limits, bend.data(), nullptr, spatial::Model::MidpointJerk, value)) {
+        return 18;
+    }
+    limits.pathJerk = 1.71;
+    if (!evaluate(circle, limits, bend.data(), nullptr, spatial::Model::Midpoint, value) ||
+        !evaluate(circle, limits, bend.data(), nullptr, spatial::Model::MidpointJerk, value)) {
+        return 19;
+    }
+    // At a generous limit both sides are inactive. A new trial must
+    // still reject an excessive jerk, then refresh both flags on success.
+    std::array metrics{spatial::JerkMetric(circle.stations.front()),
+                       spatial::JerkMetric(circle.stations.back())};
+    spatial::JerkActivity activity;
+    const auto trial = [&](double limit) {
+        limits.pathJerk = limit;
+        return spatial::spatialPiece(circle, limits, bend.data(), nullptr, spatial::Model::Selective,
+                                     nullptr, nullptr, 1, metrics, &activity);
+    };
+    if (!trial(3) || activity.active[0] || activity.active[1] || trial(1.69) ||
+        !trial(1.71) || !activity.active[0] || !activity.active[1]) {
+        return 20;
+    }
+    // Inactive sides omit only the midpoint jerk derivatives.
+    if (!trial(3)) {
+        return 21;
+    }
+    spatial::Row selected[4]{}, reference[4]{};
+    if (!spatial::spatialPiece(circle, limits, bend.data(), selected, spatial::Model::Selective,
+                               nullptr, nullptr, 1, metrics, &activity) ||
+        !spatial::spatialPiece(circle, limits, bend.data(), reference, spatial::Model::Midpoint,
+                               nullptr, nullptr, 1)) {
+        return 22;
+    }
+    for (int i = 0; i < 4; ++i) {
+        if (std::abs(selected[i].rhs - reference[i].rhs) > 1e-10) {
+            return 23;
+        }
+    }
     // Constant speed with excessive geometric jerk must pass only scalar checks.
     std::array<double, 4> cruise{1, 0, 1, 0};
     limits.pathJerk = 1;
@@ -153,5 +206,5 @@ int main() {
         spatial::spatialPiece(piece, limits, cruise.data(), nullptr, spatial::Model::Coupled)) {
         return 5;
     }
-    std::printf("512 gradient checks. Worst absolute error %.3g\n", worst);
+    std::printf("640 gradient checks. Worst absolute error %.3g\n", worst);
 }

@@ -525,6 +525,113 @@ The standalone test checks 512 gradient components and includes a
 curved piece whose endpoints pass while midpoint acceleration exceeds
 the limit. All 11 benchmark cases passed the cubic and replay checks.
 
+## Midpoint coupled jerk
+
+Run `python -B tools/path_tempo_experiment.py --midpoint-jerk --extra`
+to compare the midpoint acceleration model (`midpointA`) with the same
+model plus a coupled jerk barrier (`midpointJ`). Both retain cruise
+weighting, 20 iterations and the downstream feasibility checks.
+
+The spatial acceleration slope can jump at the midpoint. For each side,
+let r be its slope da/ds and use midpoint acceleration m and squared
+speed Z from the preceding section. Scalar jerk is sqrt(Z) r. For each
+sample of the piece, form a matrix M with columns q', 3 q'' and q'''.
+The six distinct entries of its symmetric Gram matrix G are cached
+once per sample per solve.
+
+```text
+y = [r, m, Z]
+G = transpose(M) M
+coupled jerk squared = Z transpose(y) G y
+slack = pathJerk² - Z max_samples(transpose(y) G y)
+```
+
+Each side uses the sample with the largest value. The gradient follows
+from the product rule and the vector 2 G y. At a tie the implementation
+uses the first maximizing sample. The same cached products evaluate
+the endpoint constraints. Sampling every geometry at the midpoint can
+overestimate the jerk there. The barrier guides the proposal and cannot
+certify the final trajectory between samples.
+
+The gradient test now covers 640 components. A separate unit-curvature
+case has jerk magnitude about 1.682 at the endpoints and 1.698 on one
+side of the midpoint. Only the midpoint jerk model rejects a limit of
+1.69, and both accept 1.71.
+
+### Results from the paired run
+
+| Scope and measurement | Midpoint acceleration | With midpoint jerk |
+| --- | ---: | ---: |
+| Standard path, median planning time | 222.9 ms | 235.5 ms |
+| Standard path, motion time | 160.070 s | 159.951 s |
+| Seven settings, sum of planning medians | 1.6225 s | 1.7149 s |
+| Seven settings, total motion time | 1368.873 s | 1367.953 s |
+| Seven settings, repair entries across all passes | 23921 | 1299 |
+| Seven final passes, unresolved path jerk after interpolation | 416 | 40 |
+
+Motion was shorter in five settings, including a 0.360 s saving at half
+feed. At A = 5.1 and J = 101 it grew by 0.202 s, and at A = 4 and J = 70
+it grew by 0.043 s. All four generated geometries tied on motion time.
+All 11 cases passed the cubic and replay checks.
+
+Initial path jerk rejections actually increased from 15,239 to 19,459
+across the seven final passes. The two-phase interpolant recovered more
+of them. The spatial solve itself grew from 324 to 456 ms summed across
+settings. The reduction in repair work only partly offset this cost.
+Keep both variants for comparison. A useful next test is to activate
+the additional barrier only where the cheaper model approaches the
+coupled jerk limit and verify any omitted constraints before accepting
+the proposal.
+
+## Selective midpoint jerk derivatives
+
+Run `python -B tools/path_tempo_experiment.py --selective --extra` to
+compare the full midpoint jerk model with selective derivatives. The
+first seven settings are shared with the earlier experiments. Three
+more settings follow, then the four generated geometries.
+
+Every line-search trial still checks the full midpoint jerk constraint
+on both sides. The accepted trial records which sides reached 75% of
+the jerk limit in magnitude. Only those sides contribute midpoint jerk
+derivatives to the next Newton system. A rejected step cannot leave
+stale flags because a successful trial must visit every piece. The
+selective variant also rechecks both adjacent profiles before snapping
+a boundary to cruise speed. Normal transition validation still runs.
+
+The threshold is empirical. Exploratory trials included 25%, 50%, 75%
+and 90%. Dropping barrier terms changes the search direction even when
+the proposed states remain feasible. Tests exercise inactive sides,
+rejection with both flags off and reactivation on an accepted trial.
+
+| Paired measurement | Full midpoint jerk | Selective |
+| --- | ---: | ---: |
+| Standard path, median planning time | 235.0 ms | 219.5 ms |
+| Standard path, motion time | 159.951 s | 159.876 s |
+| Standard path, repair entries | 95 | 182 |
+| Seven settings, sum of planning medians | 1.7321 s | 1.6474 s |
+| Seven settings, sum of spatial solve medians | 459.7 ms | 387.2 ms |
+| Seven settings, total motion time | 1367.953 s | 1367.058 s |
+| Seven settings, repair entries | 1299 | 1312 |
+
+The spatial solve took 15.8% less time and total planning took 4.9%
+less time across the seven settings. All seven trajectories were shorter,
+though one improved by less than a millisecond. The four generated
+geometries tied on motion duration.
+
+### Additional settings chosen after fixing the threshold
+
+| A | J | Feed scale | Full planning | Selective planning | Change in motion time |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8 | 180 | 1.1 | 284.0 ms | 277.8 ms | +0.446631 s |
+| 15 | 350 | 0.7 | 199.2 ms | 188.2 ms | +0.000006 s |
+| 12 | 650 | 1.4 | 269.0 ms | 254.8 ms | -0.090668 s |
+
+All 14 cases passed the cubic and unpruned replay checks. Selective
+derivatives improved planning time on these three additional settings,
+but the first row shows a real motion-time regression. These settings
+reuse the same example geometry. Keep the full model as the reference
+when testing on other paths.
+
 ## Validation and limits
 
 The experiment runs PathTempo's core tests against both group variants.
