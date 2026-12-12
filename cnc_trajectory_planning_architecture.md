@@ -238,10 +238,19 @@ axis-space cubic execution spans. Dynamic work remains on the planning side:
 - correction passes;
 - packetization and stop-tail construction.
 
-For continuous geometry, sampled tangent, curvature, and full geometric jerk
-coefficient establish conservative local limits. The planner then performs
-jerk-aware forward/backward reachability and bidirectional station sweeps over
-complete scalar `(v,a)` states.
+For continuous geometry, PathTempo uses sampled tangent, curvature, and the
+full geometric jerk coefficient to establish local limits. Both modes build a
+conservative velocity profile with zero acceleration at internal boundaries.
+The forward and backward passes use the same
+[analytical reachability calculation](path_tempo/docs/path_planner_algorithm.md#reachable-velocity).
+It solves a quadratic when acceleration reaches its limit and a cubic when
+the acceleration profile is triangular. The planner checks the rounded result
+against the distance model and retains bisection as a fallback.
+
+`Zero` uses the corrected conservative profile. `Optimized` also refines
+boundary velocity and acceleration using the combined duration of adjacent
+pieces. It selects the refined profile only if the complete trajectory is
+faster. Both modes preserve the requested path endpoint states.
 
 The complete coupled path quantities are:
 
