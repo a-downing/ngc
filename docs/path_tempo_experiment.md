@@ -137,6 +137,160 @@ assemble cut transitions. The script depends on the current C++ source
 layout and Windows build artifacts. Recheck its insertion points after
 updating PathTempo.
 
+## Spatial-domain experiment
+
+Run `python tools/path_tempo_experiment.py --spatial --extra` with the same
+build. This uses `build/path_tempo/spatial/` and compares five ways to seed
+the coordinated pass. All five retain baseline correction and group timing.
+
+| Label | Local sweeps per stage | Spatial seed | Two-phase fallback |
+|---|---:|---|---|
+| `group` | 1 | No | No |
+| `control` | 0 | No | No |
+| `seed` | 0 | Yes | No |
+| `pair` | 0 | No | Yes |
+| `spatial` | 0 | Yes | Yes |
+
+Compare `control` with `group` to measure the cost of local refinement.
+Compare `spatial` with `pair` to isolate the spatial solve when the
+two-phase fallback is available.
+
+The following medians compare the variants in the same run. The spatial
+seed itself took 19–20 ms, included in the last timing column. At normal
+feed the control took 230 ms to plan 162.09 s of motion. Removing local
+sweeps explains most of the planning savings. Adding the spatial seed to
+the two-phase variant shortened motion in every row.
+
+| Feed scale | A | J | Group ms | Pair ms | Spatial ms | Group motion s | Pair motion s | Spatial motion s |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1.00 | 10 | 500 | 296 | 216 | 228 | 161.78 | 161.88 | 161.08 |
+| 1.00 | 5.1 | 101 | 376 | 286 | 297 | 238.16 | 239.54 | 236.53 |
+| 1.50 | 10 | 500 | 337 | 254 | 276 | 152.33 | 152.43 | 151.49 |
+| 0.50 | 10 | 500 | 121 | 93 | 128 | 245.06 | 245.19 | 244.92 |
+| 0.85 | 7 | 275 | 310 | 228 | 245 | 194.00 | 195.52 | 193.28 |
+| 1.25 | 20 | 800 | 316 | 230 | 220 | 130.41 | 130.83 | 129.31 |
+| 1.00 | 4 | 70 | 372 | 285 | 295 | 267.28 | 268.85 | 265.46 |
+
+### Global proposal
+
+[SpatialSeed.h](../tools/SpatialSeed.h) solves for squared speed `x = v²`
+and acceleration at all interior boundaries together. With distance `s`
+as the independent variable, `dx/ds = 2a` and `da/ds = j/v`. The objective
+approximates the travel-time integral by weighting each interior
+`1/sqrt(x)` by half the sum of the two neighboring lengths. The fixed
+endpoints at rest are omitted to avoid division by zero. Other endpoint
+states retain the existing proposal.
+
+For each piece of length L, freeze the speed in the jerk constraint at
+the mean of the two reference speeds from the existing envelope. Use
+half the available scalar jerk as a reserve against approximation error.
+The following upper bound comes from integrating the acceleration ramps
+between endpoint accelerations a and b, clipped at the acceleration limit A.
+
+```text
+K = 0.5 * J * L / referenceSpeed
+meanAcceleration = (xEnd - xStart) / (2 * L)
+excess = max(0, (K + a + b) / 2 - A)
+meanAcceleration <= (a + b)/2 + K/4 - ((a - b)²/4 + excess²)/K
+```
+
+Negating both accelerations and the mean gives the other bound. A separate
+constraint reserves speed headroom to bring acceleration back to zero.
+Each piece touches four consecutive variables, so a Newton step uses only
+the diagonal and three subdiagonals of the symmetric Hessian. Storage and
+work per step are linear in the number of pieces. The experiment uses a
+32-step budget, logarithmic barriers and a feasibility line search.
+The resulting profile is a proposal. Frozen speeds, the time approximation
+and the finite iteration budget preclude an optimality guarantee.
+
+### Recovering time-domain motion
+
+If an optimized trial fails its scalar solve or sampled constraints during
+initial validation or repair, try two constant-jerk phases of equal duration
+h. For speeds v and w and accelerations a and b, solve the distance equation
+and use the velocity and acceleration changes to recover the two jerks.
+
+```text
+L = (v + w)*h + (a - b)*h²/3
+j = (b - a)/(2*h)
+delta = (w - v - (a + b)*h)/h²
+firstJerk = j + delta
+secondJerk = j - delta
+```
+
+The fallback checks scalar extrema, distance, endpoint states and the
+existing coupled constraints. Failed attempts still go through local
+repair. The combined search is replayed with analytical pruning disabled
+and its cubic output must match exactly.
+
+## Updating jerk constraints during the solve
+
+Run `python tools/path_tempo_experiment.py --nonlinear --extra` for the
+following comparison. All versions use the two-phase fallback and the
+same coordinated pass. `spatial` is the 32-step frozen-speed reference.
+`frozen20` gives it the same 20-step budget as the two new models.
+`scalar` updates scalar jerk using the current speeds. `coupled` also
+includes the full path acceleration and jerk vectors at curved piece
+endpoints. Both new models replace the frozen envelope with a specific
+acceleration profile, so compare scalar with coupled to isolate geometry.
+
+### Nonlinear model
+
+Assume acceleration varies linearly with distance on each half of a
+piece. Integrating `dx/ds = 2a` fixes the midpoint state and the two
+acceleration slopes from the four boundary variables.
+
+```text
+m = (xEnd - xStart) / (2*L)
+aMid = 2*m - (aStart + aEnd)/2
+xMid = (xStart + xEnd)/2 + L*(aStart - aEnd)/4
+slopeLeft  = 2*(aMid - aStart)/L
+slopeRight = 2*(aEnd - aMid)/L
+```
+
+Each trial requires positive midpoint squared speed, bounded midpoint
+acceleration, and `x*slope² < J²` at the ends of each half, including both
+slopes at the midpoint. At each curved piece endpoint, the coupled model
+also bounds the squared norms of the following path vectors.
+
+```text
+acceleration = q' * a + q'' * x
+jerk = sqrt(x) * (q' * slope + 3*q'' * a + q''' * x)
+```
+
+Differentiating the squared norms avoids division by speed at rest.
+The solver recomputes constraint values and analytical gradients at each
+iterate. It uses a positive semidefinite approximation to the constraint
+Hessian and shortens a step until the nonlinear slacks are positive.
+This is a bounded proposal search. It does not establish optimality.
+The final time-domain motion can differ from this spatial profile, so
+scalar validation, per-axis and coupled sampling, and repair remain active.
+
+### Comparison on the example path
+
+Each cell gives median planning time in milliseconds followed by planned
+motion in seconds. The iteration budget was selected using this dataset.
+
+| Feed scale | A | J | Spatial | Frozen20 | Scalar | Coupled |
+|---:|---:|---:|---:|---:|---:|---:|
+| 1.00 | 10 | 500 | 229 / 161.08 | 207 / 160.95 | 232 / 161.09 | 221 / 160.59 |
+| 1.00 | 5.1 | 101 | 303 / 236.53 | 257 / 235.16 | 290 / 236.05 | 270 / 233.21 |
+| 1.50 | 10 | 500 | 280 / 151.49 | 258 / 151.70 | 270 / 151.51 | 252 / 150.10 |
+| 0.50 | 10 | 500 | 131 / 244.92 | 122 / 245.00 | 133 / 245.03 | 141 / 245.14 |
+| 0.85 | 7 | 275 | 245 / 193.28 | 209 / 192.99 | 239 / 193.27 | 227 / 192.35 |
+| 1.25 | 20 | 800 | 224 / 129.31 | 213 / 129.42 | 238 / 129.47 | 226 / 128.91 |
+| 1.00 | 4 | 70 | 304 / 265.46 | 260 / 263.91 | 297 / 264.89 | 272 / 261.68 |
+
+The coupled model shortened motion in six rows compared with either
+frozen model. It planned faster than the 32-step version in five rows and
+faster than the 20-step version in one. Half feed regressed on both measures.
+
+[SpatialSeedTest.cpp](../tools/SpatialSeedTest.cpp) checks the new piece
+barrier gradients against centered differences and exercises a constant-speed
+case where geometric jerk alone rules out a proposal. The harness also
+replays both new searches with analytical rejection disabled and compares
+the emitted cubic coefficients.
+
 ## Validation and limits
 
 The experiment runs PathTempo's core tests against both group variants.
