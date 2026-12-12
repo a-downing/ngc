@@ -52,7 +52,8 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
-mesh = "--mesh" in sys.argv
+active = "--active" in sys.argv
+mesh = active or "--mesh" in sys.argv
 optimality = "--optimality" in sys.argv
 selective = mesh or optimality or "--selective" in sys.argv
 midpoint_jerk = selective or "--midpoint-jerk" in sys.argv
@@ -65,7 +66,7 @@ root = Path(__file__).resolve().parents[1]
 pt = root / "path_tempo"
 build = root / "build" / "path_tempo"
 work = build / next(name for enabled, name in (
-    (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
+    (active, "active"), (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
     (duration_mode, "duration"), (spatial, "spatial"), (True, "experiment")
 ) if enabled)
 work.mkdir(exist_ok=True)
@@ -368,7 +369,7 @@ if spatial:
 #include <chrono>
 """
     source = source.replace("mode <= 14", "mode <= 42")
-    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35 || mode == 37 || mode == 39 || mode == 41))) &&")
+    source = source.replace("mode < 13 &&", "(mode < 13 || (mode >= 15 && mode != 19 && mode != 22 && mode != 23 && (mode <= 27 || mode == 31 || mode == 32 || mode == 35 || mode == 37 || mode == 39 || mode == 41 || mode == 43 || mode == 45))) &&")
     source = source.replace("mode >= 5 ? 6 :", "mode >= 15 ? 0 : mode >= 5 ? 6 :")
     mark = "const auto proposedBoundaryStates ="
     assert source.count(mark) == 1
@@ -468,6 +469,20 @@ if duration_mode:
 if mesh:
     from adaptive_mesh import add_coarse_grid, spline_cases
     source = add_coarse_grid(source, folder / "Planner.h")
+    if active:
+        probe += '#include "ConstraintActivity.h"\n'
+        source = source.replace("const bool mesh = allowMesh && (mode == 41 || mode == 42);",
+                                "const bool generating = allowMesh && mode >= 43;\n"
+                                "const bool mesh = allowMesh && mode >= 41;")
+        source = source.replace("if (mode >= 11 && mode <= 42) {", """if (generating) {
+                    #include "ActiveTiming.inc"
+                    if (coupledCheckFailure) {
+                        return std::unexpected(*coupledCheckFailure);
+                    }
+                } else if (mode >= 11) {""")
+        source = source.replace("if (mesh) {\n    const auto refine", "if (mesh && !generating) {\n    const auto refine")
+        from constraint_activity import instrument, report
+        source = instrument(source)
 elif timing:
     from trajectory_timing import instrument, report
     source = instrument(source)
@@ -507,7 +522,11 @@ if optimality:
     subprocess.run([flags[0], "-I" + str(pt / "include"), *flags[1:], "-fuse-ld=lld-link",
                     pt / "src/Planner.cpp", "main.cpp", *objects,
                     build / "third_party/ruckig/ruckig.lib", "-o", original], cwd=work, check=True)
-    test_modes = (39, 41) if mesh else (39,)
+    test_modes = (41, 43, 45) if active else (39, 41) if mesh else (39,)
+elif active:
+    benchmark_modes = (41, 43, 45)
+    test_modes = benchmark_modes
+    replays = {41: 42, 43: 44, 45: 46}
 elif mesh:
     benchmark_modes = (39, 41)
     test_modes = (39, 41)
@@ -633,7 +652,7 @@ def check_cubics(data, limits, vmax=float("inf"), zero=False):
 
 if optimality:
     from straight_line_optimality import benchmark
-    benchmark(work, run, check_cubics, mesh)
+    benchmark(work, run, check_cubics, mesh, active)
     sys.exit(0)
 
 
@@ -661,13 +680,13 @@ names = ["baseline", "shadow", "filter", "control", "balanced", "predict", "midp
 cases = [(10, 500, 1), (5.1, 101, 1), (10, 500, 1.5), half]
 if "--extra" in sys.argv:
     cases += [(7, 275, 0.85), (20, 800, 1.25), (4, 70, 1)]
-    if selective and not mesh:
+    if selective and (active or not mesh):
         # Additional settings chosen after fixing the activation threshold.
         cases += [(8, 180, 1.1), (15, 350, 0.7), (12, 650, 1.4)]
 names += ["audit11", "audit12", "control", "seed", "pair", "spatial", "audit18"]
 names += ["scalar", "coupled", "audit20", "audit21", "frozen20"]
 names += ["duration", "adaptive", "temporal", "audit25", "audit26", "audit27", "envelope", "weighted"]
-names += ["audit31", "audit32", "midpointA", "audit35", "midpointJ", "audit37", "selective", "audit39", "mesh", "audit41"]
+names += ["audit31", "audit32", "midpointA", "audit35", "midpointJ", "audit37", "selective", "audit39", "mesh", "audit41", "active", "audit43", "polished", "audit45"]
 
 
 def geometry_cases():
@@ -715,7 +734,7 @@ for case, path in inputs:
     # The filter must agree with Ruckig on the new proposals as well.
     for mode, replay in replays.items():
         profile = None
-        if timing and not mesh:
+        if active or (timing and not mesh):
             label = path.stem if path else "example"
             profile = work / f"{label}-{case[0]}-{case[1]}-{case[2]}-{names[mode]}.csv"
         audit = run(replay, case, path=path, profile=profile)

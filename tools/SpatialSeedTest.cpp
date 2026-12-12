@@ -1,3 +1,4 @@
+#include "ConstraintActivity.h"
 #include "SpatialSeed.h"
 #include <array>
 #include <cstdio>
@@ -35,6 +36,23 @@ bool evaluate(const Fixture &piece, const Limits &limits, const double *x, spati
 }
 
 int main() {
+    // The allowable tangent component is 4 when normal magnitude is 3
+    // and the path bound is 5. Include drift along the tangent.
+    for (double sign : {-1., 1.}) {
+        const std::array tangent{1., 0.};
+        double cap = 10;
+        spatial::ConstraintActivity::tighten(cap, sign * 6, 58, 5, tangent,
+                                             [&](std::size_t k) { return k ? 3. : sign; });
+        if (std::abs(cap - 3) > 1e-12) {
+            return 24;
+        }
+        // Normal motion alone exceeds the limit. No scalar cut can help.
+        spatial::ConstraintActivity::tighten(cap, sign, 37, 5, tangent,
+                                             [](std::size_t k) { return k ? 6. : 0.; });
+        if (std::abs(cap - 3) > 1e-12) {
+            return 25;
+        }
+    }
     Fixture piece;
     Limits limits;
     double worst = 0;

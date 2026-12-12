@@ -55,8 +55,10 @@ def write_line(path, length, count, randomized):
     return ends
 
 
-def benchmark(work, run, check_cubics, mesh=False):
+def benchmark(work, run, check_cubics, mesh=False, active=False):
     modes = (*MODES, "mesh") if mesh else MODES
+    if active:
+        modes = ("mesh", "active", "polished")
     if not __debug__:
         raise RuntimeError("Run without -O to enable the numerical checks")
     limits = (A, J, 1)
@@ -75,8 +77,8 @@ def benchmark(work, run, check_cubics, mesh=False):
                     trials = {name: [] for name in modes}
                     # Rotate launch order. Planner timing excludes input and dump I/O.
                     for start in range(3):
-                        for name in modes[start:] + MODES[:start]:
-                            mode = {"selective": 39, "mesh": 41}.get(name, 0)
+                        for name in modes[start:] + modes[:start]:
+                            mode = {"selective": 39, "mesh": 41, "active": 43, "polished": 45}.get(name, 0)
                             trials[name].append(run(mode, limits, zero=name == "zero",
                                                     path=path, single=count == 1))
                     for name, runs in trials.items():
@@ -87,7 +89,7 @@ def benchmark(work, run, check_cubics, mesh=False):
                         assert all(abs(x-y) < 1e-9 for x, y in zip(actual.values(), ends))
                         assert abs(duration - reported) < 5.1e-7
                         assert duration >= optimum - 1e-9
-                        if count == 1 or name == "mesh":
+                        if count == 1 or name in ("mesh", "active", "polished"):
                             assert isclose(duration, optimum, abs_tol=1e-9)
                         gap = 100 * (duration / optimum - 1)
                         ms = 1000 * median(r[0] for r in runs)

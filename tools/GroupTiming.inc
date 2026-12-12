@@ -2,6 +2,8 @@
 // states fixed and publish a replacement only after every cut has passed.
 std::vector<ScalarTransition> trial;
 size_t violation = 0;
+enum class Conflict { None, Velocity, Acceleration, Jerk, Coupled };
+Conflict conflict = Conflict::None;
 
 const auto publish = [&](size_t first, size_t end, double old, const auto &segments) {
     const auto start = boundaryStates[first], finish = boundaryStates[end];
@@ -76,17 +78,20 @@ const auto publish = [&](size_t first, size_t end, double old, const auto &segme
         for (const auto &seg : part) {
             const auto q = seg.jerk();
             if (!(seg.duration > 0) || std::abs(q) > p.maximumJerk * (1 + 1e-10) + 1e-12) {
+                conflict = Conflict::Jerk;
                 return false;
             }
             const auto extremum = q == 0 ? 0. : std::clamp(-seg.acceleration(0) / q, 0., seg.duration);
             for (double t : {0., seg.duration, extremum}) {
                 if (!(seg.velocity(t) >= -vt && seg.velocity(t) <= p.maximumVelocity + vt &&
                       std::abs(seg.acceleration(t)) <= p.maximumAcceleration + at)) {
+                    conflict = seg.velocity(t) > p.maximumVelocity + vt ? Conflict::Velocity : Conflict::Acceleration;
                     return false;
                 }
             }
         }
         if (settings.applySampledCorrections && !coupledFeasible(p, part)) {
+            conflict = Conflict::Coupled;
             return false;
         }
         duration += part.duration();

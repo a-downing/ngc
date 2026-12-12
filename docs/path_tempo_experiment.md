@@ -811,6 +811,134 @@ replay checks. Adaptive timing matched the analytical minimum in all
 30 straight-line cases. The curved tests establish improvements on dense
 examples, with no certificate of curved-path optimality.
 
+## Generating constraints during retiming
+
+Run `python -B tools/path_tempo_experiment.py --active --extra` to compare
+the previous mesh experiment with two local searches. The original
+seven settings are followed by three additional settings, four line
+and arc cases, and 16 spline cases. Use `--active --optimality` for
+the three-way comparison against the straight-line oracle.
+
+### Which limits are close?
+
+The [replay diagnostics](../tools/constraint_activity.py) write a CSV
+per model and case in `build/path_tempo/active/`. For each original piece
+they report length, speed cap, duration, entry speed utilization, peak
+scalar velocity, acceleration and jerk utilization, and peak sampled
+path acceleration and jerk utilization. Utilization means magnitude
+divided by the applicable limit. Scalar extrema include interior speed
+peaks. The path quantities use the same differential stations and
+bracketing geometry checks as transition validation. On straight sections
+without coupled checks the path quantities reduce to scalar magnitudes
+divided by the path limits.
+
+The table counts pieces on the previous mesh model's final standard-path
+trajectory at A = 10, J = 500 and full feed. A piece can appear in several
+rows. The example's coordinate speed limits are unbounded and its
+coordinate acceleration and jerk limits equal the corresponding path
+limits, so the vector norm checks already bound each component.
+
+| Quantity | At least 99.9999% | At least 99% |
+| --- | ---: | ---: |
+| Scalar speed | 2919 | 4576 |
+| Scalar acceleration | 263 | 306 |
+| Scalar jerk | 2401 | 2636 |
+| Path acceleration | 225 | 1005 |
+| Coupled path jerk | 154 | 579 |
+| Any of these | 4694 | 6004 |
+
+Of 7,759 pieces, 1,755 stayed below 99% on all five measures. The
+longest consecutive run of those pieces contained only 14. These
+measurements describe contact with the limits on one feasible solution.
+They do not identify which constraints determine the global optimum.
+
+### Search and verification
+
+The whole-path and reduced-grid shortcuts remain available. When they
+do not produce a validated improvement, the new search reuses the
+selective spatial seed and repaired transitions. It changes the
+subsequent group search. It does not reduce the number of variables
+in the initial spatial solve.
+
+1. [Fit an interval](../tools/ActiveTiming.inc) with fixed outer states
+   using the largest V, A and J in it. Skip proposals when the incumbent
+   already matches the sum of each piece's length divided by its speed cap.
+2. Split the proposed time law at the original distances. On a scalar
+   violation, tighten the corresponding bound to the conflicting piece's
+   limit. A failed coupled check uses the local projection below.
+   Try at most three scalar fits per interval.
+3. If the interval does not improve, insert a timing boundary near the
+   first conflict or a low speed cap in the middle half. Fit the children
+   independently and revisit the pair straddling their split. This lets
+   the velocity and acceleration at that split change.
+4. The `polished` variant also makes reverse passes over groups of eight,
+   five and three pieces with the existing 80% acceleration and jerk
+   headroom setting. These choices are empirical. The `active` variant
+   omits those passes.
+
+For a rejected sample write the acceleration or jerk vector as
+`B = T u + drift`, where T is the path tangent and u is the signed scalar
+acceleration or jerk. Hold the other terms fixed and reduce |u| by d.
+The boundary of the permitted vector norm solves
+
+```text
+E = dot(B,B) - limit²
+P = sign(u) dot(T,B)
+N = dot(T,T)
+N d² - 2 P d + E = 0
+d = E / (P + sqrt(P² - N E))
+```
+
+The [projection helper](../tools/ConstraintActivity.h) uses the smaller
+root when it gives a positive remaining magnitude. The retry leaves a
+1% margin on that proposed cap. The new motion can move the sample,
+so the projection is a search heuristic. Every replacement must pass
+the original scalar and coupled checks and shorten the interval before
+publication. Tests cover both signs and an infeasible normal component.
+
+### Standard path
+
+| Model | Planning median | Motion | Group attempts |
+| --- | ---: | ---: | ---: |
+| Mesh | 225.1 ms | 159.876478 s | 36004 |
+| Active | 201.7 ms | 159.848774 s | 20456 |
+| Polished | 213.0 ms | 159.816173 s | 32177 |
+
+The active search inserted 5,160 split points. Its benefit here came
+from reducing group attempts by 43%. It did not compress the entire
+problem to a few hundred timing points.
+
+### Paired results across settings
+
+The figures below sum three-run planning medians and emitted durations
+for the same seven example settings used above and then for all ten
+settings including the three additional cases. They are cumulative.
+
+| Settings | Model | Planning (s) | Motion (s) | Scalar solves including groups |
+| --- | --- | ---: | ---: | ---: |
+| Seven | Mesh | 1.6448 | 1367.057925 | 320468 |
+| Seven | Active | 1.4083 | 1370.574880 | 193560 |
+| Seven | Polished | 1.5754 | 1366.935259 | 278427 |
+| Ten | Mesh | 2.3773 | 1892.799656 | 462637 |
+| Ten | Active | 2.0147 | 1897.577408 | 276490 |
+| Ten | Polished | 2.2683 | 1892.509228 | 399563 |
+
+The active variant reduced planning time by 15.3% across ten settings
+but added 4.778 s of motion. The polished variant reduced planning time
+by 4.6% and saved 0.290 s of motion. It shortened eight runs. Motion
+grew by 0.031 s at A = 5.1, J = 101 and by 0.050 s at A = 4, J = 70.
+At half feed, polished saved less than a millisecond of motion and took
+162.2 ms to plan versus 149.9 ms for mesh. Timing differences on this
+scale warrant further runs before drawing performance conclusions.
+
+On the 20 generated geometries polished tied mesh on 12 and lengthened
+eight by at most 0.002885 s. The 2,048- and 304-piece splines retained
+the earlier coarse-grid results. All 30 paired cases passed the cubic
+checks and unpruned replay. All three models matched the analytical
+minimum in all 30 straight-line cases. The oracle uses the shared
+whole-path shortcut, so agreement there tests the integration but
+does not exercise the interval search on every layout.
+
 ## Validation and limits
 
 The experiment runs PathTempo's core tests against both group variants.
