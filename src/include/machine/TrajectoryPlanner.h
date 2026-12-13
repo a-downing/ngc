@@ -97,6 +97,7 @@ namespace ngc {
         double lastPlanningSeconds = 0.0;
         double maximumPlanningSeconds = 0.0;
         double totalPlanningSeconds = 0.0;
+        SpatialPlanningDiagnostics spatial;
         std::uint64_t continuousHorizons = 0;
         double firstContinuousHorizonSeconds = 0.0;
         double lastContinuousHorizonSeconds = 0.0;
@@ -111,6 +112,7 @@ namespace ngc {
         // All attempted scalar Ruckig solves, including failed rolling probes.
         TimeLawDiagnostics timeLaw;
         TimeLawDiagnostics publishedTimeLaw;
+        ContinuousCompilationTiming failedRollingProbes;
         TimeLawDiagnostics rollingPrefixProbeTimeLaw;
         TimeLawDiagnostics rollingSuffixProbeTimeLaw;
     };
@@ -415,9 +417,46 @@ namespace ngc {
             };
         }
 
+        // Estimate only the amount of geometry to try. The compiler must
+        // still prove a complete stop from the exact rolling boundary.
+        double initialProofDuration(double velocity) const {
+            const auto &limits = m_compiler.limits();
+            if (m_compiler.continuousPlanningEffort().boundaryAccelerationMode
+                    != ContinuousBoundaryAccelerationMode::Spatial) {
+                return limits.lookaheadDuration;
+            }
+
+            const double a = limits.pathAcceleration;
+            const double j = limits.pathJerk;
+            const double stopTime = velocity * j < a * a
+                ? 2 * std::sqrt(velocity / j) : velocity / a + a / j;
+            return std::min(stopTime, limits.lookaheadDuration);
+        }
+
+        bool proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
+                             double blendScale) {
+            m_diagnostics.maximumRollingSuffixProbePieces = std::max(
+                m_diagnostics.maximumRollingSuffixProbePieces, preparedTimingPieceCount(proof));
+            TrajectoryCompiler probe(m_compiler.limits());
+            probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
+            probe.setProgressCallback(m_compiler.progressCallback());
+            probe.reset(1, boundary.position);
+            const auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
+            const auto &stats = probe.lastTimeLawDiagnostics();
+            m_diagnostics.timeLaw += stats;
+            m_diagnostics.rollingSuffixProbeTimeLaw += stats;
+            if (plan && *plan) {
+                return true;
+            }
+
+            ++m_diagnostics.rollingSuffixProbeFailures;
+            m_diagnostics.failedRollingProbes += stats.compilation;
+            m_lastRollingFailure = plan ? "suffix: empty plan" : "suffix: " + plan.error();
+            return false;
+        }
+
         PreparedContinuousGeometry suffixStopFeasibilityPrefix(
-                const PreparedContinuousGeometry &source) const {
-            const auto target=m_compiler.limits().lookaheadDuration;
+                const PreparedContinuousGeometry &source, double target) const {
             auto precedingDuration=0.0;
             for(std::size_t index=0;index<source.pieces.size();++index) {
                 const auto &piece=source.pieces[index];
@@ -1028,6 +1067,7 @@ namespace ngc {
                 for(auto &chunk:continuous->chunks) items.emplace_back(std::move(chunk));
                 const auto activeInputs=continuous->activations.size();
                 m_diagnostics.publishedTimeLaw+=continuous->timeLaw;
+                m_diagnostics.spatial += continuous->spatial;
                 if(m_continuousDiagnosticCallback)
                     m_continuousDiagnosticCallback(*continuous,inputs);
                 const auto actualDuration=std::accumulate(
@@ -1176,10 +1216,9 @@ namespace ngc {
                     auto split=splitPreparedGeometry(
                         *m_preparedWindow,candidate.piece,candidate.distance);
                     if(!split) continue;
-                    const auto suffixProof=suffixStopFeasibilityPrefix(split->suffix);
-                    m_diagnostics.maximumRollingSuffixProbePieces=std::max(
-                        m_diagnostics.maximumRollingSuffixProbePieces,
-                        preparedTimingPieceCount(suffixProof));
+                    const auto target = initialProofDuration(split->velocityLimit);
+                    const auto suffixProof = suffixStopFeasibilityPrefix(split->suffix, target);
+                    std::optional<PreparedContinuousGeometry> longerProof;
                     const auto initialVelocityFraction=m_lastRollingVelocityFraction
                         ?std::min(1.0,2.0**m_lastRollingVelocityFraction):1.0;
                     for(unsigned attempt=0;attempt<6;++attempt) {
@@ -1198,20 +1237,19 @@ namespace ngc {
                             candidate.piece,attempt,suffixProof.commands.size(),
                             suffixProof.pieces.size(),suffixProof.diagnostics.nominalDuration,
                             split->suffix.diagnostics.nominalDuration));
-                        TrajectoryCompiler suffixProbe(m_compiler.limits());
-                        suffixProbe.setContinuousPlanningEffort(
-                            m_compiler.continuousPlanningEffort());
-                        suffixProbe.setProgressCallback(m_compiler.progressCallback());
-                        suffixProbe.reset(1,boundary.position);
-                        auto suffix=suffixProbe.compileContinuous(
-                            suffixProof,blendScale,boundary,std::nullopt);
-                        m_diagnostics.timeLaw+=suffixProbe.lastTimeLawDiagnostics();
-                        m_diagnostics.rollingSuffixProbeTimeLaw+=
-                            suffixProbe.lastTimeLawDiagnostics();
-                        if(!suffix) {
-                            ++m_diagnostics.rollingSuffixProbeFailures;
-                            m_lastRollingFailure = "suffix: " + suffix.error();
-                            continue;
+                        if (!proveSuffixStop(suffixProof, boundary, blendScale)) {
+                            // Try the original horizon before reducing the cut speed.
+                            const auto horizon = m_compiler.limits().lookaheadDuration;
+                            if (target >= horizon || suffixProof.diagnostics.nominalDuration
+                                    >= split->suffix.diagnostics.nominalDuration) {
+                                continue;
+                            }
+                            if (!longerProof) {
+                                longerProof = suffixStopFeasibilityPrefix(split->suffix, horizon);
+                            }
+                            if (!proveSuffixStop(*longerProof, boundary, blendScale)) {
+                                continue;
+                            }
                         }
                         auto prefixPlanner=m_compiler;
                         setPlanningActivity(std::format(
@@ -1227,6 +1265,7 @@ namespace ngc {
                             prefixPlanner.lastTimeLawDiagnostics();
                         if(!prefix) {
                             ++m_diagnostics.rollingPrefixProbeFailures;
+                            m_diagnostics.failedRollingProbes += prefixPlanner.lastTimeLawDiagnostics().compilation;
                             m_lastRollingFailure = "prefix: " + prefix.error();
                             continue;
                         }

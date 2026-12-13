@@ -83,22 +83,6 @@ namespace {
             "velocity-targeted");
     }
 
-    std::expected<ngc::ContinuousBoundaryAccelerationMode, std::string> parseMode(
-            std::string_view argument) {
-        constexpr std::string_view prefix = "--mode=";
-        if (argument.starts_with(prefix)) {
-            argument.remove_prefix(prefix.size());
-        }
-        if (argument == "zero") {
-            return ngc::ContinuousBoundaryAccelerationMode::Zero;
-        }
-        if (argument == "optimized") {
-            return ngc::ContinuousBoundaryAccelerationMode::Optimized;
-        }
-
-        return std::unexpected("unknown mode; expected zero or optimized");
-    }
-
     std::string csvField(const std::string_view value) {
         std::string result{"\""};
         for (const auto character : value) {
@@ -511,11 +495,11 @@ int main(const int argc, char **argv) {
             smoother = *parsed;
         } else if (option == "--mode" || option.starts_with("--mode=")) {
             if (option == "--mode" && ++argument == argc) {
-                std::println(stderr, "mode option requires zero or optimized");
+                std::println(stderr, "mode option requires zero, optimized or spatial");
                 return 2;
             }
-            const auto parsed = parseMode(
-                option == "--mode" ? std::string_view{argv[argument]} : option);
+            const auto parsed = ngc::parseBoundaryAccelerationMode(
+                option == "--mode" ? std::string_view{argv[argument]} : option.substr(std::string_view{"--mode="}.size()));
             if (!parsed) {
                 std::println(stderr, "{}", parsed.error());
                 return 2;
@@ -563,7 +547,7 @@ int main(const int argc, char **argv) {
         std::println(stderr, "usage: ngc_simulation_diagnostic [program.ngc] "
             "[maximum-program-seconds] [tick-multiplier] "
             "[--smoother=none|coordinate|uniform|peak-targeted|velocity-targeted] "
-            "[--mode=zero|optimized] "
+            "[--mode=zero|optimized|spatial] "
             "[--quintic-failures=<output-prefix>] "
             "[--time-law-distribution=<output-prefix>] "
             "[--stop-after-plan-pieces=<count>]");
@@ -757,6 +741,33 @@ int main(const int argc, char **argv) {
     worker.stop(authority);
     worker.join();
     const auto finalSnapshot=worker.snapshot();
+    if (mode == ngc::ContinuousBoundaryAccelerationMode::Spatial) {
+        const auto &spatial = finalSnapshot.trajectoryPlanning.spatial;
+        std::println("spatial published accepted={} baseline_retained={} fixed_endpoints={} proposal_failed={} iterations={} repairs={} grouped_floors={}",
+            spatial.accepted, spatial.baselineRetained, spatial.fixedEndpoints, spatial.proposalFailed,
+            spatial.iterations, spatial.repairRounds, spatial.groupedFloors);
+    }
+    const auto &planning = finalSnapshot.trajectoryPlanning;
+    const auto printTiming = [](std::string_view group, const ngc::ContinuousCompilationTiming &timing) {
+        std::println("compile {} calls={} callbacks={} total_ms={:.2f} path_tempo_ms={:.2f} "
+                     "materialization_ms={:.2f} stop_tails_ms={:.2f} position_checks_ms={:.2f} other_ms={:.2f}",
+            group, timing.calls, timing.callbacks, timing.totalSeconds * 1000, timing.pathTempoSeconds * 1000,
+            timing.materializationSeconds * 1000, timing.stopTailSeconds * 1000, timing.positionCheckSeconds * 1000,
+            (timing.totalSeconds - timing.pathTempoSeconds - timing.materializationSeconds
+                - timing.stopTailSeconds - timing.positionCheckSeconds) * 1000);
+    };
+    printTiming("all", planning.timeLaw.compilation);
+    printTiming("published", planning.publishedTimeLaw.compilation);
+    printTiming("suffix", planning.rollingSuffixProbeTimeLaw.compilation);
+    printTiming("prefix", planning.rollingPrefixProbeTimeLaw.compilation);
+    printTiming("failed_rolling", planning.failedRollingProbes);
+    if (mode == ngc::ContinuousBoundaryAccelerationMode::Spatial) {
+        printTiming("accepted", planning.timeLaw.spatialAccepted);
+        printTiming("fixed_endpoints", planning.timeLaw.spatialFixed);
+        printTiming("published_accepted", planning.publishedTimeLaw.spatialAccepted);
+        printTiming("published_fixed_endpoints", planning.publishedTimeLaw.spatialFixed);
+    }
+
     const auto geometrySeconds=finalSnapshot.geometryStream.preparationSeconds;
     const auto plannerSeconds=finalSnapshot.trajectoryPlanning.totalPlanningSeconds;
     const auto averageWindowSeconds=finalSnapshot.trajectoryPlanning.continuousHorizons==0

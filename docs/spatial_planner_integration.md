@@ -2,9 +2,9 @@
 
 ## Start here
 
-**Phase 1 is implemented in the local PathTempo submodule on branch `spatial-planner`.** The public API accepts `BoundaryAccelerationMode::Spatial` and the example accepts `-m spatial`. Optimized is still the default. NGC links PathTempo but still exposes only Zero and Optimized. The experiments at NGC commit `e0a5c1b` are the comparison baseline.
+**Phases 1 and 2 are implemented.** NGC and its simulation diagnostic accept `--mode=spatial`. Optimized remains the default. The PathTempo example accepts `-m spatial`. The experiments at NGC commit `e0a5c1b` are the comparison baseline.
 
-**Next task** ? Phase 2, expose spatial mode through NGC and exercise the existing materialization callback before changing rolling cut selection. Defer projected refinement, arbitrary endpoint acceleration and feed override.
+**Next task** is Phase 3. Compare rolling cuts by trajectory duration and planning cost, including suffix proofs. Spatial now accepts moving endpoints with nonzero tangential acceleration. Keep feed override and projected refinement separate.
 
 Read the repository instructions and [C++ style guide](cpp_style.md) before editing. The [experiment notebook](path_tempo_experiment.md) has the longer derivations and historical comparisons. This handoff covers the later work and the proposed integration sequence.
 
@@ -32,7 +32,7 @@ For a relaxed straight endpoint ramp, initialize interior squared speeds at 0.1 
 
 A private comparison tried averaging each piece's available squared-speed change as a fraction of its larger endpoint squared speed. The unrestricted adaptive factor triggered fallback in 5 of 72 additional spline cases. Clamping it to [0.1, 0.2] avoided those fallbacks, but its total joined time across seven real-path settings differed from fixed 0.1 by only 0.008 s in 1,304 s. Retain the simpler fixed factor. These are empirical results.
 
-The whole-path example used 5, 10 and 9 correction passes respectively. Its limit is 128, PathTempo defaults to 8 and NGC currently defaults to 32. Keep the caller's budget explicit. NGC's existing tests passed with its original mode selection. Spatial timing through NGC is still untested.
+The whole-path example used 5, 10 and 9 correction passes respectively. Its limit is 128, PathTempo defaults to 8 and NGC currently defaults to 32. Keep the caller's budget explicit. See Phase 2 for NGC results.
 
 ## Reference implementation
 
@@ -54,7 +54,7 @@ After running the harness, compare `build/path_tempo/moving/probe.cpp` with [Pla
 - Each station has squared speed `x = v²` and tangential acceleration `a`. In arc length `s`, `dx/ds = 2a`. Adjacent stations determine the midpoint acceleration and the slopes on both halves of a piece. The system has fixed bandwidth and linear work per Newton iteration.
 - The selective model uses up to 20 iterations. Every line-search trial checks both midpoint jerk constraints. Sides reaching 75% of the jerk limit on the accepted trial contribute midpoint jerk derivatives to the next system. This empirical threshold changes derivative work, not the feasibility limit.
 - The existing spatial proposal already includes coupled checks. Physical acceleration is `q' a + q'' v²`. Coupled path jerk is `q' j + 3 q'' v a + q''' v³`. The full third derivative matters. The later projected refinement changes how scalar limits are recovered after corrections.
-- Endpoints stay fixed. Moving endpoints currently require **zero tangential acceleration**. A curved boundary still has physical acceleration `q'' v²`. The selective seed starts interior squared speeds at 40% of the conservative seed's squared speeds. It extends a high fixed endpoint inward using a bound on the squared-speed drop per piece. For length `L` and high squared speed `X`, the drop is limited to `0.9 min(A L, J L² / (2 sqrt(X)))` for the zero-acceleration seed. The barrier and subsequent checks may still reject it.
+- Fixed endpoints now preserve both squared speed `X` and acceleration `a`. The cubic seed uses `dX/ds = 2a` at both ends. The selective seed starts interior squared speeds at 40% of the conservative seed's squared speeds. It extends a high fixed endpoint inward using a bound on the squared-speed drop per piece. For length `L` and high squared speed `X`, the drop is limited to `0.9 min(A L, J L² / (2 sqrt(X)))` for the zero-acceleration seed. The barrier and subsequent checks may still reject it.
 - The conservative floor requires zero acceleration at every station. Dense subdivisions can make that floor unreachable even when one continuous transition is feasible. The grouped recovery keeps the requested speed caps, defers the endpoint reachability test, and tries validated multi-piece connections from each end or across the whole path. Preserve endpoint states, piece IDs, distances and continuity. Do not silently reduce a caller's fixed speed.
 - A successful spatial proposal does not prove the emitted trajectory used it. Scalar transition construction, local repairs, group improvements and baseline replacement can change the outcome. Track these separately in production diagnostics.
 
@@ -104,17 +104,48 @@ The adaptive mesh, generated constraints and older modes remain useful compariso
 ### 1. Selectable PathTempo mode (implemented, retain these regression checks)
 
 1. Read [Planner.h](../path_tempo/include/path_tempo/Planner.h), [PathPlanner.inl](../path_tempo/include/path_tempo/detail/PathPlanner.inl) and [Planner.cpp](../path_tempo/src/Planner.cpp). Trace mode validation, initial limits, the conservative floor, corrections, transitions and the materialization callback. Check all enum comparisons and switches.
-2. Add tests in [test.cpp](../path_tempo/test/test.cpp) for fixed start, fixed end, unequal speeds, cruise at the cap, dense subdivision and an impossible request. Include nonzero acceleration requests to verify explicit fallback or rejection. Preserve the existing public default.
-3. Port the selective proposal and validated grouped recovery. Keep the existing optimized path available when a spatial proposal fails. If the original floor itself fails, use only a validated recovery or return the error. Preserve all caller limits and stationary endpoints exactly.
+2. Add tests in [test.cpp](../path_tempo/test/test.cpp) for fixed start, fixed end, unequal speeds, cruise at the cap, dense subdivision and an impossible request. Verify nonzero endpoint accelerations directly on subdivided lines and curves. Preserve the existing public default.
+3. Port the selective proposal and validated grouped recovery. Keep Spatial independent of Optimized sweeps even when a proposal fails. If the original floor itself fails, use only a validated recovery or return the error. Preserve all caller limits and stationary endpoints exactly.
 4. Compare public-library output with mode 39 on the same fixtures. Record solver selection, proposal failures, grouped recovery, fallback reason, repair count, correction passes, time and duration. Check the real cubic output and per-piece limits. A silently successful fallback is insufficient evidence of integration.
 
-### 2. Wire the mode into NGC
+### 2. NGC mode selection and materialization (implemented)
 
-- Update [TrajectoryCompiler.h](../src/include/machine/TrajectoryCompiler.h), [TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp) and [imgui_main.cpp](../src/imgui_main.cpp). Check other mode parsers, diagnostics, tests and serialization. The current compiler validates two values and maps every nonzero mode to Optimized. Make the mapping explicit.
-- Follow `scalarBoundary`, `PathPlanningRequest<6>`, `localTimeLaws` and `pathPlanner.solve(pathTempoRequest, materializationCorrection)`. Preserve axis limits, piece identity, feed limits, correction feedback and error propagation. Verify retries respect already tightened limits.
-- Run fixed-geometry comparisons before changing rolling cut selection. Verify axis-polynomial materialization, position extrema against soft limits, velocity, acceleration, jerk, ordered markers, continuity and stop tails. Sampled geometric checks alone cannot establish these properties.
+[TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp) maps each mode explicitly and uses the existing materialization callback, axis checks and stop-tail construction. The GUI and [simulation diagnostic](../tools/ngc_simulation_diagnostic.cpp) share a parser. The cluster spline regression runs in Optimized and Spatial. NGC and all four PathTempo test suites passed.
 
-### 3. Integrate rolling cut selection
+Run `ngc_simulation_diagnostic g64_dense_timing_test.ngc 600 10 --mode=spatial` with the usual simulation inputs. Inspect `final status` even when the process exits successfully. The `spatial published` counters describe the final solver pass for published continuous plans. They exclude discarded probes and earlier correction passes.
+
+| Simulation input | Optimized planned time | Spatial planned time | Spatial outcomes |
+| --- | ---: | ---: | --- |
+| `g64_dense_timing_test.ngc` | 1.862848 s | 1.758535 s | 1 accepted |
+| `adaptive_pockets.ngc` through N25865, then M5 and M30 | 183.315673 s | 180.139650 s | 8 accepted, 13 unsupported boundaries |
+
+Both runs of the shortened program completed at tick multiplier 50. Total planner processing was 3.577 s for Optimized and 2.147 s for Spatial in one comparison. Rolling cuts can differ. These timings include NGC planning and fallback.
+
+The original program failed in both modes on the same Z range ending at 1.409103 with an upper limit of 0.001. Only the simulation copy omitted the final retracts. The source program and limits are unchanged. Both modes also rejected `g64_blend_scale_test.ngc` because a banded quintic exceeded the programmed G64 scale.
+
+#### Initial Release profile before nonzero endpoint acceleration support
+
+Three Spatial runs gave a median 2.132 s of NGC planning. Of 76 continuous compilations, 20 accepted Spatial (338 ms), 23 used Optimized for unsupported boundaries (1,591 ms), and 33 failed rolling probes (43 ms). These are independent medians including materialization. Only 8 accepted and 13 fallback plans were published. The rest include suffix proofs. A successful prefix is already counted in published plans. Do not sum all diagnostic rows.
+
+Across all attempts PathTempo took 1,661 ms excluding callbacks. Materialization took 284 ms. Within PathTempo, accepted solves took 191 ms and unsupported solves took 1,436 ms. These groups cover different pieces and boundary states. These timings predate the endpoint changes below.
+
+#### Fixed endpoint velocity and acceleration
+
+Spatial now uses fixed endpoint pairs throughout the Newton solve. Short pieces can share a validated transition to reach the interior seed. If neither the ramp seed nor cubic seed fits the two-half approximation, the solver optimizes the interior and delegates the end pieces to exact transition checks and local repair. Single pieces connect the requested states directly (`FixedEndpoints` replaces `UnsupportedBoundary`). Failed proposals use validated group refinement without invoking Optimized sweeps. Keep the conservative plan when faster or equal.
+
+On the same shortened program, three Release runs took 0.988?1.010 s of planning (median 1.002 s, about 48 ms per published horizon). Planned motion fell from 180.139650 to 174.615290 s. All 44 successful compilations per run accepted Spatial, including all 21 published plans. The other 20 attempts were rejected rolling candidates (17 suffix and 3 prefix failures). Median PathTempo time was 481 ms and materialization took 357 ms. These measurements include overlapping work.
+
+Some G-code boundary accelerations were roundoff-sized. Separate library tests cover explicitly nonzero acceleration at either or both ends, both signs, 16 and 256 line subdivisions, and single and paired arcs. The curved case can retain the validated baseline after Newton iterations. Five test suites passed. This is simulation evidence only.
+
+### 3. Rolling planning
+
+#### Shorter suffix proofs (implemented for Spatial)
+
+Use the jerk-limited stopping time at the candidate speed cap to size the first geometry section, capped at the configured lookahead. For path acceleration A, jerk J and speed v, the estimate is `2 sqrt(v/J)` below `A^2/J` and `v/A + A/J` otherwise. The estimate only sizes the probe. Compile the section from the exact boundary to rest with all checks enabled. If it fails, retry the original lookahead section when more geometry is available before reducing speed. Keep the complete retained suffix.
+
+On the same shortened program, three Release runs gave a median 671 ms total planning (32 ms per published horizon), down from 1,002 ms. Median suffix compilation took 62.5 ms across 56 attempts including 33 failures. Short retries increased the number of probes, while the same 40 candidate attempts yielded the same 21 published plans. All 7,778 rows in the timing export matched byte for byte. The tighter-axis regression in `testSpatialSuffixStopProof` exercises the longer retry at unchanged speed.
+
+#### Rolling cut selection (pending)
 
 - Inspect [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), especially `shouldPlanRollingPrefix`, candidate generation, suffix proof and prefix compilation. [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) drives publication.
 - Use the configured lookahead. The observed local setting was 5 s and the compiler default is 2 s. The ordinary planning threshold is twice the lookahead, with terminal cases handled separately. Overlap varies with actual cuts.

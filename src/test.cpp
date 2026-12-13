@@ -7601,7 +7601,7 @@ G1 F60 X2
             "smoothing a one-entity cluster must retain one optimizable interior control");
     }
 
-    void testClusterSplinePreparesKnotIntervalSamplesAndFeeds() {
+    void testClusterSplinePreparesKnotIntervalSamplesAndFeeds(ngc::ContinuousBoundaryAccelerationMode mode) {
         static_assert(ngc::spline_detail::continuousSplineFitSolver()
             ==ngc::spline_detail::SplineFitSolver::VelocityTargetedBandedFairness);
         const auto lineRecord=[](const ngc::PreparedCommandId id,
@@ -7870,10 +7870,21 @@ G1 F60 X2
                     && name(planningEffort.boundaryAccelerationMode) == "optimized"
                     && name(ngc::ContinuousBoundaryAccelerationMode::Zero) == "zero",
                 "continuous planning should default to PathTempo's optimized boundary mode");
+        planningEffort.boundaryAccelerationMode = mode;
         compiler.setContinuousPlanningEffort(planningEffort);
         compiler.reset(94,points.front());
         const auto planned=compiler.compileContinuous(*prepared,0.05);
         require(planned&&*planned,planned?"":planned.error());
+        const auto &timing = (*planned)->timeLaw.compilation;
+        require(timing.calls == 1 && timing.callbacks == (*planned)->materialization.callbackPasses
+                    && timing.totalSeconds >= timing.pathTempoSeconds + timing.materializationSeconds
+                        + timing.stopTailSeconds + timing.positionCheckSeconds,
+                "continuous timing should count callbacks once and exclude them from PathTempo time");
+        if (mode == ngc::ContinuousBoundaryAccelerationMode::Spatial) {
+            const auto &spatial = (*planned)->spatial;
+            require(spatial.iterations > 0 && spatial.accepted + spatial.baselineRetained == 1,
+                    "the cluster spline should reach a verified spatial decision");
+        }
         require(!(*planned)->chunks.empty()
                     && (*planned)->chunks.back().stopTailPolicy
                         == ngc::StopTailPolicy::StopAllowed
@@ -8215,6 +8226,38 @@ G1 F60 X2
         const auto rejected=compiler.compileContinuous(missingSamples,0.05);
         require(!rejected&&rejected.error().contains("no usable geometric samples"),
                 "continuous timing must reject missing producer samples without a fallback");
+    }
+
+    void testSpatialSuffixStopProof() {
+        ngc::PreparedCommandRecord line;
+        line.id = 1;
+        line.command = ngc::MoveLine{{}, {8, 0, 0, 0, 0, 0}, 60.0};
+        line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+        line.metadata.pathTolerance = 0.01;
+        const auto geometry = ngc::prepareContinuousGeometry(std::array{line}, 0.01, {});
+        require(geometry.has_value(), geometry ? "" : geometry.error());
+        const ngc::PreparedGeometrySlice slice{
+            .epoch = 1, .sequence = 1, .chain = 1, .commands = {line},
+            .pieces = geometry->pieces, .nominalDuration = 8.0,
+        };
+
+        // At unit speed the path limits suggest a 0.2 s stop. With the
+        // tighter X limit, even constant deceleration needs 0.5 units.
+        for (const double acceleration : {10.0, 1.0}) {
+            ngc::TrajectoryLimits limits;
+            limits.axisAcceleration = {acceleration, 10, 10, 10, 10, 10};
+            ngc::TrajectoryPlanner planner(limits);
+            planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+            planner.reset(1, {});
+            require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
+            const auto plan = planner.planWindow();
+            require(plan && *plan, plan ? "expected a rolling prefix" : plan.error());
+            const auto &stats = planner.diagnostics();
+            const auto &chunk = std::get<ngc::PlanChunk>((*plan)->items.back());
+            require(stats.rollingBoundaryCandidates == 1 && stats.rollingSuffixProbeFailures == (acceleration == 1.0 ? 1u : 0u)
+                        && std::abs(chunk.branchState.velocity.length() - 1.0) < 1e-8,
+                    "extend an insufficient stop proof before reducing the boundary velocity");
+        }
     }
 
     void testCollinearJunctionBlendUsesLinearTiming() {
@@ -9467,8 +9510,16 @@ int main() {
         testPreparedArcJunctionMatchesSourceCurvature();
         testPreparedLineJunctionRetainsExactEndpointCurvature();
         testNoneSplineSmoothingPreservesCubicControls();
-        testClusterSplinePreparesKnotIntervalSamplesAndFeeds();
+        using Mode = ngc::ContinuousBoundaryAccelerationMode;
+        for (const auto mode : {Mode::Zero, Mode::Optimized, Mode::Spatial}) {
+            require(ngc::parseBoundaryAccelerationMode(name(mode)) == mode,
+                    "boundary acceleration mode names should round-trip");
+        }
+        require(!ngc::parseBoundaryAccelerationMode("unknown"), "unknown modes should fail");
+        testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Optimized);
+        testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Spatial);
         testExecutionPolynomialEvaluation();
+        testSpatialSuffixStopProof();
         testCollinearJunctionBlendUsesLinearTiming();
         testShortLineMidpointCurvatureInference();
         testVerifiedCubicArcSpanCounts();

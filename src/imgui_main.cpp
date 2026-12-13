@@ -76,19 +76,17 @@ static std::expected<CommandLineOptions, std::string> parseOptions(const int arg
         } else if (option == "--mode" || option.starts_with(modePrefix)) {
             if (option == "--mode") {
                 if (++argument == argc) {
-                    return std::unexpected("mode option requires zero or optimized");
+                    return std::unexpected("mode option requires zero, optimized or spatial");
                 }
                 option = argv[argument];
             } else {
                 option.remove_prefix(modePrefix.size());
             }
-            if (option == "zero") {
-                result.mode = ngc::ContinuousBoundaryAccelerationMode::Zero;
-            } else if (option == "optimized") {
-                result.mode = ngc::ContinuousBoundaryAccelerationMode::Optimized;
-            } else {
-                return std::unexpected("unknown mode; expected zero or optimized");
+            const auto mode = ngc::parseBoundaryAccelerationMode(option);
+            if (!mode) {
+                return std::unexpected("unknown mode, " + mode.error());
             }
+            result.mode = *mode;
         } else {
             return std::unexpected("unknown option '" + std::string{option} + "'");
         }
@@ -103,7 +101,7 @@ int main(const int argc, char **argv) {
         std::println(stderr, "{}", options.error());
         std::println(stderr, "usage: imgui_main [--smoother=none|coordinate|uniform|"
             "peak-targeted|velocity-targeted] "
-            "[--mode=zero|optimized]");
+            "[--mode=zero|optimized|spatial]");
         return 2;
     }
     const auto configuration = ngc::loadMachineConfiguration("machine.toml");

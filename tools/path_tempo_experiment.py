@@ -525,8 +525,7 @@ if moving:
     example = example.replace(marker, r'''
     if (options->mode == Mode::Spatial) {
         const auto &d = planned->diagnostics;
-        const bool fallback = d.spatialOutcome == path_tempo::SpatialOutcome::ProposalFailed ||
-                              d.spatialOutcome == path_tempo::SpatialOutcome::UnsupportedBoundary;
+        const bool fallback = d.spatialOutcome == path_tempo::SpatialOutcome::ProposalFailed;
         std::println("spatial {} {} 0 0", fallback ? "fallback" : "solved", d.spatialIterations);
         if (d.groupedFloor) {
             std::println("grouped floor");

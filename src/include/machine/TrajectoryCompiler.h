@@ -25,15 +25,28 @@ namespace ngc {
     enum class ContinuousBoundaryAccelerationMode : std::uint8_t {
         Zero,
         Optimized,
+        Spatial,
     };
 
     inline std::string_view name(const ContinuousBoundaryAccelerationMode mode) {
         switch (mode) {
             case ContinuousBoundaryAccelerationMode::Zero: return "zero";
             case ContinuousBoundaryAccelerationMode::Optimized: return "optimized";
+            case ContinuousBoundaryAccelerationMode::Spatial: return "spatial";
         }
 
         return "unknown";
+    }
+
+    inline std::expected<ContinuousBoundaryAccelerationMode, std::string> parseBoundaryAccelerationMode(std::string_view value) {
+        using Mode = ContinuousBoundaryAccelerationMode;
+        for (const auto mode : {Mode::Zero, Mode::Optimized, Mode::Spatial}) {
+            if (name(mode) == value) {
+                return mode;
+            }
+        }
+
+        return std::unexpected("expected zero, optimized or spatial");
     }
 
     namespace trajectory_detail {
@@ -331,13 +344,40 @@ namespace ngc {
         double maximumDurationChange = 0.0;
     };
 
+    struct ContinuousCompilationTiming {
+        std::size_t calls = 0;
+        std::size_t callbacks = 0;
+        double totalSeconds = 0.0;
+        double pathTempoSeconds = 0.0;
+        double materializationSeconds = 0.0;
+        double stopTailSeconds = 0.0;
+        double positionCheckSeconds = 0.0;
+
+        ContinuousCompilationTiming &operator+=(const ContinuousCompilationTiming &other) {
+            calls += other.calls;
+            callbacks += other.callbacks;
+            totalSeconds += other.totalSeconds;
+            pathTempoSeconds += other.pathTempoSeconds;
+            materializationSeconds += other.materializationSeconds;
+            stopTailSeconds += other.stopTailSeconds;
+            positionCheckSeconds += other.positionCheckSeconds;
+            return *this;
+        }
+    };
+
     struct TimeLawDiagnostics {
+        ContinuousCompilationTiming compilation;
+        ContinuousCompilationTiming spatialAccepted;
+        ContinuousCompilationTiming spatialFixed;
         TimeLawCallDiagnostics exactStop;
         TimeLawCallDiagnostics continuousSeed;
         EndpointFeasibilityDiagnostics endpointFeasibility;
         std::vector<CorrectionPassLocalityDiagnostic> correctionPassLocality;
 
         TimeLawDiagnostics &operator+=(const TimeLawDiagnostics &other) {
+            compilation += other.compilation;
+            spatialAccepted += other.spatialAccepted;
+            spatialFixed += other.spatialFixed;
             exactStop+=other.exactStop;
             continuousSeed+=other.continuousSeed;
             endpointFeasibility+=other.endpointFeasibility;
@@ -557,6 +597,29 @@ namespace ngc {
         double correctionCollectionSeconds = 0.0;
     };
 
+    // Final PathTempo pass of each published continuous plan. Probes and
+    // superseded materialization candidates are excluded from the totals.
+    struct SpatialPlanningDiagnostics {
+        std::size_t accepted = 0;
+        std::size_t baselineRetained = 0;
+        std::size_t fixedEndpoints = 0;
+        std::size_t proposalFailed = 0;
+        std::size_t iterations = 0;
+        std::size_t repairRounds = 0;
+        std::size_t groupedFloors = 0;
+
+        SpatialPlanningDiagnostics &operator+=(const SpatialPlanningDiagnostics &other) {
+            accepted += other.accepted;
+            baselineRetained += other.baselineRetained;
+            fixedEndpoints += other.fixedEndpoints;
+            proposalFailed += other.proposalFailed;
+            iterations += other.iterations;
+            repairRounds += other.repairRounds;
+            groupedFloors += other.groupedFloors;
+            return *this;
+        }
+    };
+
     struct ContinuousTrajectoryPlan {
         std::vector<PlanChunk> chunks;
         // Ordered by chunk and then prepared-command input. Geometry supplies
@@ -573,6 +636,7 @@ namespace ngc {
         std::size_t geometryVerificationHighWater = 0;
         unsigned correctionPasses = 0;
         ContinuousMaterializationDiagnostics materialization;
+        SpatialPlanningDiagnostics spatial;
         TimeLawDiagnostics timeLaw;
     };
 

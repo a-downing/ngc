@@ -168,6 +168,19 @@ namespace ngc {
             }
         };
 
+        struct StageTimer {
+            double &seconds;
+            std::chrono::steady_clock::time_point start = std::chrono::steady_clock::now();
+
+            double elapsed() const {
+                return std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+            }
+
+            ~StageTimer() {
+                seconds += elapsed();
+            }
+        };
+
         struct TimeLawCompilationRecorder {
             TimeLawDiagnostics &destination;
             TimeLawInstrumentation instrumentation;
@@ -1849,6 +1862,10 @@ namespace ngc {
             InfiniteJerkTrajectoryTimeResult *infiniteJerkTime) {
         m_lastTimeLawDiagnostics={};
         TimeLawCompilationRecorder timeLawRecorder {m_lastTimeLawDiagnostics};
+        auto &timing = timeLawRecorder.instrumentation.diagnostics.compilation;
+        const StageTimer compilationTimer{timing.totalSeconds};
+        ++timing.calls;
+
         if(geometry.commands.empty()||geometry.pieces.empty())
             return std::unexpected("prepared continuous trajectory window is empty");
         if(blendScale<=0.0) return std::unexpected("continuous trajectory blend scale must be positive");
@@ -1856,16 +1873,21 @@ namespace ngc {
            ||m_limits.arcChordTolerance<=0.0||!positiveAxisLimits(m_limits.axisVelocity)
            ||!positiveAxisLimits(m_limits.axisAcceleration)||!positiveAxisLimits(m_limits.axisJerk))
             return std::unexpected("trajectory limits must be positive");
-        if(m_continuousPlanningEffort.maximumLocalCorrectionPasses==0
-           ||m_continuousPlanningEffort.maximumLocalCorrectionPasses>128
-           ||!std::isfinite(m_continuousPlanningEffort.quinticServoPeriod)
-           ||m_continuousPlanningEffort.quinticServoPeriod<=0.0
-           ||m_continuousPlanningEffort.quinticServoPeriod>1.0
-           ||(m_continuousPlanningEffort.boundaryAccelerationMode
-                  != ContinuousBoundaryAccelerationMode::Zero
-              && m_continuousPlanningEffort.boundaryAccelerationMode
-                  != ContinuousBoundaryAccelerationMode::Optimized))
+        path_tempo::BoundaryAccelerationMode boundaryMode;
+        switch (m_continuousPlanningEffort.boundaryAccelerationMode) {
+            case ContinuousBoundaryAccelerationMode::Zero: boundaryMode = path_tempo::BoundaryAccelerationMode::Zero; break;
+            case ContinuousBoundaryAccelerationMode::Optimized: boundaryMode = path_tempo::BoundaryAccelerationMode::Optimized; break;
+            case ContinuousBoundaryAccelerationMode::Spatial: boundaryMode = path_tempo::BoundaryAccelerationMode::Spatial; break;
+            default: return std::unexpected("unknown continuous boundary acceleration mode");
+        }
+
+        if (m_continuousPlanningEffort.maximumLocalCorrectionPasses == 0
+            || m_continuousPlanningEffort.maximumLocalCorrectionPasses > 128
+            || !std::isfinite(m_continuousPlanningEffort.quinticServoPeriod)
+            || m_continuousPlanningEffort.quinticServoPeriod <= 0.0
+            || m_continuousPlanningEffort.quinticServoPeriod > 1.0) {
             return std::unexpected("continuous planning effort is outside its bounded range");
+        }
         reportProgress();
 
         std::vector<GeometryPiece> pieces;
@@ -2222,17 +2244,15 @@ namespace ngc {
             .settings = {
                 .maximumCorrectionPasses = maximumLocalCorrectionPasses,
                 .applySampledCorrections = true,
-                .boundaryAccelerationMode =
-                    m_continuousPlanningEffort.boundaryAccelerationMode
-                            == ContinuousBoundaryAccelerationMode::Zero
-                        ? path_tempo::BoundaryAccelerationMode::Zero
-                        : path_tempo::BoundaryAccelerationMode::Optimized,
+                .boundaryAccelerationMode = boundaryMode,
             },
         };
         auto materializationPass = 0U;
         const path_tempo::MaterializationCorrection materializationCorrection =
             [&](const path_tempo::PlannedPath &candidate)
                 -> std::expected<std::vector<path_tempo::PieceCorrection>, std::string> {
+            const StageTimer callbackTimer{timing.materializationSeconds};
+            ++timing.callbacks;
             const auto correctionPass = materializationPass++;
             ++result->materialization.callbackPasses;
             result->materialization.candidatePieces+=pieces.size();
@@ -3413,7 +3433,10 @@ namespace ngc {
         };
 
         path_tempo::PathPlanner pathPlanner;
+        const auto solveStart = std::chrono::steady_clock::now();
         const auto planned = pathPlanner.solve(pathTempoRequest, materializationCorrection);
+        timing.pathTempoSeconds = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - solveStart).count() - timing.materializationSeconds;
         if (!planned) {
             return std::unexpected(std::format(
                 "PathTempo continuous timing failed: {}; materialization history: {}",
@@ -3430,6 +3453,19 @@ namespace ngc {
             return std::unexpected(std::format(
                 "continuous local constraint correction did not converge after {} passes: {}",
                 maximumLocalCorrectionPasses,correctionHistory));
+        }
+
+        const auto &diagnostics = planned->diagnostics;
+        if (diagnostics.spatialOutcome != path_tempo::SpatialOutcome::NotRequested) {
+            using Outcome = path_tempo::SpatialOutcome;
+            auto &spatial = result->spatial;
+            spatial.accepted = diagnostics.spatialOutcome == Outcome::Accepted;
+            spatial.baselineRetained = diagnostics.spatialOutcome == Outcome::BaselineRetained;
+            spatial.fixedEndpoints = diagnostics.spatialOutcome == Outcome::FixedEndpoints;
+            spatial.proposalFailed = diagnostics.spatialOutcome == Outcome::ProposalFailed;
+            spatial.iterations = diagnostics.spatialIterations;
+            spatial.repairRounds = diagnostics.repairRounds;
+            spatial.groupedFloors = diagnostics.groupedFloor;
         }
 
         result->correctionHistory = correctionHistory;
@@ -3555,6 +3591,7 @@ namespace ngc {
             }
             chunk.branchState =
                 executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
+            const StageTimer stopTimer{timing.stopTailSeconds};
             if(chunk.branchState.velocity.length()<=1e-10
                &&chunk.branchState.acceleration.length()<=1e-10) {
                 chunk.branchState.velocity={};
@@ -3588,6 +3625,7 @@ namespace ngc {
             result->chunks.back().stopTailPolicy = StopTailPolicy::StopAllowed;
         }
         for (const auto &chunk : result->chunks) {
+            const StageTimer positionTimer{timing.positionCheckSeconds};
             if (auto violation = planChunkPositionViolation(
                     chunk, m_limits.axisPosition)) {
                 return std::unexpected(std::move(*violation));
@@ -3685,7 +3723,16 @@ namespace ngc {
             };
         });
         m_nextExecutionMarker = nextExecutionMarker;
-        result->timeLaw=timeLawRecorder.instrumentation.diagnostics;
+        auto &record = timeLawRecorder.instrumentation.diagnostics;
+        auto completed = timing;
+        completed.totalSeconds = compilationTimer.elapsed();
+        if (result->spatial.accepted) {
+            record.spatialAccepted = completed;
+        } else if (result->spatial.fixedEndpoints) {
+            record.spatialFixed = completed;
+        }
+        result->timeLaw = record;
+        result->timeLaw.compilation = completed;
         return result;
     }
 
