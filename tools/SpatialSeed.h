@@ -358,8 +358,9 @@ template <class Pieces, class States, class Limits>
 bool optimize(const Pieces &pieces, const States &seed, States &states, const Limits &limits, Model model,
               Progress &progress) {
     const auto n = pieces.size();
-    if (n < 2 || states.front().velocity || states.back().velocity || states.front().acceleration ||
-        states.back().acceleration) {
+    const bool moving = states.front().velocity != 0 || states.back().velocity != 0;
+    if (n < 2 || states.front().acceleration != 0 || states.back().acceleration != 0 ||
+        (moving && model != Model::Selective)) {
         return false;
     }
     std::vector<double> z(2 * n + 2), dz(z.size()), trial(z.size()), ref(n + 1), weights(n + 1);
@@ -420,6 +421,30 @@ bool optimize(const Pieces &pieces, const States &seed, States &states, const Li
         weights[i + 1] += weight;
         total += 2 * p.length / v;
     }
+    if (moving) {
+        // The Newton solve never updates the two outer stations. Extend each
+        // fixed speed into the reduced seed only until the two profiles meet.
+        z[0] = states.front().velocity * states.front().velocity;
+        z[2 * n] = states.back().velocity * states.back().velocity;
+        for (bool reverse : {false, true}) {
+            for (std::size_t step = 1; step < n; ++step) {
+                const auto i = reverse ? n - step : step;
+                const auto &piece = pieces[reverse ? i : i - 1];
+                const double high = z[2 * (reverse ? i + 1 : i - 1)];
+                auto &low = z[2 * i];
+                if (low >= high) {
+                    break;
+                }
+
+                // With zero station accelerations, |a_mid| = dx/L and
+                // max |j| = 2 sqrt(high) dx/L^2. Retain barrier headroom.
+                const double drop = piece.length * std::min(piece.maximumAcceleration,
+                    piece.maximumJerk * piece.length / (2 * std::sqrt(high)));
+                low = std::max(low, high - 0.9 * drop);
+            }
+        }
+    }
+
     // Assemble the negative gradient and Hessian. For line search,
     // check the same slacks without touching the factored matrix.
     auto assemble = [&](const auto &x, double mu, bool derivatives) {

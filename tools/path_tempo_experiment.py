@@ -1,4 +1,5 @@
 """Standalone Windows Release experiment. Run after building the PathTempo example.
+--moving tests fixed boundary speeds on lines and real-path windows.
 --projected compares selective spatial timing with coupled corrections on spline fixtures (NumPy/SciPy).
 Generates and compiles a private instrumented copy. No change to the library.
 Build path_tempo_tests and path_tempo_continuous_path_example first.
@@ -53,11 +54,12 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
+moving = "--moving" in sys.argv
 projected = "--projected" in sys.argv
 active = "--active" in sys.argv
 mesh = active or "--mesh" in sys.argv
 optimality = "--optimality" in sys.argv
-selective = projected or mesh or optimality or "--selective" in sys.argv
+selective = moving or projected or mesh or optimality or "--selective" in sys.argv
 midpoint_jerk = selective or "--midpoint-jerk" in sys.argv
 feasibility = midpoint_jerk or "--feasibility" in sys.argv
 timing = feasibility or "--timing" in sys.argv
@@ -68,7 +70,7 @@ root = Path(__file__).resolve().parents[1]
 pt = root / "path_tempo"
 build = root / "build" / "path_tempo"
 work = build / next(name for enabled, name in (
-    (projected, "projected"), (active, "active"), (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
+    (moving, "moving"), (projected, "projected"), (active, "active"), (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
     (duration_mode, "duration"), (spatial, "spatial"), (True, "experiment")
 ) if enabled)
 work.mkdir(exist_ok=True)
@@ -493,7 +495,27 @@ elif timing:
     from trajectory_timing import instrument, report
     source = instrument(source)
 
+if moving:
+    mark = "const auto floor = conservativeVelocityFloor"
+    assert source.count(mark) == 1
+    source = source.replace("std::vector<BoundaryState> baselineBoundaryStates(stationCount);", "")
+    source = source.replace(mark, "std::vector<BoundaryState> baselineBoundaryStates(stationCount);\n            auto floor = conservativeVelocityFloor")
+    source = source.replace("if (!floor) {", """std::size_t groupedFirst = 0, groupedEnd = 0;
+#include "MovingFloor.inc"
+            if (!floor) {""")
+    source = source.replace("baselineBoundaryStates[station] = {.velocity = (*floor)[station]};",
+                            "baselineBoundaryStates[station].velocity = (*floor)[station];")
+    source = source.replace("const auto &from = baselineBoundaryStates[pieceIndex];", """if (groupedFloor && (pieceIndex < groupedFirst || pieceIndex >= groupedEnd)) {
+                    continue;
+                }
+                const auto &from = baselineBoundaryStates[pieceIndex];""")
+
 (work / "probe.cpp").write_text(source.replace("namespace path_tempo {",probe+"\nnamespace path_tempo {",1))
+if moving:
+    for field in ("beginning", "ending"):
+        mark = f".{field} = {{}},"
+        assert example.count(mark) == 1
+        example = example.replace(mark, f'.{field} = {{.velocity = std::getenv("{field.upper()}") ? std::atof(std::getenv("{field.upper()}")) : 0.0}},')
 (work / "main.cpp").write_text(example)
 objects = sorted((build / "CMakeFiles/path_tempo_continuous_path_example.dir/examples").glob("*.obj"))
 objects = [obj for obj in objects if obj.name != "continuous_path.cpp.obj"]
@@ -529,7 +551,7 @@ if optimality:
                     pt / "src/Planner.cpp", "main.cpp", *objects,
                     build / "third_party/ruckig/ruckig.lib", "-o", original], cwd=work, check=True)
     test_modes = (41, 43, 45) if active else (39, 41) if mesh else (39,)
-elif projected:
+elif projected or moving:
     benchmark_modes = test_modes = (39,)
 elif active:
     benchmark_modes = (41, 43, 45)
@@ -579,9 +601,11 @@ if projected:
     subprocess.run([test], cwd=work, env=dict(os.environ, PROBE_MODE="39", PROJECT_LIMITS="1"), check=True)
 
 
-def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None, single=False, project=False):
+def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None, single=False, project=False, endpoints=(0., 0.)):
     a, j, scale = case
     env = dict(os.environ, PROBE_MODE=str(mode))
+    if moving:
+        env.update(BEGINNING=str(endpoints[0]), ENDING=str(endpoints[1]))
     env.pop("PROJECT_LIMITS", None)
     if project:
         env["PROJECT_LIMITS"] = "1"
@@ -621,15 +645,19 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
         raise RuntimeError("Spatial solver did not produce a proposal")
     steps = sum(int(line.split()[2]) for line in lines if line.startswith("spatial solved "))
     repairs = sum(int(line.split()[1]) for line in lines if line.startswith("repair "))
-    return planning, duration, calls, rejected, errors, data, passes, groups, wins, sum(seed_time), steps, repairs
+    result = planning, duration, calls, rejected, errors, data, passes, groups, wins, sum(seed_time), steps, repairs
+    if moving:
+        return result + ("grouped floor" in lines, any(line.startswith("spatial fallback") for line in lines))
+    return result
 
 
-def check_cubics(data, limits, vmax=float("inf"), zero=False):
+def check_cubics(data, limits, vmax=float("inf"), zero=False, endpoints=(0., 0.)):
     """Reconstruct PVA and piece ends independently from the output dump."""
     from math import fsum, isfinite
     amax, jmax, _ = limits
     ends = {}
-    pos = vel = acc = peak = 0.0
+    pos = acc = peak = 0.0
+    vel = endpoints[0]
     times = []
     distances = []
     previous = None
@@ -658,12 +686,17 @@ def check_cubics(data, limits, vmax=float("inf"), zero=False):
             assert extremum >= -1e-9
             peak = max(peak, extremum)
         ends[piece] = pos
-    assert abs(vel) < 1e-8 and abs(acc) < 1e-8
+    assert abs(vel-endpoints[1]) < 1e-8 and abs(acc) < 1e-8
     assert peak <= vmax + 1e-9
     if distances:
         assert abs(fsum(distances) - pos) < 1e-9
     return ends, fsum(times), peak
 
+
+if moving:
+    from moving_windows import benchmark
+    benchmark(run, check_cubics, work, pt / "examples/data/continuous_path.txt")
+    sys.exit(0)
 
 if projected:
     from projected_limits import benchmark

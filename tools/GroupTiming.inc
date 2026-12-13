@@ -109,9 +109,9 @@ const auto publish = [&](size_t first, size_t end, double old, const auto &segme
     }
     return true;
 };
-const auto improve = [&](size_t first, size_t end, double f, bool relaxed = false) {
+const auto improve = [&](size_t first, size_t end, double f, bool relaxed = false, bool seed = false) {
     violation = end;
-    double length = 0, old = 0;
+    double length = 0, old = seed ? INFINITY : 0;
     double V = relaxed ? 0 : INFINITY, A = V, J = V;
     for (size_t k = first; k < end; ++k) {
         const auto &p = localPieces[k];
@@ -119,7 +119,9 @@ const auto improve = [&](size_t first, size_t end, double f, bool relaxed = fals
         A = relaxed ? std::max(A, p.maximumAcceleration) : std::min(A, p.maximumAcceleration);
         J = relaxed ? std::max(J, p.maximumJerk) : std::min(J, p.maximumJerk);
         length += p.length;
-        old += transitions[k].duration();
+        if (!seed) {
+            old += transitions[k].duration();
+        }
     }
     const auto start = boundaryStates[first], finish = boundaryStates[end];
     A = std::max(A * f, std::max(std::abs(start.acceleration), std::abs(finish.acceleration)));

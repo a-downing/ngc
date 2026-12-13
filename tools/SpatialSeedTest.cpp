@@ -36,6 +36,28 @@ bool evaluate(const Fixture &piece, const Limits &limits, const double *x, spati
 }
 
 int main() {
+    // A short first piece cannot absorb a 60% drop in squared speed.
+    // Both fixed speeds must survive the spatial solve unchanged.
+    struct State {
+        double velocity = 0;
+        double acceleration = 0;
+    };
+    const std::vector<Fixture> straight(32, Fixture{.length = 0.01, .requiresCoupledCheck = false});
+    std::vector<State> states(33, State{1.});
+    states.front().velocity = 1.01;
+    states.back().velocity = 0.99;
+    const auto seed = states;
+    spatial::Progress progress;
+    if (!spatial::optimize(straight, seed, states, Limits{}, spatial::Model::Selective, progress) ||
+        states.front().velocity != 1.01 || states.back().velocity != 0.99 ||
+        states.front().acceleration != 0 || states.back().acceleration != 0) {
+        return 25;
+    }
+    states.front().acceleration = 0.1;
+    if (spatial::optimize(straight, seed, states, Limits{}, spatial::Model::Selective, progress)) {
+        return 26;
+    }
+
     // The allowable tangent component is 4 when normal magnitude is 3
     // and the path bound is 5. Include drift along the tangent.
     for (double sign : {-1., 1.}) {
