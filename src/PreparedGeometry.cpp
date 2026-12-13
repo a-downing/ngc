@@ -8,6 +8,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <tuple>
+#include <type_traits>
 
 #include "path_tempo/Sampling.h"
 
@@ -61,21 +62,30 @@ namespace ngc {
                 span = std::clamp<std::size_t>(
                     std::distance(knots.begin(), upper) - 1, degree, controls.size() - 1);
             }
-            std::array<position_t, MAX_SPLINE_DEGREE + 1> values{};
-            for(std::size_t index = 0; index <= degree; ++index)
-                values[index] = controls[span - degree + index];
-            for(std::size_t order = 1; order <= degree; ++order) {
-                for(std::size_t index = degree; index >= order; --index) {
-                    const auto source = span - degree + index;
-                    const auto denominator = knots[source + degree + 1 - order]
-                        - knots[source];
-                    const auto alpha = denominator > 0.0
-                        ? (parameter - knots[source]) / denominator : 0.0;
-                    values[index] = scaled(values[index - 1], 1.0 - alpha)
-                        + scaled(values[index], alpha);
+            // Specialize the common cubic and its derivatives so de Boor's
+            // short triangular loops can stay in registers during integration.
+            const auto evaluate = [&](auto order) {
+                const std::size_t d = order;
+                std::array<position_t, MAX_SPLINE_DEGREE + 1> values{};
+                for (std::size_t index = 0; index <= d; ++index) {
+                    values[index] = controls[span - d + index];
                 }
+                for (std::size_t level = 1; level <= d; ++level) {
+                    for (std::size_t index = d; index >= level; --index) {
+                        const auto source = span - d + index;
+                        const auto denominator = knots[source + d + 1 - level] - knots[source];
+                        const auto alpha = denominator > 0.0 ? (parameter - knots[source]) / denominator : 0.0;
+                        values[index] = scaled(values[index - 1], 1.0 - alpha) + scaled(values[index], alpha);
+                    }
+                }
+                return values[d];
+            };
+            switch (degree) {
+                case 1: return evaluate(std::integral_constant<std::size_t, 1>{});
+                case 2: return evaluate(std::integral_constant<std::size_t, 2>{});
+                case 3: return evaluate(std::integral_constant<std::size_t, 3>{});
+                default: return evaluate(degree);
             }
-            return values[degree];
         }
 
         position_t splineAt(const PreparedSplineCurve &spline, const double requested) {
@@ -154,10 +164,16 @@ namespace ngc {
 
         CurveEvaluationWorkspace::SplineEntry &splineWorkspace(
                 const PreparedCurve &curve, CurveEvaluationWorkspace &workspace) {
+            if (!workspace.splines.empty() && workspace.splines.back().curve == &curve) {
+                return workspace.splines.back();
+            }
             const auto found = std::ranges::find_if(workspace.splines,
                 [&](const auto &entry) { return entry.curve == &curve; });
-            if(found != workspace.splines.end()) return *found;
-            workspace.splines.push_back({ .curve = &curve });
+            if (found != workspace.splines.end()) {
+                std::iter_swap(found, workspace.splines.end() - 1);
+            } else {
+                workspace.splines.push_back({ .curve = &curve });
+            }
             return workspace.splines.back();
         }
 
@@ -713,6 +729,14 @@ namespace ngc {
         }, command);
     }
 
+    position_t PreparedSplineCurve::positionAtParameter(double parameter) const {
+        return splineAt(*this, parameter);
+    }
+
+    double splineParameterAtDistance(const PreparedCurve &curve, double distance, CurveEvaluationWorkspace &workspace) {
+        return splineParameterAtDistance(curve, std::get<PreparedSplineCurve>(curve.value), distance, workspace);
+    }
+
     position_t positionAtDistance(const PreparedCurve &curve, const double requested,
                                   CurveEvaluationWorkspace &workspace) {
         const auto distance = std::clamp(requested, 0.0, curve.length);
@@ -834,7 +858,7 @@ namespace ngc {
             } else {
                 const auto first = splineParameterAtDistance(curve, value, from, workspace);
                 const auto second = splineParameterAtDistance(curve, value, to, workspace);
-                return value.maximumSecondDerivative * (second - first) * (second - first) / 8.0;
+                return value.chordErrorBoundAtParameters(first, second);
             }
         }, curve.value);
     }

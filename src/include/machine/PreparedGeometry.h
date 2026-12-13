@@ -109,6 +109,11 @@ namespace ngc {
         std::vector<double> parameters;
         std::vector<double> distances;
         double maximumSecondDerivative = 0.0;
+
+        position_t positionAtParameter(double parameter) const;
+        double chordErrorBoundAtParameters(double from, double to) const {
+            return maximumSecondDerivative * (to - from) * (to - from) / 8.0;
+        }
     };
 
     using PreparedCurveValue = std::variant<PreparedLineCurve, PreparedArcCurve,
@@ -142,6 +147,7 @@ namespace ngc {
     };
 
     double curveLength(const PreparedCurve &curve);
+    double splineParameterAtDistance(const PreparedCurve &curve, double distance, CurveEvaluationWorkspace &workspace);
     position_t positionAtDistance(const PreparedCurve &curve, double distance,
                                   CurveEvaluationWorkspace &workspace);
     position_t tangentAtDistance(const PreparedCurve &curve, double distance,

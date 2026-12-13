@@ -145,6 +145,14 @@ Use the jerk-limited stopping time at the candidate speed cap to size the first 
 
 On the same shortened program, three Release runs gave a median 671 ms total planning (32 ms per published horizon), down from 1,002 ms. Median suffix compilation took 62.5 ms across 56 attempts including 33 failures. Short retries increased the number of probes, while the same 40 candidate attempts yielded the same 21 published plans. All 7,778 rows in the timing export matched byte for byte. The tighter-axis regression in `testSpatialSuffixStopProof` exercises the longer retry at unchanged speed.
 
+#### Quintic materialization
+
+For splines, convert the two candidate endpoints from arc length to spline parameters once. During recursive proof, project the polynomial midpoint onto the reference chord to estimate a better split in parameter space. That estimate only partitions the reference interval. Both children must pass the ordered geometry and forward progress checks. If the parameter proof fails, retry the distance proof before refining the execution polynomial. Reuse shared endpoints and a bounded per-piece cache of kinematic states. These changes apply to continuous materialization in all modes.
+
+Three Spatial Release runs on the shortened program measured median materialization of 74.38 ms (previously 215 ms) and median total planning of 517.57 ms (previously 671 ms). Mean window time was 24.62 ms in the median run. The largest observed window across these runs was 32.07 ms. Geometry preparation is separate.
+
+Against `f1b00ff`, all 7,778 timing rows matched byte for byte and all 5,163 activations preserved their timestamps, source identities and order. The verified polynomials differ. The proof accepted longer intervals, reducing execution spans from 15,174 to 13,183. Planned motion remained 174.615290 s. Compare exports separately from performance runs because CSV output contributes to planning time.
+
 #### Rolling cut selection (pending)
 
 - Inspect [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), especially `shouldPlanRollingPrefix`, candidate generation, suffix proof and prefix compilation. [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) drives publication.

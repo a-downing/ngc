@@ -7722,6 +7722,7 @@ G1 F60 X2
                 "cluster preparation should retain 17 owned samples per knot interval");
         requireNear(found->programmedFeed,2.0,
                     "cluster-wide programmed feed must remain unchanged");
+        ngc::CurveEvaluationWorkspace proofWorkspace;
         auto minimumIntervalFeed=std::numeric_limits<double>::infinity();
         for(std::size_t interval=0;interval<intervalCount;++interval) {
             const auto &metadata=found->splineKnotIntervals[interval];
@@ -7734,6 +7735,15 @@ G1 F60 X2
                 "cluster knot metadata should retain its original parameter span");
             require(metadata.curveTo>metadata.curveFrom,
                     "cluster knot interval distances should be strictly ordered");
+            const auto start = ngc::splineParameterAtDistance(*found->curve, metadata.curveFrom, proofWorkspace);
+            const auto end = ngc::splineParameterAtDistance(*found->curve, metadata.curveTo, proofWorkspace);
+            require(start < end && std::abs(start - double(interval)) < 1e-8
+                        && std::abs(end - double(interval + 1)) < 1e-8,
+                    "the geometry proof should recover the original knot interval");
+            const auto chord = spline->positionAtParameter(start) + spline->positionAtParameter(end);
+            const auto mid = spline->positionAtParameter(std::midpoint(start, end));
+            require((mid + mid - chord).length() <= 2 * spline->chordErrorBoundAtParameters(start, end) + 1e-12,
+                    "the native spline bound should cover the midpoint deviation from the chord");
             require(metadata.geometricVelocityLimit>0.0
                         &&!std::isnan(metadata.geometricVelocityLimit),
                     "geometry preparation should attach a reusable static velocity cap to "

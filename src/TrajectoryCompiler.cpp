@@ -732,19 +732,28 @@ namespace ngc {
             return verify(verify, bezierControls(span), scalarControl, 0);
         }
 
+        double positionDot(const position_t &left, const position_t &right) {
+            return left.x*right.x + left.y*right.y + left.z*right.z
+                + left.a*right.a + left.b*right.b + left.c*right.c;
+        }
+
+        enum class CurveProof { Geometry, ForwardDistance, ForwardSplineParameter };
+
         template<std::size_t N, typename PositionAt>
         bool verifiesOrderedCurveTolerance(const std::array<position_t, N> &controls,
                                            const double distance0,const double distance1,
                                            const double tolerance,const PositionAt &positionAt,
                                            const auto &referenceErrorAt,
-                                           const bool requireForwardProgress = false) {
+                                           CurveProof proof = CurveProof::Geometry) {
+            const bool requireForwardProgress = proof != CurveProof::Geometry;
             std::size_t visitedNodes=0;
             constexpr std::size_t MAX_VISITED_NODES=64;
-            const auto verify=[&](const auto &self,const std::array<position_t,N> &curve,
-                                  const double from,const double to,const unsigned depth) -> bool {
-                if(++visitedNodes>MAX_VISITED_NODES) return false;
-                const auto source0=positionAt(from);
-                const auto source1=positionAt(to);
+            const auto verify = [&](const auto &self, const std::array<position_t, N> &curve,
+                                    double from, double to, const position_t &source0,
+                                    const position_t &source1, unsigned depth) -> bool {
+                if (++visitedNodes > MAX_VISITED_NODES) {
+                    return false;
+                }
                 const auto available=tolerance-referenceErrorAt(from,to);
                 const auto geometryVerified =
                     available>=0.0&&std::ranges::all_of(curve,[&](const position_t &control) {
@@ -753,19 +762,13 @@ namespace ngc {
                 auto progressVerified = !requireForwardProgress;
                 if (geometryVerified && requireForwardProgress) {
                     const auto direction = subtract(source1, source0);
-                    const auto directionSquared =
-                        direction.x * direction.x + direction.y * direction.y
-                        + direction.z * direction.z + direction.a * direction.a
-                        + direction.b * direction.b + direction.c * direction.c;
+                    const auto directionSquared = positionDot(direction, direction);
                     const auto toleranceSquared = std::max(1e-24, directionSquared * 1e-12);
                     progressVerified = directionSquared > 1e-24;
                     for (std::size_t control = 1;
                             progressVerified && control < curve.size(); ++control) {
                         const auto delta = subtract(curve[control], curve[control - 1]);
-                        const auto projection =
-                            delta.x * direction.x + delta.y * direction.y
-                            + delta.z * direction.z + delta.a * direction.a
-                            + delta.b * direction.b + delta.c * direction.c;
+                        const auto projection = positionDot(delta, direction);
                         progressVerified = projection >= -toleranceSquared;
                     }
                 }
@@ -774,11 +777,24 @@ namespace ngc {
                 }
                 if(depth>=20) return false;
                 const auto [left,right]=splitBezier(curve);
-                const auto middle=std::midpoint(from,to);
-                return self(self,left,from,middle,depth+1)
-                    &&self(self,right,middle,to,depth+1);
+                auto middle = std::midpoint(from, to);
+                auto midpoint = positionAt(middle);
+                if (proof == CurveProof::ForwardSplineParameter) {
+                    // Match the polynomial midpoint to the reference chord.
+                    // This chooses a partition only; both halves still need proof.
+                    const auto direction = subtract(source1, source0);
+                    const auto error = positionDot(subtract(left.back(), midpoint), direction);
+                    const auto edge = error < 0 ? subtract(midpoint, source0) : subtract(source1, midpoint);
+                    const auto slope = positionDot(edge, direction);
+                    if (slope > 0 && std::abs(error) < slope) {
+                        middle = std::lerp(from, to, 0.5 + 0.5 * (error / slope));
+                        midpoint = positionAt(middle);
+                    }
+                }
+                return self(self, left, from, middle, source0, midpoint, depth + 1)
+                    && self(self, right, middle, to, midpoint, source1, depth + 1);
             };
-            return verify(verify,controls,distance0,distance1,0);
+            return verify(verify, controls, distance0, distance1, positionAt(distance0), positionAt(distance1), 0);
         }
 
         template<typename PositionAt>
@@ -1279,11 +1295,6 @@ namespace ngc {
                                   requestedVelocity,acceleration,jerk);
         }
 
-        double positionDot(const position_t &left, const position_t &right) {
-            return left.x*right.x + left.y*right.y + left.z*right.z
-                + left.a*right.a + left.b*right.b + left.c*right.c;
-        }
-
         struct GeometryActivation {
             std::size_t input=0;
             double distance=0.0;
@@ -1311,7 +1322,7 @@ namespace ngc {
             std::function<position_t(double)> infiniteJerkCurvatureAt;
             std::function<position_t(double)> curvatureDerivativeAt;
             std::function<position_t(double)> positionAt;
-            std::function<double(double,double)> chordErrorBound;
+            const PreparedCurve *curve;
         };
 
         path_tempo::Vector<6> pathTempoVector(const position_t &value) {
@@ -2028,10 +2039,7 @@ namespace ngc {
                         return positionAtDistance(*curve,
                             from+std::clamp(distance,0.0,length),*workspace);
                     },
-                    .chordErrorBound=[curve,workspace,from,length](const double a,const double b) {
-                        return chordErrorBound(*curve,from+std::clamp(a,0.0,length),
-                            from+std::clamp(b,0.0,length),*workspace);
-                    },
+                    .curve = curve.get(),
                 });
                 return {};
             };
@@ -2404,10 +2412,54 @@ namespace ngc {
 
                     return {};
                 };
+                struct QuinticCandidate {
+                    bool accepted = false;
+                    bool constraintsVerified = false;
+                    bool geometryEvaluated = false;
+                    bool geometryVerified = false;
+                    bool progressVerified = false;
+                    double maximumRatio = 0.0;
+                    double maximumCorrectionRatio = 0.0;
+                    double acceptanceRatio = 0.0;
+                    double accelerationExcursionRatio = 0.0;
+                    bool subServoJerkAccepted = false;
+                    ContinuousPolynomialConstraintKind constraint =
+                        ContinuousPolynomialConstraintKind::PathAcceleration;
+                    std::size_t axis = std::numeric_limits<std::size_t>::max();
+                };
+                struct AdaptiveLeaf {
+                    double from = 0.0;
+                    double to = 0.0;
+                    bool accepted = false;
+                    QuinticCandidate candidate;
+                    LocalQuinticBezier quintic;
+                };
+                std::vector<AdaptiveLeaf> leaves;
+                quintic.shadowSpans.reserve(pieces.size());
+                // Adjacent leaves, split trials and final emission share exact
+                // boundary states. Keep only a bounded set for the current piece.
+                std::array<std::pair<TimeBoundary, KinematicPathState>, 8> endpoints;
                 for (std::size_t pieceIndex = 0; pieceIndex < pieces.size(); ++pieceIndex) {
                     const auto &piece = pieces[pieceIndex];
                     const auto &boundaries = pieceTiming[pieceIndex];
                     const auto pieceDuration = boundaries.back().time;
+                    leaves.clear();
+                    std::size_t endpointCount = 0;
+                    const auto endpoint = [&](const TimeBoundary &state) {
+                        for (std::size_t i = 0; i < endpointCount; ++i) {
+                            const auto &[key, value] = endpoints[i];
+                            if (key.distance == state.distance && key.velocity == state.velocity
+                                    && key.acceleration == state.acceleration) {
+                                return value;
+                            }
+                        }
+                        const auto value = kinematicAt(pieceIndex, state);
+                        if (endpointCount < endpoints.size()) {
+                            endpoints[endpointCount++] = {state, value};
+                        }
+                        return value;
+                    };
+
                     const auto stateAtTime = [&](const double requested) {
                         if (requested <= 0.0) {
                             return boundaries.front();
@@ -2430,50 +2482,49 @@ namespace ngc {
                         return result;
                     };
                     const auto firstShadowSpan = quintic.shadowSpans.size();
-                    struct QuinticCandidate {
-                        bool accepted = false;
-                        bool constraintsVerified = false;
-                        bool geometryEvaluated = false;
-                        bool geometryVerified = false;
-                        bool progressVerified = false;
-                        double maximumRatio = 0.0;
-                        double maximumCorrectionRatio = 0.0;
-                        double acceptanceRatio = 0.0;
-                        double accelerationExcursionRatio = 0.0;
-                        bool subServoJerkAccepted = false;
-                        ContinuousPolynomialConstraintKind constraint =
-                            ContinuousPolynomialConstraintKind::PathAcceleration;
-                        std::size_t axis = std::numeric_limits<std::size_t>::max();
-                    };
                     const auto pathVelocityLimit =
                         std::min(piece.programmedVelocity, piece.staticVelocityLimit);
                     const auto proveGeometry = [&](QuinticCandidate &candidate,
                                                    const LocalQuinticBezier &candidateQuintic,
                                                    const TimeBoundary &from,
                                                    const TimeBoundary &to) {
-                        if (quintic.geometryProofs >= maximumQuinticProofs) {
-                            quintic.resourceExhausted = true;
-                            return;
-                        }
                         const auto localFrom =
                             std::clamp(from.distance, 0.0, piece.length);
                         const auto localTo =
                             std::clamp(to.distance, 0.0, piece.length);
                         const auto absoluteControls =
                             absoluteBezierControls(candidateQuintic);
-                        ++quintic.geometryProofs;
-                        const auto geometryAndProgressVerified =
-                            verifiesOrderedCurveTolerance(
-                                absoluteControls, localFrom, localTo,
-                                m_limits.arcChordTolerance,
-                                piece.positionAt, piece.chordErrorBound, true);
+                        // An ordered chord proof only needs a monotone partition
+                        // of the same source interval. Invert length at its ends
+                        // once and subdivide splines in their native parameter.
+                        const auto &curve = *piece.curve;
+                        const auto *spline = std::get_if<PreparedSplineCurve>(&curve.value);
+                        const auto verify = [&](CurveProof proof) {
+                            if (quintic.geometryProofs >= maximumQuinticProofs) {
+                                quintic.resourceExhausted = true;
+                                return false;
+                            }
+                            ++quintic.geometryProofs;
+                            if (proof == CurveProof::ForwardSplineParameter) {
+                                const auto start = splineParameterAtDistance(curve, piece.curveFrom + localFrom, *workspace);
+                                const auto end = splineParameterAtDistance(curve, piece.curveFrom + localTo, *workspace);
+                                if (!(start < end)) {
+                                    return false;
+                                }
+                                return verifiesOrderedCurveTolerance(absoluteControls, start, end, m_limits.arcChordTolerance,
+                                    [&](double t) { return spline->positionAtParameter(t); },
+                                    [&](double a, double b) { return spline->chordErrorBoundAtParameters(a, b); }, proof);
+                            }
+                            return verifiesOrderedCurveTolerance(absoluteControls, localFrom, localTo,
+                                m_limits.arcChordTolerance, piece.positionAt, [&](double a, double b) {
+                                    return chordErrorBound(curve, piece.curveFrom + a, piece.curveFrom + b, *workspace);
+                                }, proof);
+                        };
+                        const auto geometryAndProgressVerified = (spline && verify(CurveProof::ForwardSplineParameter))
+                            || verify(CurveProof::ForwardDistance);
                         auto geometryVerified = geometryAndProgressVerified;
                         if (!geometryAndProgressVerified) {
-                            ++quintic.geometryProofs;
-                            geometryVerified = verifiesOrderedCurveTolerance(
-                                absoluteControls, localFrom, localTo,
-                                m_limits.arcChordTolerance,
-                                piece.positionAt, piece.chordErrorBound);
+                            geometryVerified = verify(CurveProof::Geometry);
                             if (geometryVerified) {
                                 ++quintic.forwardProgressFailures;
                             }
@@ -2500,7 +2551,7 @@ namespace ngc {
                             return candidate;
                         }
                         const auto candidateQuintic = localQuinticBezier(
-                            kinematicAt(pieceIndex, from), kinematicAt(pieceIndex, to), duration);
+                            endpoint(from), endpoint(to), duration);
                         if (retainedQuintic) {
                             *retainedQuintic = candidateQuintic;
                         }
@@ -2599,14 +2650,6 @@ namespace ngc {
                         quintic.worstInitialAxis = initial.axis;
                     }
 
-                    struct AdaptiveLeaf {
-                        double from = 0.0;
-                        double to = 0.0;
-                        bool accepted = false;
-                        QuinticCandidate candidate;
-                        LocalQuinticBezier quintic;
-                    };
-                    std::vector<AdaptiveLeaf> leaves;
                     const auto refine = [&](const auto &self, const double u0,
                                             const double u1, const unsigned depth,
                                             const QuinticCandidate *retainedCandidate,
@@ -2643,14 +2686,14 @@ namespace ngc {
                         // of every jerk limit. This is specific to the local quintic;
                         // the cubic-chain duration guard has a different error model.
                         constexpr auto MAXIMUM_QUINTIC_ROUNDING_RATIO = 0.01;
-                        const auto kinematicFrom = kinematicAt(pieceIndex, from);
-                        const auto kinematicTo = kinematicAt(pieceIndex, to);
+                        const auto kinematicFrom = endpoint(from);
+                        const auto kinematicTo = endpoint(to);
                         const auto stableSplit = [&](const double candidateSplit) {
                             if (candidateSplit <= u0 || candidateSplit >= u1) {
                                 return false;
                             }
                             const auto middle =
-                                kinematicAt(pieceIndex, stateAt(candidateSplit));
+                                endpoint(stateAt(candidateSplit));
                             const auto leftDuration =
                                 totalDuration * (candidateSplit - u0);
                             const auto rightDuration =
@@ -2903,9 +2946,9 @@ namespace ngc {
                         const auto from = stateAt(leaf.from);
                         const auto to = stateAt(leaf.to);
                         const auto kinematicFrom =
-                            kinematicAt(pieceIndex, from);
+                            endpoint(from);
                         const auto kinematicTo =
-                            kinematicAt(pieceIndex, to);
+                            endpoint(to);
                         const auto coefficients =
                             quinticPowerCoefficients(
                                 leaf.quintic.controls);
