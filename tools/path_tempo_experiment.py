@@ -1,4 +1,5 @@
 """Standalone Windows Release experiment. Run after building the PathTempo example.
+--projected compares selective spatial timing with coupled corrections on spline fixtures (NumPy/SciPy).
 Generates and compiles a private instrumented copy. No change to the library.
 Build path_tempo_tests and path_tempo_continuous_path_example first.
 Run with python tools/path_tempo_experiment.py. Requires clang++ and the
@@ -52,10 +53,11 @@ from statistics import median
 # --spatial compares the one-sweep group reference with a 2x2 experiment
 # without local refinement. Independently enable the global spatial seed
 # and the two-phase fallback. Mode 19 replays mode 18 without pruning.
+projected = "--projected" in sys.argv
 active = "--active" in sys.argv
 mesh = active or "--mesh" in sys.argv
 optimality = "--optimality" in sys.argv
-selective = mesh or optimality or "--selective" in sys.argv
+selective = projected or mesh or optimality or "--selective" in sys.argv
 midpoint_jerk = selective or "--midpoint-jerk" in sys.argv
 feasibility = midpoint_jerk or "--feasibility" in sys.argv
 timing = feasibility or "--timing" in sys.argv
@@ -66,7 +68,7 @@ root = Path(__file__).resolve().parents[1]
 pt = root / "path_tempo"
 build = root / "build" / "path_tempo"
 work = build / next(name for enabled, name in (
-    (active, "active"), (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
+    (projected, "projected"), (active, "active"), (mesh, "mesh"), (optimality, "optimality"), (timing, "timing"),
     (duration_mode, "duration"), (spatial, "spatial"), (True, "experiment")
 ) if enabled)
 work.mkdir(exist_ok=True)
@@ -356,6 +358,7 @@ source = source.replace(marker, r"""
                             }
                         }
                     }
+""" + ('#include "ProjectedTiming.inc"\n' if projected else '') + r"""
                     if (coupledCheckFailure) {
                         return std::unexpected(*coupledCheckFailure);
                     }
@@ -466,7 +469,10 @@ if duration_mode:
     assert source.count(mark) == 1
     source = source.replace(mark, r'std::printf("repair %zu\n", failed.size()); ' + mark)
 
-if mesh:
+if projected:
+    from projected_limits import instrument
+    source = instrument(source)
+elif mesh:
     from adaptive_mesh import add_coarse_grid, spline_cases
     source = add_coarse_grid(source, folder / "Planner.h")
     if active:
@@ -523,6 +529,8 @@ if optimality:
                     pt / "src/Planner.cpp", "main.cpp", *objects,
                     build / "third_party/ruckig/ruckig.lib", "-o", original], cwd=work, check=True)
     test_modes = (41, 43, 45) if active else (39, 41) if mesh else (39,)
+elif projected:
+    benchmark_modes = test_modes = (39,)
 elif active:
     benchmark_modes = (41, 43, 45)
     test_modes = benchmark_modes
@@ -567,9 +575,16 @@ else:
 for test_mode in test_modes:
     subprocess.run([test], cwd=work, env=dict(os.environ, PROBE_MODE=str(test_mode)), check=True)
 
-def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None, single=False):
+if projected:
+    subprocess.run([test], cwd=work, env=dict(os.environ, PROBE_MODE="39", PROJECT_LIMITS="1"), check=True)
+
+
+def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=None, single=False, project=False):
     a, j, scale = case
     env = dict(os.environ, PROBE_MODE=str(mode))
+    env.pop("PROJECT_LIMITS", None)
+    if project:
+        env["PROJECT_LIMITS"] = "1"
     env.pop("PIECE_TRACE", None)
     if profile:
         env["PIECE_TRACE"] = "1"
@@ -649,6 +664,11 @@ def check_cubics(data, limits, vmax=float("inf"), zero=False):
         assert abs(fsum(distances) - pos) < 1e-9
     return ends, fsum(times), peak
 
+
+if projected:
+    from projected_limits import benchmark
+    benchmark(run, check_cubics, work)
+    sys.exit(0)
 
 if optimality:
     from straight_line_optimality import benchmark
