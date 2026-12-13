@@ -21,13 +21,13 @@ def line_time(length, endpoints):
     return duration+cruise/V
 
 
-def benchmark(run, check, work, path):
+def benchmark(run, check, work, path, solver):
     case = (A, J, 1)
     line = work / "line.txt"
     for count in (16, 256):
         write_line(line, 1., count, False)
         for endpoints in [(0., 1.), (1., 0.), (.5, 1.5), (1.5, .5), (V, V)]:
-            result = run(39, case, path=line, endpoints=endpoints)
+            result = run(solver, case, path=line, endpoints=endpoints)
             ends, duration, _ = check(result[5], case, V, endpoints=endpoints)
             assert abs(ends[str(count)]-1.) < 1e-8
             error = duration-line_time(1., endpoints)
@@ -39,7 +39,7 @@ def benchmark(run, check, work, path):
         assert abs(ramp_speed(speed*t/2)-speed) < 1e-12
     curves = path.read_text().split("end_geometry")[0].split("curve_interval ")[1:]
     for scale in (0.5, 1., 1.5):
-        compare_windows(run, check, work, path, curves, scale)
+        compare_windows(run, check, work, path, curves, scale, solver)
 
 
 def ramp_speed(distance):
@@ -102,10 +102,10 @@ def split_lines(curves, scale, horizon=5.):
     return pieces, cuts, times+[elapsed]
 
 
-def compare_windows(run, check, work, path, source, scale):
+def compare_windows(run, check, work, path, source, scale, solver):
     case = (A, J, scale)
     curves, cuts, nominal = split_lines(source, scale)
-    whole = run(39, case, path=path)
+    whole = run(solver, case, path=path)
     # Offline only. A changed cut invalidates both adjacent plans. Account
     # for all native planning work, including rejected and superseded probes.
     costs = Counter()
@@ -121,7 +121,7 @@ def compare_windows(run, check, work, path, source, scale):
         window.write_text(f"ngc_g64_geometry 1\nunits inch\ncurve_count {end-start}\n" +
                           "".join("curve_interval "+c for c in curves[start:end])+"end_geometry\n")
         try:
-            result = run(39, case, path=window, endpoints=(v,w), single=True)
+            result = run(solver, case, path=window, endpoints=(v,w), single=True)
         except RuntimeError as error:
             message = str(error)
             timing = re.search(r"planning failed after ([0-9.]+) s", message)

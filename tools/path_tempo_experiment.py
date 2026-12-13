@@ -74,7 +74,14 @@ work = build / next(name for enabled, name in (
     (duration_mode, "duration"), (spatial, "spatial"), (True, "experiment")
 ) if enabled)
 work.mkdir(exist_ok=True)
-source = (pt / "src/Planner.cpp").read_text()
+# These textual transformations target the pre-integration planner. Keep
+# their reference independent of subsequent library implementations.
+def reference_file(name):
+    revision = "253c04668d3e49d15ab33369c47fd269a473ce6e"
+    return subprocess.check_output(["git", "show", f"{revision}:{name}"], cwd=pt, text=True, encoding="utf-8")
+
+
+source = reference_file("src/Planner.cpp")
 example = (pt / "examples/continuous_path.cpp").read_text()
 
 probe = r"""
@@ -337,13 +344,13 @@ assert source.count("mode >= 3 ? 3") == 2
 assert "mode >= 3 ? 2 : maximumSweeps" in source
 assert "mode >= 3 ? 2 : candidates.size()" in source
 assert "trajectory.txt" in example
-# Only the experiment can construct a sliced ScalarTransition.
+# The library grants PathPlanner access to construct sliced transitions.
 folder = work / "private" / "path_tempo"
 folder.mkdir(exist_ok=True, parents=True)
 header = (pt / "include/path_tempo/Planner.h").read_text()
 friend = "friend class ScalarTransitionPlanner;"
 assert header.count(friend) == 1
-(folder / "Planner.h").write_text(header.replace(friend, friend + " friend class PathPlanner;"))
+(folder / "Planner.h").write_text(header)
 
 marker = "                const auto transitionDuration ="
 assert source.count(marker) == 1
@@ -512,6 +519,20 @@ if moving:
 
 (work / "probe.cpp").write_text(source.replace("namespace path_tempo {",probe+"\nnamespace path_tempo {",1))
 if moving:
+    # The second executable links the actual library. Only the example's
+    # input and reporting are instrumented for the window replay.
+    marker = '    std::println("trajectory duration:'
+    example = example.replace(marker, r'''
+    if (options->mode == Mode::Spatial) {
+        const auto &d = planned->diagnostics;
+        const bool fallback = d.spatialOutcome == path_tempo::SpatialOutcome::ProposalFailed ||
+                              d.spatialOutcome == path_tempo::SpatialOutcome::UnsupportedBoundary;
+        std::println("spatial {} {} 0 0", fallback ? "fallback" : "solved", d.spatialIterations);
+        if (d.groupedFloor) {
+            std::println("grouped floor");
+        }
+    }
+''' + marker)
     for field in ("beginning", "ending"):
         mark = f".{field} = {{}},"
         assert example.count(mark) == 1
@@ -541,14 +562,16 @@ def link(name, *args):
 link(exe, "main.cpp", *objects)
 test = work / "test.exe"
 version = (pt / "CMakeLists.txt").read_text().split("project(PathTempo VERSION ")[1].split()[0]
-link(test, f'-DPATH_TEMPO_EXPECTED_VERSION="{version}"', pt / "test/test.cpp", build / "PathTempo.lib")
+(work / "reference_tests.cpp").write_text(reference_file("test/test.cpp"), encoding="utf-8")
+link(test, f'-DPATH_TEMPO_EXPECTED_VERSION="{version}"', "reference_tests.cpp", build / "PathTempo.lib")
 # The first benchmark mode is the reference for independent cubic checks.
 # Each replay disables pruning for the corresponding model.
 if optimality:
     # Same example, compiler and flags, with the unmodified planner for both controls.
     original = work / "original.exe"
+    (work / "reference.cpp").write_text(reference_file("src/Planner.cpp"))
     subprocess.run([flags[0], "-I" + str(pt / "include"), *flags[1:], "-fuse-ld=lld-link",
-                    pt / "src/Planner.cpp", "main.cpp", *objects,
+                    "reference.cpp", "main.cpp", *objects,
                     build / "third_party/ruckig/ruckig.lib", "-o", original], cwd=work, check=True)
     test_modes = (41, 43, 45) if active else (39, 41) if mesh else (39,)
 elif projected or moving:
@@ -618,8 +641,9 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
         env["EXTEND_PASSES"] = "1"
     if trace:
         env["TRACE_PASSES"] = "1"
+    library = moving and mode == "library"
     stock = optimality and mode == 0
-    result = subprocess.run([original if stock else exe, "-m", "zero" if zero else "optimized", "-u", "inch",
+    result = subprocess.run([original if stock else public if library else exe, "-m", "spatial" if library else "zero" if zero else "optimized", "-u", "inch",
                              "-a", str(a), "-j", str(j), "-v", str(scale),
                              path or pt / "examples/data/continuous_path.txt"],
                             env=env, cwd=work, text=True, capture_output=True)
@@ -627,7 +651,7 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
         (work / f"passes-{mode}.txt").write_text(result.stdout)
     if result.returncode:
         raise RuntimeError(result.stderr)
-    calls, rejected, errors, groups, wins = (0,) * 5 if stock else map(int, result.stderr.split())
+    calls, rejected, errors, groups, wins = (0,) * 5 if stock or library else map(int, result.stderr.split())
     lines = result.stdout.splitlines()
     duration = float(lines[-4].split()[-2])
     if profile:
@@ -640,7 +664,7 @@ def run(mode, case, extend=False, trace=False, zero=False, path=None, profile=No
     accepted = [line for line in lines if line.startswith("mesh ")]
     if mode == 42:
         print("Timing grid", accepted[-1].removeprefix("mesh ") if accepted else "full")
-    if not single and not accepted and (mode == 16 or mode >= 18) and (
+    if not single and not accepted and (library or mode == 16 or mode >= 18) and (
             not seed_time or any(line.startswith("spatial fallback") for line in lines)):
         raise RuntimeError("Spatial solver did not produce a proposal")
     steps = sum(int(line.split()[2]) for line in lines if line.startswith("spatial solved "))
@@ -695,7 +719,12 @@ def check_cubics(data, limits, vmax=float("inf"), zero=False, endpoints=(0., 0.)
 
 if moving:
     from moving_windows import benchmark
-    benchmark(run, check_cubics, work, pt / "examples/data/continuous_path.txt")
+    public = work / "library.exe"
+    compile_probe("-fuse-ld=lld-link", "main.cpp", *objects, build / "PathTempo.lib",
+                  build / "third_party/ruckig/ruckig.lib", "-o", public)
+    for solver in (39, "library"):
+        print(f"Moving window benchmark {solver}")
+        benchmark(run, check_cubics, work, pt / "examples/data/continuous_path.txt", solver)
     sys.exit(0)
 
 if projected:
