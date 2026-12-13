@@ -153,6 +153,20 @@ Three Spatial Release runs on the shortened program measured median materializat
 
 Against `f1b00ff`, all 7,778 timing rows matched byte for byte and all 5,163 activations preserved their timestamps, source identities and order. The verified polynomials differ. The proof accepted longer intervals, reducing execution spans from 15,174 to 13,183. Planned motion remained 174.615290 s. Compare exports separately from performance runs because CSV output contributes to planning time.
 
+#### Spatial solver speedup
+
+Coupled proposals stop after five barrier reductions or 20 iterations. Straight paths retain 20 iterations. Group refinement uses one forward sweep per width with at least half overlap and reserves 20% acceleration and jerk for coupled trials. Exact checks remain unchanged. Validated trailing axes with all three derivatives zero are omitted from station arithmetic.
+
+Three Release runs on the shortened program produced these medians. Feed changes scaled F words in simulation copies.
+
+| Feed | Planning | Average window | Motion before | Motion after |
+| --- | ---: | ---: | ---: | ---: |
+| 50% | 406 ms | 9.01 ms | 257.050 s | 256.969 s |
+| 100% | 390 ms | 18.56 ms | 174.615 s | 173.575 s |
+| 150% | 377 ms | 28.97 ms | 164.318 s | 163.401 s |
+
+At 100% PathTempo fell from 293 to 169 ms. All five suites passed. Standalone whole-path durations were 245.068, 160.352 and 149.569 s respectively, up at most 0.30% against the prior solver. No full-path optimality gap is established.
+
 #### Rolling cut selection (pending)
 
 - Inspect [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), especially `shouldPlanRollingPrefix`, candidate generation, suffix proof and prefix compilation. [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) drives publication.
