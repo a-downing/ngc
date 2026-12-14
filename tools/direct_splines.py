@@ -72,7 +72,7 @@ def interior(s, ids, length):
     return np.clip(s.real, edges[ids,None]+1e-10, edges[ids+1,None]-1e-10) + (s-s.real)
 
 
-def optimize(data, evaluate, end=(0., 0.)):
+def optimize(data, evaluate, end=(0., 0.), *, fixed=()):
     ids, length, speed, acc, jerk, h, v, a = data
     n = len(h)
     scale = np.maximum(h, A/J)
@@ -81,6 +81,11 @@ def optimize(data, evaluate, end=(0., 0.)):
     bounds = [(1e-8/t, None) for t in scale]
     bounds += [(0, cap) for cap in np.minimum(speed[1:], speed[:-1])]
     bounds += [(-cap/A, cap/A) for cap in np.minimum(acc[1:], acc[:-1])]
+
+    for piece in fixed:
+        phase = starts[piece]
+        for index in (n + phase - 1, 2*n + phase - 2):
+            bounds[index] = (x[index], x[index])
 
     def unpack(z):
         one = np.ones_like(z[:1])

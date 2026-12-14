@@ -7,7 +7,8 @@ import numpy as np
 from scipy.sparse import eye
 
 from trajectory_bound import adaptive_bound, bound, geometric_cuts
-from program_benchmark import compare, cruise_time, initial_velocity, rest_time
+from blend_probe import disjoint, probe, regions_for
+from program_benchmark import compare, cruise_phases, cruise_time, initial_velocity, rest_time
 from straight_line_optimality import A, J, V, PROFILES, minimum_time
 
 
@@ -44,6 +45,40 @@ class BenchmarkTests(unittest.TestCase):
         self.assertAlmostEqual(cruise_time(line), 0.56)
         line.update(length=0.01)
         self.assertIsNone(cruise_time(line))
+
+    def test_cruise_seed(self):
+        line = piece(0, 2., 0.)
+        line.update(velocity_limit=V, acceleration_limit=A, jerk_limit=J,
+                    entry_velocity=0.6, entry_acceleration=-2.,
+                    exit_velocity=0.9, exit_acceleration=3.)
+        distance = 0.
+        phases = cruise_phases(line)
+        self.assertEqual(phases[0][1:], (0.6, -2.))
+        for (dt, v, a), (_, w, b) in zip(phases, phases[1:] + [(0., 0.9, 3.)]):
+            self.assertAlmostEqual(w, v + dt*(a+b)/2)
+            distance += dt*(v + dt*(2*a+b)/6)
+        self.assertAlmostEqual(distance, line["length"])
+
+    def test_regions(self):
+        pieces = [dict(plan=1, prepared_piece=i, prepared_kind=kind) for i, kind in
+                  enumerate(["retained_arc", "junction_blend", "retained_line",
+                             "junction_blend", "retained_arc"])]
+        self.assertEqual([i for i, _ in regions_for(pieces)], [0, 2])
+        pieces[-1]["plan"] = 2
+        self.assertEqual([i for i, _ in regions_for(pieces)], [0])
+        rows = [dict(start=i, stop=i+3, spatial=10., free_coupled=t)
+                for i, t in [(2, 5.), (0, 7.), (3, 7.), (6, 11.)]]
+        self.assertEqual([r["start"] for r in disjoint(rows)], [0, 3])
+
+    def test_fixed_handoffs(self):
+        stations = np.zeros((5, 2, 6))
+        stations[:, 0, 0] = 1.
+        straight = piece(0, 0.1, 0.1)
+        straight.update(entry_velocity=1., exit_velocity=1., programmed_velocity_limit=1.,
+                        velocity_limit=V, acceleration_limit=A, jerk_limit=J,
+                        stations=stations, third=np.zeros((5, 6)))
+        _, duration, _ = probe([straight]*3, phases=2, fixed=(1, 2))
+        self.assertAlmostEqual(duration, 0.3)
 
     def test_acceleration_envelope(self):
         args = [1.], [V], [A], [J], 1

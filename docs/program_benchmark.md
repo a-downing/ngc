@@ -158,3 +158,42 @@ frozen, 22.729452 s varying and 22.633643 s coupled. A separate two-phase
 comparison on 494 matched blends saved 0.226903 s from frozen to varying,
 close to the 0.230297 s in the main experiment. These fixed-boundary tests
 exclude changes to adjacent motion and cannot establish whole-program savings.
+
+## Joint optimization with neighboring motion
+
+Run `python -B tools/program_benchmark.py program.ngc --probe-regions regions.csv`
+with a new output filename. Each candidate includes one junction blend and
+the retained line or arc on each side, all in the same whole-chain plan.
+The CSV uses half-open timing piece indices across the whole run. Outer
+velocity and acceleration stay fixed. The fixed variants also hold the
+blend's entry and exit states at Spatial's values. The free variants
+optimize both states. All modes use two phases per timing piece, except
+that cruising lines start with analytical ramp and cruise phases. The
+optimizer may change their durations and states. The same fixture limits
+and sampled validation caveats apply as for the blend-only probe.
+
+On the shortened adaptive pockets program, 496 of 506 blends had two
+retained neighbors. Of these, 382 solved in all five modes. Taking the
+earliest finishing available region repeatedly gave 265 nonoverlapping
+comparisons chosen independently of the duration gains.
+
+| Internal states and limits | Matched duration (s) | Savings if slower candidates are skipped (s) |
+| --- | ---: | ---: |
+| Spatial | 35.376155 | 0 |
+| Fixed, frozen | 35.534422 | 0.017256 |
+| Free, frozen | 35.145743 | 0.290226 |
+| Fixed, coupled | 35.321996 | 0.198778 |
+| Free, coupled | 34.757304 | 0.677948 |
+| Free, varying | 34.767632 | 0.667619 |
+
+Free states beat fixed states in 261 of 265 coupled comparisons, reducing
+the matched total by 0.564692 s. With free states, varying the geometric
+speed cap came within 0.010328 s of the coupled result. This comparison
+excludes every region where any solver failed. The two-phase model can
+also be slower than Spatial.
+
+A separate weighted interval scheduling pass maximizes the total positive
+gain for each mode over its own successful regions. Free coupled solved
+469 of 496 and selected 286 disjoint candidates saving 0.940587 s relative
+to Spatial. Do not add those savings to the matched or blend-only totals.
+The candidates still require production compilation and verification.

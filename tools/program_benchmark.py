@@ -93,11 +93,11 @@ def profile(pieces):
             for k, group in groupby(pieces, key)]
 
 
-def cruise_time(piece):
-    """Exact fixed-boundary time when the fastest ramps leave room to cruise."""
+def cruise_phases(piece):
+    """Return (time, initial speed, initial acceleration) for a cruising line."""
     cap, acc, jerk = (float(piece[k + "_limit"]) for k in ("velocity", "acceleration", "jerk"))
     distance = float(piece["length"])
-    elapsed = 0.
+    ramps = [[], []]
     for end, sign in (("entry", 1), ("exit", -1)):
         v = float(piece[end + "_velocity"])
         a = sign * float(piece[end + "_acceleration"])
@@ -109,11 +109,24 @@ def cruise_time(piece):
             return None
         hold = max(0., (budget - acc**2)/(jerk*acc))
         for dt, j in (((peak-a)/jerk, jerk), (hold, 0.), (peak/jerk, -jerk)):
+            if dt <= 0:
+                continue
+            if sign > 0:
+                ramps[0].append((dt, v, a))
             distance -= dt*(v + dt*(a/2 + j*dt/6))
             v += dt*(a + j*dt/2)
             a += dt*j
-            elapsed += dt
-    return elapsed + distance/cap if distance >= 0 else None
+            if sign < 0:
+                ramps[1].append((dt, v, -a))
+    if distance < 0:
+        return None
+    cruise = [(distance/cap, cap, 0.)] if distance else []
+    return ramps[0] + cruise + ramps[1][::-1]
+
+
+def cruise_time(piece):
+    phases = cruise_phases(piece)
+    return sum(h for h, _, _ in phases) if phases else None
 
 
 def diagnose(chain, length, feed, acc, jerk, geometry, axes, gap):
@@ -249,6 +262,8 @@ def main():
     grid.add_argument("--probe-line", type=int, help="optimize junction blends on this source line")
     grid.add_argument("--probe-blends", type=Path, metavar="CSV",
                       help="compare all junction blends and write a new results file")
+    grid.add_argument("--probe-regions", type=Path, metavar="CSV",
+                      help="optimize blends with adjacent retained lines and arcs")
     args = parser.parse_args()
     if not 1 <= args.divisions <= 1024:
         parser.error("divisions must be between 1 and 1024")
@@ -259,10 +274,11 @@ def main():
         for name in ("machine.toml", "tool_table.txt"):
             shutil.copy(name, work)
         shutil.copytree("autoload", work / "autoload")
-        if args.probe_line is not None or args.probe_blends:
+        if args.probe_line is not None or args.probe_blends or args.probe_regions:
             from blend_probe import report
             whole = run(exe, program, work, "spatial", divisions=64)
-            report(*whole, args.probe_line, args.probe_blends)
+            report(*whole, args.probe_line, args.probe_blends or args.probe_regions,
+                   regions=bool(args.probe_regions))
             return
         rolling = run(exe, program, work, args.mode)
         samples = ADAPTIVE_DIVISIONS if args.adaptive else args.divisions

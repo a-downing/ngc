@@ -8,11 +8,13 @@
 
 **Offline investigation.** The [whole-program benchmark](program_benchmark.md)
 found only 0.230 s of additional savings from varying speed caps on 499
-matched junction blends with fixed boundary states. Next, optimize each
-blend together with neighboring retained primitive sections. Hold the
-outer states fixed and let the internal velocities and accelerations vary.
-Avoid counting overlapping regions twice. Validate any candidate through
-NGC before considering a production change.
+matched junction blends with fixed boundary states. The [joint experiment](program_benchmark.md#joint-optimization-with-neighboring-motion)
+then found that freeing blend entry and exit states improved 261 of 265
+matched, disjoint coupled solves. With free states, varying the speed caps
+came within 0.011 s of the coupled result across those regions. Next, test
+local boundary updates with frozen and varying caps under production
+compilation and verification. Track solve time, failures and trajectory
+duration.
 
 Read the repository instructions and [C++ style guide](cpp_style.md) before editing. The [experiment notebook](path_tempo_experiment.md) has the longer derivations and historical comparisons. This handoff covers the later work and the proposed integration sequence.
 
