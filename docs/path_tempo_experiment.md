@@ -1,5 +1,10 @@
 # Coordinated trajectory timing in PathTempo
 
+For current NGC comparisons, see the [Spatial handoff](spatial_planner_integration.md)
+and [whole-program timing benchmark](program_benchmark.md). The earlier
+four-spline lower bounds used the planner's piecewise limits. Their small
+gaps do not establish optimality on a complete G-code program.
+
 On a 7,759-piece path at normal feed, optimizing overlapping groups of pieces
 cut planning time from **395 to 293 ms** and planned motion from **164.45 to
 161.78 s**. Keeping the full local search before the group pass shortened

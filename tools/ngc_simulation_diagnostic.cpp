@@ -409,6 +409,7 @@ namespace {
     class TimeLawDistributionExporter {
         std::filesystem::path m_prefix;
         std::ofstream m_pieces;
+        std::ofstream m_geometry;
         std::size_t m_plan = 0;
         std::size_t m_pieceCount = 0;
 
@@ -417,8 +418,13 @@ namespace {
         }
 
     public:
-        explicit TimeLawDistributionExporter(std::filesystem::path prefix)
+        TimeLawDistributionExporter(std::filesystem::path prefix, bool geometry)
             : m_prefix(std::move(prefix)), m_pieces(path("_pieces.csv")) {
+            if (geometry) {
+                m_geometry.open(path("_geometry.txt"));
+                m_geometry << std::setprecision(std::numeric_limits<double>::max_digits10);
+            }
+
             m_pieces << std::setprecision(
                 std::numeric_limits<double>::max_digits10);
             m_pieces << "plan,timing_piece,input,prepared_piece,prepared_kind,knot_interval,"
@@ -429,11 +435,20 @@ namespace {
         }
 
         bool good() const {
-            return static_cast<bool>(m_pieces);
+            return m_pieces && m_geometry;
         }
 
         void observe(const ngc::ContinuousTrajectoryPlan &plan,
                      const std::span<const ngc::TrajectoryPlannerInput> inputs) {
+            for (const auto &station : plan.timingGeometry) {
+                for (const auto *vector : {&station.tangent, &station.curvature, &station.thirdDerivative}) {
+                    for (std::size_t axis = 0; axis < 6; ++axis) {
+                        m_geometry << component(*vector, axis) << ' ';
+                    }
+                }
+                m_geometry << '\n';
+            }
+
             for (std::size_t pieceIndex = 0;
                     pieceIndex < plan.pieceTiming.size(); ++pieceIndex) {
                 const auto &piece = plan.pieceTiming[pieceIndex];
@@ -478,6 +493,8 @@ namespace {
 
 int main(const int argc, char **argv) {
     auto smoother = ngc::spline_detail::continuousSplineFitSolver();
+    unsigned geometryDivisions = 0;
+    bool wholeChains = false;
     auto mode = ngc::ContinuousBoundaryAccelerationMode::Optimized;
     std::optional<std::filesystem::path> quinticFailurePrefix;
     std::optional<std::filesystem::path> timeLawDistributionPrefix;
@@ -486,7 +503,18 @@ int main(const int argc, char **argv) {
 
     for (auto argument = 1; argument < argc; ++argument) {
         const auto option = std::string_view{argv[argument]};
-        if (option.starts_with("--smoother=")) {
+        if (option.starts_with("--geometry-divisions=")) {
+            const auto value = option.substr(std::string_view{"--geometry-divisions="}.size());
+            const auto [end, error] = std::from_chars(
+                value.data(), value.data() + value.size(), geometryDivisions);
+            if (error != std::errc{} || end != value.data() + value.size() || !geometryDivisions
+                || geometryDivisions > 1024) {
+                std::println(stderr, "geometry-divisions must be between 1 and 1024");
+                return 2;
+            }
+        } else if (option == "--whole-chains") {
+            wholeChains = true;
+        } else if (option.starts_with("--smoother=")) {
             const auto parsed = parseSmoother(option);
             if (!parsed) {
                 std::println(stderr, "{}", parsed.error());
@@ -543,11 +571,11 @@ int main(const int argc, char **argv) {
         }
     }
 
-    if (positionalArguments.size() > 3) {
+    if (positionalArguments.size() > 3 || (geometryDivisions && !timeLawDistributionPrefix)) {
         std::println(stderr, "usage: ngc_simulation_diagnostic [program.ngc] "
             "[maximum-program-seconds] [tick-multiplier] "
             "[--smoother=none|coordinate|uniform|peak-targeted|velocity-targeted] "
-            "[--mode=zero|optimized|spatial] "
+            "[--whole-chains] [--geometry-divisions=N] [--mode=zero|optimized|spatial] "
             "[--quintic-failures=<output-prefix>] "
             "[--time-law-distribution=<output-prefix>] "
             "[--stop-after-plan-pieces=<count>]");
@@ -586,6 +614,12 @@ int main(const int argc, char **argv) {
         programs.emplace_back(std::move(*source),path.string());
     }
 
+    auto &limits = configuration->trajectory;
+    if (wholeChains) {
+        // Wait for the real chain end before committing any continuous motion.
+        limits.lookaheadDuration = std::numeric_limits<double>::infinity();
+    }
+
     ngc::MachineSessionManager worker(*configuration);
     const auto authority = worker.state().authority;
     worker.setTickMultiplier(multiplier);
@@ -595,6 +629,7 @@ int main(const int argc, char **argv) {
     }
     auto planningEffort = ngc::ContinuousPlanningEffort{};
     planningEffort.boundaryAccelerationMode = mode;
+    planningEffort.diagnosticGeometryDivisions = geometryDivisions;
     if (!worker.setContinuousPlanningEffort(planningEffort)) {
         std::println(stderr, "simulation worker rejected the continuous planning selection");
         return 1;
@@ -613,7 +648,7 @@ int main(const int argc, char **argv) {
     std::atomic<std::size_t> publishedPlanPieces = 0;
     if (timeLawDistributionPrefix) {
         timeLawDistributionExporter =
-            std::make_unique<TimeLawDistributionExporter>(*timeLawDistributionPrefix);
+            std::make_unique<TimeLawDistributionExporter>(*timeLawDistributionPrefix, geometryDivisions != 0);
         if (!timeLawDistributionExporter->good()) {
             std::println(stderr,
                 "failed to open time-law distribution output files for prefix {}",
@@ -622,6 +657,31 @@ int main(const int argc, char **argv) {
         }
     }
     if (quinticFailureExporter || timeLawDistributionExporter) {
+        ngc::SingleCommandDiagnostic single;
+        if (timeLawDistributionExporter) {
+            std::println("scalar_limits {} {}", limits.pathAcceleration, limits.pathJerk);
+            if (geometryDivisions) {
+                for (std::size_t axis = 0; axis < 6; ++axis) {
+                    std::println("axis_velocity {}", component(limits.axisVelocity, axis));
+                    std::println("axis_limits {} {}", component(limits.axisAcceleration, axis),
+                        component(limits.axisJerk, axis));
+                }
+            }
+            single = [&](const ngc::TrajectoryPlannerInput &input, double seconds) {
+                if (input.preparedPiece) {
+                    const auto &piece = *input.preparedPiece;
+                    const auto rapid = piece.programmedFeed <= 0.0;
+                    std::println("single {} {} {} {}", rapid ? "rapid" : "exact",
+                        piece.length(), rapid ? limits.rapidSpeed / 60.0 : piece.programmedFeed, seconds);
+                } else {
+                    const auto fixed = std::holds_alternative<ngc::SpindleStart>(input.command)
+                        || std::holds_alternative<ngc::SpindleStop>(input.command);
+                    const auto probe = std::holds_alternative<ngc::ProbeMove>(input.command);
+                    std::println("single {} 0 0 {}", fixed ? "fixed" : probe ? "probe" : "unknown", seconds);
+                }
+            };
+        }
+
         if (!worker.setContinuousDiagnosticCallback(
                     [&](const ngc::ContinuousTrajectoryPlan &plan,
                         const std::span<const ngc::TrajectoryPlannerInput> inputs) {
@@ -633,7 +693,7 @@ int main(const int argc, char **argv) {
                         }
                         publishedPlanPieces.store(plan.pieceTiming.size(),
                             std::memory_order_release);
-                    })) {
+                    }, std::move(single))) {
             std::println(stderr, "simulation worker rejected the diagnostic callback");
             return 1;
         }

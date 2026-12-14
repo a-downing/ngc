@@ -255,8 +255,9 @@ namespace ngc {
         }
         void setContinuousDiagnosticCallback(std::function<void(
                 const ContinuousTrajectoryPlan &,
-                std::span<const TrajectoryPlannerInput>)> callback) {
-            m_planner.setContinuousDiagnosticCallback(std::move(callback));
+                std::span<const TrajectoryPlannerInput>)> callback,
+                SingleCommandDiagnostic single = {}) {
+            m_planner.setContinuousDiagnosticCallback(std::move(callback), std::move(single));
         }
         void setPlanningProgressCallback(std::function<void()> callback) {
             m_planner.setProgressCallback(std::move(callback));

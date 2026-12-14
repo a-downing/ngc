@@ -237,6 +237,13 @@ namespace ngc {
         double quinticServoPeriod = 0.001;
         ContinuousBoundaryAccelerationMode boundaryAccelerationMode =
             ContinuousBoundaryAccelerationMode::Optimized;
+        unsigned diagnosticGeometryDivisions = 0;
+    };
+
+    struct TimingGeometryStation {
+        position_t tangent;
+        position_t curvature;
+        position_t thirdDerivative;
     };
 
     struct ContinuousPieceTimingDiagnostic {
@@ -631,6 +638,7 @@ namespace ngc {
         std::size_t maximumExecutionMarkersPerChunk = 0;
         // NRT-only development evidence; never crosses MotionBackend.
         std::vector<ContinuousPieceTimingDiagnostic> pieceTiming;
+        std::vector<TimingGeometryStation> timingGeometry;
         std::string correctionHistory;
         std::size_t geometryVerificationAttempts = 0;
         std::size_t geometryVerificationHighWater = 0;

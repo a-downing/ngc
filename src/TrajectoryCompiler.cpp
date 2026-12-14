@@ -3417,6 +3417,21 @@ namespace ngc {
                 constraintsVerified = true;
                 result->pieceTiming.clear();
                 result->pieceTiming.reserve(pieces.size());
+                const auto divisions = m_continuousPlanningEffort.diagnosticGeometryDivisions;
+                result->timingGeometry.clear();
+                if (divisions) {
+                    result->timingGeometry.reserve(pieces.size() * (divisions + 1));
+                    for (const auto &piece : pieces) {
+                        for (unsigned i = 0; i <= divisions; ++i) {
+                            const auto distance = piece.length * (double(i) / divisions);
+                            result->timingGeometry.push_back({
+                                piece.sampleAt(distance).tangent,
+                                piece.linear ? position_t{} : piece.curvatureAt(distance),
+                                piece.linear ? position_t{} : piece.curvatureDerivativeAt(distance)});
+                        }
+                    }
+                }
+
                 for (std::size_t pieceIndex = 0;
                         pieceIndex < pieces.size(); ++pieceIndex) {
                     result->pieceTiming.push_back({

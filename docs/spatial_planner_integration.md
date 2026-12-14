@@ -4,7 +4,15 @@
 
 **Phases 1 and 2 are implemented.** NGC and its simulation diagnostic accept `--mode=spatial`. Optimized remains the default. The PathTempo example accepts `-m spatial`. The experiments at NGC commit `e0a5c1b` are the comparison baseline.
 
-**Next task** is Phase 3. Compare rolling cuts by trajectory duration and planning cost, including suffix proofs. Spatial now accepts moving endpoints with nonzero tangential acceleration. Keep feed override and projected refinement separate.
+**Integration work** remains at Phase 3. Compare rolling cuts by trajectory duration and planning cost, including suffix proofs. Spatial now accepts moving endpoints with nonzero tangential acceleration. Keep feed override and projected refinement separate.
+
+**Offline investigation.** The [whole-program benchmark](program_benchmark.md)
+found only 0.230 s of additional savings from varying speed caps on 499
+matched junction blends with fixed boundary states. Next, optimize each
+blend together with neighboring retained primitive sections. Hold the
+outer states fixed and let the internal velocities and accelerations vary.
+Avoid counting overlapping regions twice. Validate any candidate through
+NGC before considering a production change.
 
 Read the repository instructions and [C++ style guide](cpp_style.md) before editing. The [experiment notebook](path_tempo_experiment.md) has the longer derivations and historical comparisons. This handoff covers the later work and the proposed integration sequence.
 

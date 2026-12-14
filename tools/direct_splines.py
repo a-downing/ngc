@@ -105,6 +105,7 @@ def optimize(data, evaluate, end=(0., 0.)):
             pos = (ds.cumsum(0)-ds)[k]+t*(u[k]+t*(b[k]/2+j*t/6))
             ratios = evaluate(interior(pos, ids[k], length), u[k]+t*(b[k]+j*t/2), b[k]+j*t, j)
             limits.extend([0.9999-ratios[0], (0.9999-ratios[1])*dt[k]*J/A])
+            limits.extend(1-ratio for ratio in ratios[2:])
         return np.vstack((np.diff(u, axis=0)-dt*(b[1:]+b[:-1])/2,
                           np.add.reduceat(ds, starts)/length[:, None]-1,
                           control, speed[free,None]-control, *limits))

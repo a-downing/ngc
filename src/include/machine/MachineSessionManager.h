@@ -920,12 +920,13 @@ public:
     }
     bool setContinuousDiagnosticCallback(std::function<void(
             const ngc::ContinuousTrajectoryPlan &,
-            std::span<const ngc::TrajectoryPlannerInput>)> callback) {
+            std::span<const ngc::TrajectoryPlannerInput>)> callback,
+            ngc::SingleCommandDiagnostic single = {}) {
         std::scoped_lock lock(m_mutex);
         if (motionOwnedOrQueued()) {
             return false;
         }
-        m_machineSession.driver().setContinuousDiagnosticCallback(std::move(callback));
+        m_machineSession.driver().setContinuousDiagnosticCallback(std::move(callback), std::move(single));
         return true;
     }
     void setRapidSpeed(const double speed) {
@@ -2497,11 +2498,12 @@ public:
 
     bool setContinuousDiagnosticCallback(std::function<void(
             const ngc::ContinuousTrajectoryPlan &,
-            std::span<const ngc::TrajectoryPlannerInput>)> callback) {
+            std::span<const ngc::TrajectoryPlannerInput>)> callback,
+            ngc::SingleCommandDiagnostic single = {}) {
         std::scoped_lock lock(m_mutex);
 
         return controlledSessionLocked().setContinuousDiagnosticCallback(
-            std::move(callback));
+            std::move(callback), std::move(single));
     }
 
     void setRapidSpeed(const double speed) {

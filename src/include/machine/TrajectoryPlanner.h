@@ -48,6 +48,8 @@ namespace ngc {
               preparedPiece(std::move(preparedPieceValue)) { }
     };
 
+    using SingleCommandDiagnostic = std::function<void(const TrajectoryPlannerInput &, double)>;
+
     struct PlannedExecution {
         MachineCommand command;
         TrajectoryPlanningMetadata metadata;
@@ -138,6 +140,7 @@ namespace ngc {
         std::chrono::steady_clock::time_point m_planningActivityStarted{};
         std::function<void(const ContinuousTrajectoryPlan &,
             std::span<const TrajectoryPlannerInput>)> m_continuousDiagnosticCallback;
+        SingleCommandDiagnostic m_singleDiagnostic;
 
         static constexpr std::array AXIS_COMPONENTS {
             &position_t::x, &position_t::y, &position_t::z,
@@ -792,8 +795,10 @@ namespace ngc {
         }
         void setContinuousDiagnosticCallback(std::function<void(
                 const ContinuousTrajectoryPlan &,
-                std::span<const TrajectoryPlannerInput>)> callback) {
-            m_continuousDiagnosticCallback=std::move(callback);
+                std::span<const TrajectoryPlannerInput>)> callback,
+                SingleCommandDiagnostic single = {}) {
+            m_continuousDiagnosticCallback = std::move(callback);
+            m_singleDiagnostic = std::move(single);
         }
         void setProgressCallback(std::function<void()> callback) {
             m_compiler.setProgressCallback(std::move(callback));
@@ -1000,7 +1005,11 @@ namespace ngc {
             m_continuousBoundary={m_compiler.plannedPosition(),{}, {}};
             const auto planningSeconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
+            const auto before = m_diagnostics.plannedDuration;
             record(*item);
+            if (m_singleDiagnostic) {
+                m_singleDiagnostic(input, m_diagnostics.plannedDuration - before);
+            }
             recordPlanningTime(planningSeconds,false);
             const auto activation = std::visit([](const auto &value) {
                 using T=std::decay_t<decltype(value)>;
