@@ -433,7 +433,7 @@ The VistaCNC P2-S LCD is two eight-character rows and requires periodic output r
 
 ## Build and test
 
-The supported development environments are Windows and Linux with Clang, Ninja, and CMake. Windows builds only the application, in-process Simulation, platform-independent libraries, and applicable tests; it does not build the external Machine runtime, IPC peer, Mesa stack, or physical-backend programs. Windows uses vcpkg for GLM. Linux uses system GLM, OpenGL/GLU, window-system development packages, and HIDAPI's hidraw backend as documented in `docs/linux_build.md`. GLFW, ImGui, toml++, and PathTempo are submodules. PathTempo privately provides the pinned unmodified upstream Ruckig dependency used by trajectory timing, and NGC's other NRT motion generation shares PathTempo's Ruckig target.
+The supported development environments are Windows and Linux with Clang, Ninja, and CMake. Windows builds only the application, in-process Simulation, platform-independent libraries, and applicable tests; it does not build the external Machine runtime, IPC peer, Mesa stack, or physical-backend programs. Windows uses vcpkg for GLM. Linux uses system GLM, OpenGL/GLU, window-system development packages, and HIDAPI's hidraw backend as documented in `docs/linux_build.md`. GLFW, ImGui, toml++, and PathTempo are submodules. PathTempo privately provides the pinned Ruckig fork used by trajectory timing, and NGC's other NRT motion generation shares PathTempo's Ruckig target.
 
 Configure a fresh Release build with:
 
