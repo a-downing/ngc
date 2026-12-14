@@ -167,6 +167,27 @@ Three Release runs on the shortened program produced these medians. Feed changes
 
 At 100% PathTempo fell from 293 to 169 ms. All five suites passed. Standalone whole-path durations were 245.068, 160.352 and 149.569 s respectively, up at most 0.30% against the prior solver. No full-path optimality gap is established.
 
+#### Experimental polygon seed
+
+PathTempo commit `c7b4a49` exposes the reusable polygon implementation through
+[`SpatialReachability.h`](../path_tempo/include/path_tempo/SpatialReachability.h).
+
+The PathTempo example accepts `-m polygon`. This opt-in variation on [backward reachability](https://arxiv.org/abs/2605.19089) uses linear acceleration in distance and bounds scalar jerk using each piece's speed cap. It retains up to twelve vertices per section. The Newton solver, exact transitions, repairs and final checks are unchanged. NGC continues to use the standard seed.
+
+Five alternating Release runs per mode on `continuous_path.txt` with inch units, acceleration 10 and jerk 500. Each pair lists Spatial then polygon. The final polygon weight was 0.4375 at each feed rate.
+
+| Feed | Median planning (ms) | Motion (s) | Final iterations | Final repairs |
+| --- | --- | --- | --- | --- |
+| 50% | 112.14 / 115.05 | 245.067634 / 245.072080 | 11 / 10 | 6 / 5 |
+| 100% | 166.86 / 162.84 | 160.352291 / 160.425413 | 17 / 12 | 0 / 0 |
+| 150% | 182.71 / 178.69 | 149.568729 / 149.590095 | 19 / 13 | 0 / 0 |
+
+Keep this experimental. The standalone savings were small and inconsistent. Measure moving windows separately before considering integration.
+
+The revised [experimental API](../path_tempo/include/path_tempo/SpatialReachability.h) separates backward construction from boundary queries and forward seed selection. It clips both sides of each strip together, combines adjacent station caps and stores at most twelve vertices inline per piece. Each PathPlanner retains its own scalar suffix cache. Reuse requires matching lengths, limits and terminal state. Overlap alone is insufficient. Rebuild on feed changes and use the exact compiler to prove any candidate stop.
+
+At 100% feed the instrumented backward pass fell from about 4.4 to 2.0 ms. Five alternating runs comparing original and revised polygon mode gave median whole-path planning times of 115.72 / 113.40 ms at 50%, 160.43 / 157.98 ms at 100% and 175.43 / 172.20 ms at 150%. Motion differed by less than 0.002 s at each feed. These are standalone measurements without cross-run cache reuse. NGC does not use the new API for cuts or feed override yet.
+
 #### Rolling cut selection (pending)
 
 - Inspect [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), especially `shouldPlanRollingPrefix`, candidate generation, suffix proof and prefix compilation. [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) drives publication.
