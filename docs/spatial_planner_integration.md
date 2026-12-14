@@ -2,6 +2,94 @@
 
 ## Start here
 
+**Reporting times.** For every comparison, name the input and any edits,
+planner, feed rate or override, and lookahead mode. Label G64 motion,
+rapids and fixed commands, and total planned program time separately.
+State any exclusions. Report planning CPU time or elapsed planning time
+separately and specify which was measured.
+
+Label each lower bound with its model and motion scope. Compare like
+categories and report the gap to a bound separately from savings measured
+with a faster feasible plan. For example, in the [shortened adaptive pockets
+benchmark](program_benchmark.md#shortened-adaptive-pockets-results),
+12.990 s of rapids and fixed commands is included in both program totals.
+The 12.423 s gap from whole-chain Spatial to the adaptive geometric lower
+bound is a separate comparison. It does not establish achievable savings.
+
+### Directional speed headroom in Spatial
+
+PathTempo now credits the available speed on the side where acceleration
+unwinds. The station cap V remains the smaller adjacent speed limit.
+Let A be the smaller acceleration limit, H the jerk limit on the ramp
+side and D that side's speed cap minus V. The Newton barrier uses
+`v² + C a² < V²` with `C = max(0, V/H - 2 V D/A²)`.
+For positive acceleration the ramp side is the right piece. For negative
+acceleration it is the left. Since `a² <= A²`, the barrier implies
+`v + a²/(2H) <= V + D`. Equal caps preserve the previous coefficient.
+This is a proposal heuristic. Exact transition and coupled checks still
+determine acceptance.
+
+Three alternating Release runs per version on shortened adaptive pockets,
+rolling Spatial, velocity-targeted smoothing, scaling programmed F words.
+Before is PathTempo c7b4a49. Totals include G64, rapids and fixed commands
+and exclude probes, operator waits and planning. The planning columns
+show elapsed planner time separately, with diagnostic CSV export off.
+Each cell lists before then after.
+
+| Feed | Total planned program (s) | Median planning (ms) | Slowest window (ms) | Published iterations | Published repairs |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50% | 256.968856 / 256.664054 | 505 / 499 | 32.5 / 36.7 | 386 / 400 | 75 / 76 |
+| 100% | 173.575178 / 172.635507 | 437 / 462 | 34.4 / 52.8 | 238 / 246 | 34 / 127 |
+| 150% | 163.400752 / 162.426589 | 480 / 453 | 69.4 / 51.5 | 161 / 164 | 99 / 204 |
+
+Motion totals repeated across runs. Counts are from the first pair.
+One of 45 published windows retained the baseline after the change at
+50%. All other published windows accepted Spatial. A single pair on
+`g64_dense_timing_test.ngc` at programmed feed with the same rolling
+settings reduced total planned motion from 1.775131 to 1.773969 s.
+The small sample does not establish a worst-case planning time.
+
+### Earlier all-or-nothing experiment
+
+The original station barrier in PathTempo's `Spatial.h`
+took the smaller adjacent speed cap V and chose jerk H on the
+right for positive acceleration a or the left otherwise. It required
+`V² - v² - (V/H) a² > 0`. Near V this forces acceleration toward zero
+even when the speed peak lies on the faster side. For example, a move
+can brake into a junction blend and accelerate out of it. On source
+line 2099 (prepared piece 665), the production entry and exit accelerations
+were -0.020 and +0.072 in/s². The offline frozen-cap candidate used
+-4.377 and +4.288 in/s² and saved 7.293 ms locally under sampled checks.
+Neither station underwent repair or changed in group refinement.
+
+In a scratch Release build, set the coefficient C of a² to zero when
+`rampCap - V >= A² / (2 H)`, otherwise retain `C = V/H`. Here rampCap
+is the cap on the side used for H and A is the smaller adjacent acceleration
+limit. This keeps the station speed below V. The threshold uses the speed
+change needed to unwind acceleration at jerk H. It does not prove there is
+enough distance or coupled jerk authority. Keep all transition, coupled,
+materialization and stop checks. The changed entry and exit accelerations
+were -1.082 and +1.000 in/s² on the example above.
+
+Simulation on the same shortened adaptive pockets input at 100% programmed
+feed with velocity-targeted smoothing. All runs completed. Totals include
+12.989794 s of rapids and fixed commands and exclude probes, waits and
+planning time. Savings compare G64 motion with the same lookahead.
+
+| Spatial variant | Lookahead | G64 (s) | Total planned (s) | Savings (s) |
+| --- | --- | ---: | ---: | ---: |
+| Production | Whole chain | 159.739172 | 172.728966 | — |
+| Width 5 stride 1 only | Whole chain | 159.733452 | 172.723246 | 0.005721 |
+| One forward acceleration and velocity sweep after groups | Whole chain | 159.683810 | 172.673604 | 0.055362 |
+| Directional headroom only | Whole chain | 158.831283 | 171.821077 | 0.907890 |
+| Production | Rolling | 160.585384 | 173.575178 | — |
+| Directional headroom only | Rolling | 159.699975 | 172.689769 | 0.885409 |
+
+These are separate interventions. The offline rerun selected 289 disjoint
+free coupled candidates saving 0.933983 s under sampled checks, slightly
+different from the earlier 286. Their gains cannot be added to these results.
+The production correction above also credits partial headroom.
+
 **Phases 1 and 2 are implemented.** NGC and its simulation diagnostic accept `--mode=spatial`. Optimized remains the default. The PathTempo example accepts `-m spatial`. The experiments at NGC commit `e0a5c1b` are the comparison baseline.
 
 **Integration work** remains at Phase 3. Compare rolling cuts by trajectory duration and planning cost, including suffix proofs. Spatial now accepts moving endpoints with nonzero tangential acceleration. Keep feed override and projected refinement separate.
@@ -11,10 +99,8 @@ found only 0.230 s of additional savings from varying speed caps on 499
 matched junction blends with fixed boundary states. The [joint experiment](program_benchmark.md#joint-optimization-with-neighboring-motion)
 then found that freeing blend entry and exit states improved 261 of 265
 matched, disjoint coupled solves. With free states, varying the speed caps
-came within 0.011 s of the coupled result across those regions. Next, test
-local boundary updates with frozen and varying caps under production
-compilation and verification. Track solve time, failures and trajectory
-duration.
+came within 0.011 s of the coupled result across those regions. The directional
+headroom experiment above tests one way to improve those states within Newton.
 
 Read the repository instructions and [C++ style guide](cpp_style.md) before editing. The [experiment notebook](path_tempo_experiment.md) has the longer derivations and historical comparisons. This handoff covers the later work and the proposed integration sequence.
 
