@@ -22,6 +22,10 @@
 namespace ngc {
     struct TrajectoryLimits;
 
+    namespace trajectory_detail {
+        bool withinPositionLimits(const PlanChunk &chunk, const AxisPositionLimits &limits);
+    }
+
     enum class ContinuousBoundaryAccelerationMode : std::uint8_t {
         Zero,
         Optimized,

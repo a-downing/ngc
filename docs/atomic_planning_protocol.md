@@ -1,6 +1,6 @@
 # Phase 1 protocol specification for review
 
-This companion to the [accepted architecture](atomic_planning_windows.md) specifies test oracles and deliberately provisional budgets. Nothing here changes an ABI, runtime or production limit. See the [baseline](atomic_planning_phase1.md) for the measurements and counterexamples. [Phase 2](atomic_planning_phase2.md) implements planner-side ownership and route verification. Slot admission, execution and retirement below remain proposed.
+This companion to the [accepted architecture](atomic_planning_windows.md) specifies test oracles and deliberately provisional budgets. Nothing here changes an ABI, runtime or production limit. See the [baseline](atomic_planning_phase1.md) for the measurements and counterexamples. [Phase 2](atomic_planning_phase2.md) implements planner-side ownership and route verification. [Phase 3](atomic_planning_phase3.md) implements isolated slot admission and retirement. Execution and lifecycle integration remain proposed.
 
 ## Storage ownership
 

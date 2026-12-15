@@ -5,7 +5,7 @@ and [rolling proof search experiments](rolling_proof_search.md).
 The [protocol specification](atomic_planning_protocol.md) and budgets are provisional.
 [Phase 2](atomic_planning_phase2.md) retains both routes in the NRT planner.
 Production still publishes and executes individual normal chunks.
-Pool admission and retirement remain Phase 3 work.
+[Phase 3](atomic_planning_phase3.md) implements pool admission and retirement in isolation.
 
 ## Goal and scope
 

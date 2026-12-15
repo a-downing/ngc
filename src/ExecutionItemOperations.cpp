@@ -225,6 +225,10 @@ namespace ngc::execution_item {
         }
     }
 
+    bool valid(const PlanChunk &chunk) noexcept {
+        return validPlanChunk(chunk);
+    }
+
     bool valid(const ExecutionItem &item) noexcept {
         return std::visit([](const auto &value) {
             using T = std::decay_t<decltype(value)>;

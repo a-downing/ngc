@@ -1,0 +1,179 @@
+#pragma once
+
+#include <array>
+#include <atomic>
+#include <bitset>
+#include <expected>
+#include <memory>
+#include <optional>
+
+#include "machine/MotionBackend.h"
+#include "machine/SpscChannel.h"
+
+namespace ngc {
+    struct PlannedExecution;
+    class TrajectoryPlanner;
+
+    // Provisional isolation budgets. No production backend allocates this pool.
+    class PlanningWindowPool {
+    public:
+        static constexpr unsigned SLOTS = 2;
+        static constexpr unsigned CHUNKS = 40;
+        static constexpr unsigned MARKERS = 4096;
+        static constexpr unsigned ROUTE_EVENTS = 8192 - 64;
+
+        struct Handle {
+            std::uint64_t session = 0;
+            unsigned slot = 0;
+            std::uint64_t generation = 0;
+
+            bool operator==(const Handle &) const = default;
+        };
+
+        enum class Entry { Initial, Moving, Restart };
+        struct Identity {
+            EpochId epoch;
+            std::uint64_t window;
+            Entry entry;
+            std::uint64_t predecessor;
+            DemandGeneration run;
+        };
+
+        struct Work {
+            unsigned intervals = 0;
+            unsigned transitions = 0;
+            unsigned markers = 0;
+            unsigned outputs = 0;
+
+            bool fits() const noexcept;
+            Work operator+(Work other) const noexcept;
+        };
+
+        struct Range {
+            unsigned chunks = 0;
+            unsigned markers = 0;
+            double duration = 0;
+
+            unsigned events() const noexcept { return 3 * chunks + markers; }
+        };
+
+        struct Descriptor {
+            Handle handle;
+            Identity id;
+            Range normal;
+            Range alternative;
+            MotionState entry;
+            MotionState normalExit;
+            MotionState rest;
+            BranchSequence predecessor;
+            BranchSequence normalBranch;
+            Work prefix;
+            Work normalSuffix;
+
+            bool terminal() const noexcept { return alternative.chunks == 0; }
+            unsigned events() const noexcept { return normal.events() + alternative.events() + 1; }
+        };
+
+        enum class Status {
+            Ok, Activated, Busy, Closed, Exhausted, Stale, Invalid, Incomplete, Duplicate,
+            ChunkCapacity, MarkerCapacity, WorkCapacity, EventPressure,
+            ProtocolFault, Discontinuity, Revoked, Retired
+        };
+        struct Failure {
+            Status status;
+            std::size_t required = 0;
+            std::size_t allowed = 0;
+        };
+
+        // Supplied by the consumer at the ordered admission boundary. A closed
+        // transition is stale even if its position happens to match.
+        struct Boundary {
+            ExecutorDemand demand;
+            Entry entry;
+            std::uint64_t predecessor;
+            BranchSequence branch;
+            MotionState state;
+            unsigned occupied = 0;
+            unsigned emittedNormal = 0;
+        };
+
+        struct Cursor {
+            ChunkId chunk = 0;
+            SpanId polynomial = 0;
+            double parameter = 0;
+        };
+        struct Disposition {
+            Handle handle;
+            Identity id;
+            Status status;
+            Cursor cursor;
+        };
+
+        static std::size_t slotBytes() noexcept;
+        explicit PlanningWindowPool(std::uint64_t session, double maximumReferenceSecondsPerTick);
+
+        // Single NRT writer. Retain immutable associations independently of the
+        // slot until the ordered disposition is consumed. Cancellation is
+        // synchronous on this thread, after the last stage call has returned.
+        std::expected<Handle, Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Identity id);
+        Status stage(Handle handle, unsigned index);
+        Status commit(Handle handle, const TrajectoryPlanner &planner);
+        Status cancel(Handle handle) noexcept;
+        void closeWriter() noexcept;
+        bool returned(Handle handle) const noexcept;
+        bool poll(Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept;
+
+        // Single consumer. Service at most one ordered commit per call.
+        // Activation here grants read ownership only. No execution or effects.
+        std::optional<Status> admit(const Boundary &boundary) noexcept;
+        std::optional<Handle> ready() const noexcept { return m_ready; }
+        Status activate(Handle handle, const Boundary &boundary) noexcept;
+        const Descriptor *active(Handle handle) const noexcept;
+        const PlanChunk *chunk(Handle handle, unsigned index) const noexcept;
+        bool revoke(Handle handle) noexcept;
+        bool retire(Handle handle, Cursor cursor) noexcept;
+        void drainAfterWriterClosed(Cursor cursor) noexcept;
+
+    private:
+        struct Slot {
+            std::array<PlanChunk, CHUNKS> chunks;
+            Descriptor descriptor{};
+            std::atomic<std::uint64_t> returned{0};
+            std::atomic<std::uint64_t> activated{0};
+        };
+        struct Ticket {
+            Handle handle;
+            std::shared_ptr<const PlannedExecution> plan;
+        };
+
+        const std::uint64_t m_session;
+        const double m_tick;
+        std::unique_ptr<Slot[]> m_slots;
+        SpscChannel<Handle, SLOTS> m_ingress;
+        // Two transactions with admission, activation and final disposition
+        // reserved before submission. No return depends on draining replies.
+        SpscChannel<Disposition, 8> m_replies;
+
+        // Writer only.
+        std::array<Ticket, SLOTS> m_tickets{};
+        std::array<std::uint64_t, SLOTS> m_issued{};
+        std::optional<Handle> m_pending;
+        Ticket *m_writer = nullptr;
+        std::bitset<CHUNKS> m_written;
+        EpochId m_epoch = 0;
+        std::uint64_t m_lastWindow = 0;
+        ChunkId m_lastChunk = 0;
+        SpanId m_lastSpan = 0;
+        ExecutionMarkerId m_lastMarker = 0;
+        std::atomic<bool> m_closed{false};
+
+        // Consumer only.
+        std::optional<Handle> m_deferred;
+        std::optional<Handle> m_ready;
+        std::optional<Handle> m_active;
+
+        Status validate(const Boundary &boundary, const Descriptor &descriptor) const noexcept;
+        void report(Handle handle, Status status, Cursor cursor) noexcept;
+        void release(Handle handle, Status status, Cursor cursor) noexcept;
+    };
+}

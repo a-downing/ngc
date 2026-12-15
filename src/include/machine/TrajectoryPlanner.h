@@ -939,6 +939,14 @@ namespace ngc {
         }
 
     public:
+        // The upload boundary rechecks the staged bytes under the same
+        // limits and sub-servo policy as the originating planner.
+        bool verifiedContinuousPacket(const PlanChunk &chunk) const {
+            return chunk.normalMotion.validSize() && chunk.stopTail.validSize() && chunk.markers.validSize()
+                && chunk.events.size == 0 && verifyContinuousNormalMotion(chunk) && verifyStopBranch(chunk)
+                && trajectory_detail::withinPositionLimits(chunk, limits().axisPosition);
+        }
+
         // A line cut leaves part of that line in the suffix. Require progress by at least one whole piece.
         explicit TrajectoryPlanner(const TrajectoryLimits limits = {}, const std::size_t rollingTarget = 350)
             : m_compiler(limits), m_rollingTarget(std::max(std::size_t{2}, rollingTarget)) {

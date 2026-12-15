@@ -1399,6 +1399,10 @@ namespace ngc {
     }
 
     namespace trajectory_detail {
+        bool withinPositionLimits(const PlanChunk &chunk, const AxisPositionLimits &limits) {
+            return !planChunkPositionViolation(chunk, limits);
+        }
+
         namespace {
             double maximumAbsolutePolynomial(
                     const std::vector<double> &values,
