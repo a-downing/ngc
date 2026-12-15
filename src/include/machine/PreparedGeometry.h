@@ -244,6 +244,10 @@ namespace ngc {
         std::vector<PreparedSplineKnotInterval> splineKnotIntervals;
 
         double length() const { return std::max(0.0, curveTo - curveFrom); }
+
+        std::size_t timingPieceCount() const {
+            return splineKnotIntervals.empty() ? 1 : splineKnotIntervals.size();
+        }
     };
 
     struct PreparedCommandRecord {

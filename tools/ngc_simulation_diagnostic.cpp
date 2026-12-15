@@ -410,6 +410,7 @@ namespace {
         std::filesystem::path m_prefix;
         std::ofstream m_pieces;
         std::ofstream m_geometry;
+        std::ofstream m_phases;
         std::size_t m_plan = 0;
         std::size_t m_pieceCount = 0;
 
@@ -421,6 +422,9 @@ namespace {
         TimeLawDistributionExporter(std::filesystem::path prefix, bool geometry)
             : m_prefix(std::move(prefix)), m_pieces(path("_pieces.csv")) {
             if (geometry) {
+                m_phases.open(path("_phases.csv"));
+                m_phases << std::setprecision(std::numeric_limits<double>::max_digits10)
+                         << "plan,timing_piece,duration,velocity,acceleration,jerk\n";
                 m_geometry.open(path("_geometry.txt"));
                 m_geometry << std::setprecision(std::numeric_limits<double>::max_digits10);
             }
@@ -435,11 +439,15 @@ namespace {
         }
 
         bool good() const {
-            return m_pieces && m_geometry;
+            return m_pieces && m_geometry && m_phases;
         }
 
         void observe(const ngc::ContinuousTrajectoryPlan &plan,
                      const std::span<const ngc::TrajectoryPlannerInput> inputs) {
+            for (const auto &phase : plan.timingPhases) {
+                m_phases << m_plan << ',' << phase.piece << ',' << phase.duration << ','
+                         << phase.velocity << ',' << phase.acceleration << ',' << phase.jerk << '\n';
+            }
             for (const auto &station : plan.timingGeometry) {
                 for (const auto *vector : {&station.tangent, &station.curvature, &station.thirdDerivative}) {
                     for (std::size_t axis = 0; axis < 6; ++axis) {

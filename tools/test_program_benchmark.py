@@ -6,10 +6,11 @@ import unittest
 import numpy as np
 from scipy.sparse import eye
 
-from trajectory_bound import adaptive_bound, bound, geometric_cuts
+from trajectory_bound import adaptive_bound, bound, geometric_cuts, headroom_cuts, jerk_cut
 from blend_probe import disjoint, probe, regions_for
-from program_benchmark import compare, cruise_phases, cruise_time, initial_velocity, rest_time
+from program_benchmark import compare, cruise_phases, cruise_time, diagnose, initial_velocity, rest_time
 from straight_line_optimality import A, J, V, PROFILES, minimum_time
+from reconstruct_bound import audit, necessary, quintic
 
 
 def piece(plan, length, duration):
@@ -20,6 +21,75 @@ def piece(plan, length, duration):
 
 
 class BenchmarkTests(unittest.TestCase):
+    def test_reconstruction_feasible_motion(self):
+        # Independent piecewise-constant jerk histories, with signed
+        # accelerations and asymmetric switches within each cell.
+        rng = np.random.default_rng(740)
+        n = 2000
+        t = rng.uniform(.001, .08, n)
+        v0 = rng.uniform(.7, 1.3, n)
+        a0 = rng.uniform(-2., 2., n)
+        v, a, d = v0.copy(), a0.copy(), np.zeros(n)
+        for h in rng.dirichlet(np.ones(4), n).T*t:
+            j = rng.choice([-20., 20.], n)
+            d += h*(v + h*(a/2 + j*h/6))
+            v += h*(a + j*h/2)
+            a += j*h
+        ba, bv, bd, lower, *excluded = necessary(d, t, v0, v, a0, a, 2., 4., 20.)
+        self.assertFalse(np.any([ba, bv, bd, *excluded]))
+        self.assertTrue(np.all(lower <= t+1e-9))
+        s, speed, acc, _ = quintic(d[:, None], t[:, None], v0[:, None], v[:, None],
+                                   a0[:, None], a[:, None], np.array([0., 1.]))
+        np.testing.assert_allclose(s[:, 1], d)
+        np.testing.assert_allclose(speed, np.column_stack((v0, v)))
+        np.testing.assert_allclose(acc, np.column_stack((a0, a)), atol=1e-9)
+
+    def test_reconstruction_exclusions(self):
+        # With equal zero accelerations and equal speed, maximum extra
+        # distance is J*T^3/32. An excessive request can be fixed by time.
+        args = [np.array([x]) for x in (1.04, 1., 1., 1., 0., 0.)]
+        ba, bv, bd, _, *excluded = necessary(*args, 2., 1., 1.)
+        self.assertTrue(bd[0] and not (ba[0] or bv[0] or np.any(excluded)))
+        args[0][0] = 1.03125
+        self.assertFalse(necessary(*args, 2., 1., 1.)[2][0])
+        # A minimum of two seconds is needed to change acceleration.
+        # The positive starting speed forces travel beyond the short cell.
+        args = [np.array([x]) for x in (.01, .01, 1., 1., 1., -1.)]
+        self.assertTrue(necessary(*args, 2., 1., 1.)[-1][0])
+
+    def test_reconstruction_grid(self):
+        line = piece(0, 1., minimum_time(1.))
+        fields = np.zeros((17, 2, 2))
+        fields[:, 0, 0] = 1.
+        line.update(stations=fields, third=np.zeros((17, 2)), line=1,
+                    axis_speed=np.array([V, V]))
+        axes = np.array([[A, J], [A, J]])
+        for tighten in (False, True):
+            value, profile = bound([1.], [V], [A], [J], 1, jerk_envelope=True,
+                                   return_profile=True, reachability=tighten)
+            self.assertLessEqual(value, minimum_time(1.)+1e-8)
+            rows = list(audit([line], np.array([1]), profile, axes))
+            self.assertEqual(len(rows), 3)
+            self.assertAlmostEqual(sum(r["distance"] for r in rows), 1.)
+            for row in rows:
+                self.assertAlmostEqual(row["jerk_ratio"], row["coupled_jerk_ratio"])
+                self.assertAlmostEqual(row["jerk_ratio"], row["axis_jerk_ratio"])
+
+    def test_reachability_cuts(self):
+        # Accelerating right at the cap cannot work. The same state
+        # with room for the jerk ramp must satisfy the generated planes.
+        x, b = eye(4, format="csr")[:2], eye(4, format="csr")[2:]
+        limits = [np.array([n]) for n in (V, A, J, 0.1)]
+        cuts = list(headroom_cuts(np.array([V**2, V**2, A, -A]), x, b, *limits))
+        self.assertEqual(len(cuts), 2)
+        feasible = np.array([(V-A*A/(2*J))**2]*2 + [A, -A])
+        for row, rhs in cuts:
+            self.assertTrue(np.all(row @ feasible <= rhs+1e-10))
+        for length in PROFILES.values():
+            value = bound([length], [V], [A], [J], 16,
+                          reachability=True, jerk_envelope=True)
+            self.assertLessEqual(value, minimum_time(length)+1e-8)
+
     def test_s_curve(self):
         for length in PROFILES.values():
             self.assertAlmostEqual(rest_time(length, V, A, J), minimum_time(length))
@@ -86,6 +156,48 @@ class BenchmarkTests(unittest.TestCase):
         tightened = bound(*args, envelope=True)
         self.assertGreater(tightened, original)
         self.assertLessEqual(tightened, minimum_time(1.) + 1e-8)
+
+    def test_jerk_envelope(self):
+        for length in PROFILES.values():
+            for divisions in (1, 4, 16):
+                value = bound([length], [V], [A], [J], divisions, jerk_envelope=True)
+                self.assertLessEqual(value, minimum_time(length) + 1e-8)
+        args = [1.], [V], [A], [J], 1
+        value = bound(*args, jerk_envelope=True)
+        self.assertGreater(value, bound(*args, envelope=True) + 1e-4)
+        self.assertAlmostEqual(value, minimum_time(1.), places=8)
+
+    def test_jerk_cuts_allow_moving_endpoints(self):
+        # v(t) = 1 + 0.2 sin(10t) gives signed acceleration and jerk.
+        # Planes selected at infeasible trials must admit the exact motion.
+        rng = np.random.default_rng(45)
+        n = 300
+        duration = rng.uniform(0.001, 0.3, n)
+        phase = 10*np.r_[0., duration.cumsum()]
+        distance = duration - 0.02*np.diff(np.cos(phase))
+        truth = np.r_[(1 + 0.2*np.sin(phase))**2, 2*np.cos(phase), duration]
+        trial = np.r_[rng.uniform(0., 1.44, n+1), rng.uniform(-2, 2, n+1), np.zeros(n)]
+        ident = eye(3*n+2, format="csr")
+        x, b, t = ident[:n+1], ident[n+1:2*n+2], ident[2*n+2:]
+        caps = [np.full(n, value) for value in (1.2, 2., 20.)]
+        cuts = list(jerk_cut(trial, x, b, t, distance, *caps, distance/1.2))
+        self.assertEqual(len(cuts), 2)
+        for row, rhs in cuts:
+            self.assertEqual(len(rhs), n)
+            self.assertTrue(np.all(row @ truth <= rhs + 1e-10))
+
+    def test_diagnostic_separates_planner_caps(self):
+        line = piece(0, 1., minimum_time(1.))
+        line.update(line=1, initial_speed=V, velocity_limit=0.5,
+                    acceleration_limit=A, jerk_limit=J)
+        geometry = np.zeros((1, 17, 2, 2))
+        geometry[:, :, 0, 0] = 1.
+        with redirect_stdout(StringIO()) as output:
+            value, _ = diagnose([line], [1.], [V], [A], [J], geometry,
+                                np.full((2, 2), np.inf), np.array([0.]))
+        self.assertIn("jerk envelope", output.getvalue())
+        self.assertGreater(value, 0.719)
+        self.assertLessEqual(value, minimum_time(1.) + 1e-8)
 
     def test_semicircle(self):
         radius, divisions = 0.1, 16

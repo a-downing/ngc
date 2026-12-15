@@ -1,0 +1,222 @@
+--- a/include/path_tempo/Planner.h
++++ b/include/path_tempo/Planner.h
+@@ -162,8 +162,10 @@
+                 std::span<const double> tangent;
+                 std::span<const double> curvature;
+                 std::span<const double> thirdDerivative;
++                double jerkSpeed = 0;
+             };
+             std::vector<Station> stations;
++            double uniformSpeed = 0;
+         };
+
+         struct CoupledLimits {
+--- a/include/path_tempo/detail/PathPlanner.inl
++++ b/include/path_tempo/detail/PathPlanner.inl
+@@ -83,6 +83,7 @@
+             }
+
+             auto maximumVelocity = std::min(piece.maxVelocity, piece.initialLimits.velocity);
++            double jerkCap = maximumVelocity;
+             auto maximumAcceleration = std::min(request.limits.pathAcceleration, piece.initialLimits.acceleration);
+             auto maximumJerk = std::min(request.limits.pathJerk, piece.initialLimits.jerk);
+             auto requiresCoupledCheck = false;
+@@ -171,15 +172,15 @@
+                     maximumVelocity = std::min(maximumVelocity, std::sqrt(request.limits.pathAcceleration / curvatureMagnitude));
+                 }
+
+-                if (thirdDerivativeMagnitude != 0.0) {
+-                    maximumVelocity = std::min(maximumVelocity, std::cbrt(request.limits.pathJerk / thirdDerivativeMagnitude));
+-                }
++                const double jerkSpeed = thirdDerivativeMagnitude > 0 ? std::cbrt(request.limits.pathJerk / thirdDerivativeMagnitude) : piece.maxVelocity;
++                jerkCap = std::min(jerkCap, jerkSpeed);
+
+                 stations.push_back({
+                     .distance = stationDistance,
+                     .tangent = std::span(station.tangent).first(axes),
+                     .curvature = std::span(station.curvature).first(axes),
+                     .thirdDerivative = std::span(station.thirdDerivative).first(axes),
++                    .jerkSpeed = jerkSpeed,
+                 });
+
+                 previousDistance = stationDistance;
+@@ -191,6 +192,11 @@
+                     .message = std::format("path piece {} stations do not cover the complete piece", pieceIndex),
+                 });
+             }
++
++            for (auto &station : stations) {
++                station.jerkSpeed = std::min(station.jerkSpeed, maximumVelocity);
++            }
++            maximumVelocity = std::min(maximumVelocity, jerkCap);
+
+             if (!std::isfinite(maximumVelocity) || maximumVelocity <= 0.0 || !std::isfinite(maximumAcceleration) || maximumAcceleration <= 0.0 || !std::isfinite(maximumJerk) || maximumJerk <= 0.0) {
+                 return std::unexpected(PlanningError {
+--- a/src/Spatial.h
++++ b/src/Spatial.h
+@@ -10,15 +10,23 @@
+ // A station stores squared speed and tangential acceleration. Each piece
+ // couples four consecutive unknowns, giving a three-subdiagonal system.
+ namespace path_tempo::detail::spatial {
++    template <class Piece> double endCap(const Piece &piece, bool start) {
++        if (piece.uniformSpeed == 0) {
++            return piece.maximumVelocity;
++        }
++
++        return (start ? piece.stations.front() : piece.stations.back()).jerkSpeed;
++    }
++
+     // The station cap V applies on both sides. Only the side containing the
+     // speed peak needs room for the jerk ramp. For |a| <= A, the barrier
+     // v^2 + C a^2 <= V^2 implies v <= V - C a^2/(2V). Credit the ramp side's
+     // extra speed in proportion to a^2/A^2 so v + a^2/(2J) stays below its cap.
+     template <class Piece> double headroomCoefficient(const Piece &left, const Piece &right, double acceleration) {
+         const auto &ramp = acceleration > 0 ? right : left;
+-        const double V = std::min(left.maximumVelocity, right.maximumVelocity);
++        const double V = std::min(endCap(left, false), endCap(right, true));
+         const double A = std::min(left.maximumAcceleration, right.maximumAcceleration);
+-        const double extra = ramp.maximumVelocity - V;
++        const double extra = endCap(ramp, acceleration > 0) - V;
+         if (extra == 0) {
+             return V / ramp.maximumJerk;
+         }
+@@ -151,6 +159,24 @@
+             double ds[4];
+             for (int i = 0; i < 4; ++i) {
+                 ds[i] = (side == 0 ? 2 : -2) * h * (dm[i] - (i == side + 1));
++            }
++            if (p.uniformSpeed > 0) {
++                // Integrate dx/ds = 2a from the nearer endpoint.
++                for (const auto &station : p.stations) {
++                    const double u = station.distance / p.length;
++                    if (u <= 0 || u >= 1 || (u <= 0.5) != (side == 0)) {
++                        continue;
++                    }
++                    const double d = (side == 0 ? u : u - 1) * length;
++                    const double speedSquared = X + 2 * acc * d + slope * d * d;
++                    double gradient[4];
++                    for (int i = 0; i < 4; ++i) {
++                        gradient[i] = -double(i == side) - 2 * d * (i == side + 1) - d * d * ds[i];
++                    }
++                    if (!barrier(station.jerkSpeed * station.jerkSpeed - speedSquared, gradient, gradient, 0)) {
++                        return false;
++                    }
++                }
+             }
+             const double J = p.maximumJerk;
+             double g[4]{};
+@@ -333,7 +359,7 @@
+                 double X = x[j], a = x[j + 1];
+                 const auto &l = pieces[i - 1], &r = pieces[i];
+                 double A = std::min(l.maximumAcceleration, r.maximumAcceleration);
+-                double V = std::min(l.maximumVelocity, r.maximumVelocity);
++                double V = std::min(endCap(l, false), endCap(r, true));
+                 const double C = headroomCoefficient(l, r, a);
+                 double gap = V * V - X - C * a * a;
+                 if (!(X > 0 && gap > 0 && std::abs(a) < A)) {
+@@ -490,7 +516,7 @@
+         for (std::size_t i = 1; i < n; ++i) {
+             double v = std::sqrt(z[2 * i]);
+
+-            const auto V = std::min(pieces[i - 1].maximumVelocity, pieces[i].maximumVelocity);
++            const auto V = std::min(endCap(pieces[i - 1], false), endCap(pieces[i], true));
+             const auto A = std::min(pieces[i - 1].maximumAcceleration, pieces[i].maximumAcceleration);
+             if (V - v <= snap * V && std::abs(z[2 * i + 1]) < std::sqrt(snap) * A) {
+                 // Snapping changes both adjacent profiles after the last
+--- a/src/Planner.cpp
++++ b/src/Planner.cpp
+@@ -1101,6 +1101,9 @@
+             };
+             const auto checkState = [&](const LocalPiece::Station &station, const double velocity,
+                                         const double acceleration, const double jerk) {
++                if (piece.uniformSpeed > 0) {
++                    consider(velocity, station.jerkSpeed, 1.0);
++                }
+                 auto accelerationSquared = 0.0;
+                 auto jerkSquared = 0.0;
+
+@@ -1418,6 +1421,20 @@
+
+                 assignBoundaryAccelerations(seedPieces, squared, boundaryStates);
+                 if (spatialRequested) {
++                    // Keep corrected pieces and the conservative seed unchanged.
++                    if (settings.applySampledCorrections) {
++                        for (std::size_t i = 0; i < localPieces.size(); ++i) {
++                            auto &p = localPieces[i];
++                            if (!p.requiresCoupledCheck || p.stations.size() < 3 || p.maximumVelocity != initialMaximumVelocities[i]) {
++                                continue;
++                            }
++                            const double peak = std::ranges::max_element(p.stations, {}, &LocalPiece::Station::jerkSpeed)->jerkSpeed;
++                            if (peak > p.maximumVelocity * 1.001) {
++                                p.uniformSpeed = p.maximumVelocity;
++                                p.maximumVelocity = peak;
++                            }
++                        }
++                    }
+                     auto *reachability = settings.experimentalPolygonSeed ? &m_implementation->reachability : nullptr;
+                     const bool proposed = detail::spatial::optimize(localPieces, baselineBoundaryStates, boundaryStates, limits,
+                         result.diagnostics.spatialIterations, reachability, result.diagnostics.polygonSeedWeight);
+@@ -1870,6 +1887,12 @@
+                 return result;
+             }
+
++            for (auto &piece : localPieces) {
++                if (piece.uniformSpeed > 0) {
++                    piece.maximumVelocity = piece.uniformSpeed;
++                    piece.uniformSpeed = 0;
++                }
++            }
+             appliedMaterializationCorrection = true;
+
+             for (std::size_t pieceIndex = 0; pieceIndex < localPieces.size(); ++pieceIndex) {
+--- a/test/test.cpp
++++ b/test/test.cpp
+@@ -592,6 +592,11 @@
+         using path_tempo::detail::spatial::headroomCoefficient;
+         struct Limits {
+             double maximumVelocity, maximumAcceleration, maximumJerk;
++            double uniformSpeed = 0;
++            struct Station {
++                double jerkSpeed;
++            };
++            std::vector<Station> stations{};
+         };
+         const Limits slow{1, 2, 4}, fast{2, 3, 8}, partial{1.125, 3, 8};
+         require(headroomCoefficient(fast, slow, -2) == 0, "braking into a slower piece can peak on the left");
+@@ -600,6 +605,28 @@
+         require(headroomCoefficient(slow, fast, -2) == 0.25, "negative acceleration needs room on the slower left");
+         require(headroomCoefficient(slow, slow, 1) == 0.25, "equal speed caps keep the original barrier");
+         require(headroomCoefficient(slow, partial, 1) == 0.0625, "partial headroom retains a ramp reserve");
++    }
++
++    void testSpatialStationCaps() {
++        using namespace path_tempo::detail::spatial;
++        struct Station {
++            double distance, jerkSpeed;
++        };
++        struct Piece {
++            double maximumVelocity = 2, maximumAcceleration = 10, maximumJerk = 500;
++            double uniformSpeed = 0.9, length = 1;
++            std::vector<Station> stations{{0, 1.5}, {0.25, 0.9}, {0.75, 1.2}, {1, 2}};
++        } piece;
++        struct Limits {
++            double pathAcceleration = 10, pathJerk = 500;
++        } limits;
++        const double state[]{1, 0, 1, 0};
++        require(endCap(piece, true) == 1.5 && endCap(piece, false) == 2, "boundary caps follow the local geometry");
++        require(!spatialPiece(piece, limits, state, nullptr, 1, 0, {}), "first half station must reject excessive speed");
++        piece.stations[1].jerkSpeed = 1.2;
++        require(spatialPiece(piece, limits, state, nullptr, 1, 0, {}), "uniform speed can exceed an inactive interval minimum");
++        piece.stations[2].jerkSpeed = 0.9;
++        require(!spatialPiece(piece, limits, state, nullptr, 1, 0, {}), "second half station must reject excessive speed");
+     }
+
+     void testSpatialPlanning() {
+@@ -1702,6 +1729,7 @@
+     testVelocityReachability();
+     testSpatialReachability();
+     testSpatialHeadroom();
++    testSpatialStationCaps();
+     testSpatialPlanning();
+     testPathInputValidation();
+     testMultiPiecePathPlanning();

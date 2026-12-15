@@ -1061,7 +1061,10 @@ namespace ngc {
                     if (crossedChunk && tick + 1 < ticksThisPeriod) {
                         m_executorRefillRequested.store(true, std::memory_order_release);
                         m_executorBatchActive.store(false, std::memory_order_release);
-                        while (m_executorRefillRequested.load(std::memory_order_acquire)
+                        // One accelerated batch may consume several short rolling
+                        // windows. Wait for supply at each refill, just as at batch start.
+                        while ((m_executorRefillRequested.load(std::memory_order_acquire)
+                                || (multiplier > 1 && m_rollingSupplyActive.load(std::memory_order_acquire)))
                                && m_timedExecutionActive.load(std::memory_order_relaxed)) {
                             std::this_thread::yield();
                         }

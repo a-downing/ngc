@@ -2083,12 +2083,12 @@ private:
                 const auto filled = operation.pumped > 0;
                 m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
                 copyTimingSnapshot();
-                m_runtime.releaseRefillOpportunity();
                 m_runtime.setRollingSupplyActive(
                     m_runtime.tickMultiplier() > 1
                     && !m_machineSession.programExecution().stopRequested()
                     && m_machineSession.driver().hasUnpublishedRollingContinuation()
                     && !m_machineSession.driver().hasPendingPublication());
+                m_runtime.releaseRefillOpportunity();
                 if(filled) {
                     lock.unlock();
                     std::this_thread::yield();

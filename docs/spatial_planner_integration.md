@@ -23,6 +23,289 @@ benchmark](program_benchmark.md#shortened-adaptive-pockets-results),
 The 12.423 s gap from whole-chain Spatial to the adaptive geometric lower
 bound is a separate comparison. It does not establish achievable savings.
 
+### Using the offline winners to improve Spatial
+
+These experiments start from PathTempo 0c895ab. Apply the group patch
+first, then choose one of the two alternative handoff patches.
+Use an isolated checkout with the phase exporter in NGC. Rebuild the
+library and consumers together after each change. Do not combine with
+the earlier station cap experiment.
+
+```sh
+git -C path_tempo apply ../tools/spatial_group_search.patch
+cmake --build build --target path_tempo_tests ngc_simulation_diagnostic
+git -C path_tempo apply ../tools/spatial_speed_search.patch
+cmake --build build --target path_tempo_tests ngc_simulation_diagnostic
+```
+
+The [offline reference](program_benchmark.md#regional-results) showed
+that both ends of a junction blend can carry large accelerations while
+the middle stays slow. The earlier pointwise jerk trial left curvature
+and per-axis restrictions uniform. At timing piece 3060 they limited
+entry to about 0.285 in/s even though the offline winner entered near
+0.422 in/s. Making all these caps local in Newton improved the paired
+region but increased whole-chain G64 time from 158.799000 to 159.751564 s.
+
+The [group search](../tools/spatial_group_search.patch) keeps the original
+Newton solution. After group refinement it tries a three-piece profile
+with higher speed at both outer joins and rebuilds both neighboring
+transitions. It varies the middle speed, accelerations, average acceleration
+and jerk switch time. A trial must shorten all five pieces in aggregate
+with fixed outer states. It checks the local geometric caps at stations
+and bracketing phase endpoints and keeps sampled coupled checks and the
+production materialization and stop proofs. It retains the corrections
+on acceleration and jerk for each piece.
+
+The [broader alternative](../tools/spatial_handoff_search.patch) varies
+one shared velocity and acceleration between two curved pieces. Without
+extra reserve the resulting 100% whole-chain G64 time was 158.187439 s.
+Of 4,575 pieces with changed durations, 80 failed denser replay, including
+73 that previously passed. The second patch reserves 0.1% on path
+acceleration and local speed and 2% on coupled path jerk for those trials.
+These margins are empirical. Neither patch certifies continuous feasibility.
+
+Shortened adaptive pockets, 100% programmed feed, whole-chain Spatial,
+velocity-targeted smoothing. Each duration below is G64 motion only.
+The arc region extends back to timing piece 2940 because the additional
+search changed the state at 2944. All listed regions have matching outer
+velocity and acceleration. The table uses inclusive zero-based indices.
+In these first two tables “Both” means group plus the broader alternative.
+
+| Timing pieces | Production (s) | Group search (s) | Both searches (s) |
+| --- | ---: | ---: | ---: |
+| Cluster spline 282–285 | 0.091036 | 0.091036 | 0.090795 |
+| Arc region 2940–2948 | 0.148105 | 0.148105 | 0.147478 |
+| Paired blends 3059–3067 | 4.484827 | 4.382949 | 4.382949 |
+| Entire G64 chain | 158.799000 | 158.493937 | 158.255861 |
+
+The group search moved the first blend's entry from 0.256 to 0.423 in/s
+with tangential acceleration -8.75 in/s². Its paired duration was within
+0.319 ms of the grid 17 offline candidate with the extra geometric cap.
+All 27 pieces with changed duration for the group search and all 4,134
+pieces with changed phases for both searches passed the offline replay at
+129 geometry samples per piece and 8,193 time samples per phase, including
+the isolated geometric jerk term. This comparison covers changed motion
+on this one whole-chain input only.
+
+Rolling Spatial on the same shortened program, scaling F words. Total
+planned seconds include G64, rapids and fixed commands and exclude probes,
+waits and computation. Each experiment used three alternating Release
+runs per build against its own production control, with CSV export off.
+Planning columns are elapsed milliseconds, production then experiment.
+
+| Feed | Search | Production total (s) | Trial total (s) | Saved (s) | Median planning (ms) | Slowest window (ms) |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 50% | Group | 256.664054 | 256.426307 | 0.237747 | 427 / 432 | 15.4 / 16.0 |
+| 100% | Group | 172.635507 | 172.342115 | 0.293392 | 434 / 423 | 28.0 / 28.0 |
+| 150% | Group | 162.426589 | 162.097599 | 0.328990 | 415 / 414 | 44.7 / 41.3 |
+| 50% | Both | 256.664054 | 256.299795 | 0.364259 | 434 / 472 | 15.8 / 16.8 |
+| 100% | Both | 172.635507 | 172.128415 | 0.507092 | 431 / 501 | 29.6 / 34.1 |
+| 150% | Both | 162.426589 | 161.886327 | 0.540262 | 411 / 505 | 45.7 / 58.6 |
+
+At programmed feed on `g64_dense_timing_test.ngc` one rolling comparison
+gave 1.773969 s total for production and group search, and 1.773967 s
+with both. Both experimental PathTempo test executables passed. Keep
+the broader search experimental given the higher planning cost, especially
+at 150% feed, and the limited evidence for the empirical reserve.
+
+### Lower-cost handoff search
+
+The [speed-only alternative](../tools/spatial_speed_search.patch) keeps
+the shared acceleration fixed. It tries up to five speed increases in
+descending order, stopping at the first pair of valid transitions with
+lower combined duration. The broader alternative tried up to 25 combinations.
+Both retain the same empirical reserves. The reference for each comparison
+is Spatial with directional headroom at PathTempo 0c895ab.
+
+On the shortened adaptive pockets input at 100% programmed feed,
+whole-chain G64 motion fell from 158.799000 to 158.288345 s with group
+plus speed-only search. The cluster, expanded arc and paired blend regions
+above took 0.090747, 0.147476 and 4.382949 s with unchanged outer states.
+All 3,806 pieces with changed phases passed dense sampled replay, including
+the separate geometric jerk check. The PathTempo test executable passed.
+
+Three alternating Release runs per build with rolling Spatial, scaled F
+words, velocity-targeted smoothing and CSV export off. Total planned motion
+includes G64, rapids and fixed commands and excludes probes, waits and
+planning. Planning is elapsed time, reference then trial.
+
+| Feed | Reference total (s) | Group + speed total (s) | Saved (s) | Median planning (ms) | Slowest window (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 50% | 256.664054 | 256.315543 | 0.348511 | 437 / 446 | 110.2 / 22.3 |
+| 100% | 172.635507 | 172.153635 | 0.481872 | 439 / 461 | 29.7 / 29.6 |
+| 150% | 162.426589 | 161.906568 | 0.520021 | 439 / 424 | 50.3 / 48.0 |
+
+The 50% reference maximum was an outlier. These short runs do not
+establish worst-case cost or a planning speedup. One rolling pair at
+programmed feed on g64_dense_timing_test.ngc gave 1.773969 s total for
+both builds. Validation on unrelated paths remains limited.
+
+For independent replay of changed motion, use the same program, feed
+and configuration in both builds. Save diagnostic stdout as PREFIX.log
+for each export. Use `--whole-chains --mode=spatial --smoother=velocity-targeted`
+and `--time-law-distribution=PREFIX` with `--geometry-divisions=128`
+for the reference and 16 for the candidate. From the repository root run
+`python -B tools/check_spatial_search.py REFERENCE_PREFIX CANDIDATE_PREFIX`.
+The checker reads the exported axis limits and requires the fixture scalar
+limits of 10 and 500. It samples 8,193 times per jerk phase. It does not
+verify unchanged pieces or establish feasibility between samples.
+
+### Rosette stress test
+
+The original input `Rosette-1200k.nc` before adding G64 had SHA-256
+`d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464`.
+It contains 1,200,000 spiral moves covering 111,505.825 mm at F3600
+after a plunge at F300. All runs used 100% programmed feed. The isolated
+Simulation configuration allowed Y down to -3 inches (-3.1 for the
+joints) and Z up to 0.25 inches to accommodate the file origin. All
+dynamic limits were unchanged.
+
+As supplied, NGC uses exact stops. A fixture-specific reader passed the
+linear moves directly to TrajectoryCompiler, skipping the zero-distance
+G0 X0 Y0. Planned spiral motion was 73,703.226217 s, plunge 1.824624 s,
+rapids 0.686004 s and fixed commands 0 s, totaling 73,705.736845 s.
+There was no G64 motion. Reading and compiling the moves took 15.738 s
+elapsed, excluding normal interpretation, geometry preparation and playback.
+
+For rolling Spatial, insert `G64 P0.005` immediately before `F3600` in
+a copy. P is in millimeters. Keep the plunge exact. Use velocity-targeted
+smoothing and 5 s lookahead. A separate trial with P0.0254 before the
+first rapid failed initial quintic fitting. At P0.005 accelerated playback
+at 1000x stopped advancing while waiting for a backend held event in both
+builds. The direct benchmark instead passes GeometryStreamProducer output
+to TrajectoryPlanner and discards completed plans. On the first 12,001
+spiral moves plus retract the reference matched Simulation at 449.520627 s
+total planned duration.
+
+With the direct benchmark both the reference and group plus speed search
+completed 188 windows before repeated local timing failures. The harness
+stopped retries above 15 s of retained nominal motion. Each recorded 433
+failed prefix probes. The partial planned durations are not program totals.
+The last failure reproduced independently with zero endpoint accelerations,
+length 0.00041010443318611225 in, entry and cap 0.21800030643535553 in/s,
+exit 0.21781632982553256 in/s, acceleration limit 7.03818972773396 in/s²
+and jerk limit 207.78894069280432 in/s³.
+
+Two isolated builds retried failed scalar solves with a symmetric jerk
+profile for zero endpoint accelerations and nonnegative speeds. For
+positive speed sum, each phase lasts h = length / (v0 + v1), with
+j = (v1 - v0) / h² followed by -j. Require both speeds within the cap,
+|j| within the jerk limit and |j| h within the acceleration limit.
+Keep the existing phase, endpoint and downstream planner checks.
+Both builds used this fallback for the same four transitions, completed
+371 windows and passed the PathTempo tests. Production remains unchanged.
+
+One sequential Release run per build. Both include the fallback. Elapsed
+planner time is accumulated inside TrajectoryPlanner. Process wall time
+includes file loading, interpretation and geometry preparation. Throughput
+counts spiral moves per process wall second. Peak working set covers the
+entire benchmark process.
+
+| Measure | Spatial | Spatial + group and speed search |
+| --- | ---: | ---: |
+| G64 spiral (s) | 30,978.681080 | 30,978.628571 |
+| Exact plunge (s) | 1.824624 | 1.824624 |
+| Rapids (s) | 0.686004 | 0.686004 |
+| Fixed commands (s) | 0 | 0 |
+| Total planned (s) | 30,981.191708 | 30,981.139199 |
+| Elapsed planner (s) | 225.443 | 263.375 |
+| Slowest completed window (ms) | 903 | 980 |
+| Process wall time (s) | 377.578 | 415.750 |
+| Spiral moves/s | 3,178 | 2,886 |
+| Peak working set (MiB) | 2,167 | 2,140 |
+
+The search saved 52.509 ms of motion and added 37.932 s of planning
+on this input. The more significant finding is the shared scalar timing
+failure. The direct runs do not establish continuous constraint feasibility
+between samples or successful end-to-end playback.
+
+#### Rosette Ruckig reproducer
+
+All four failures reproduce directly in the bundled Ruckig with one
+degree of freedom, default position control, initial position zero, zero
+endpoint accelerations and maximum velocity equal to the faster endpoint.
+Inputs are in inches and seconds. Columns give target position, initial
+velocity, target velocity, maximum acceleration and maximum jerk.
+
+```text
+0.00041010443318611225 0.21800030643535553 0.21781632982553256 7.03818972773396 207.78894069280432
+0.0004101006067428359  0.1580533916524308  0.15720733101607764 10               500
+0.00041010415982847684 0.20216692450069243 0.20197888437465528 6.6841365453753205 182.63469653211746
+0.00041009976607121046 0.15259744608314896 0.15349491791928804 10               500
+```
+
+In `PositionThirdOrderStep1::time_all_none_acc0_acc1`, the positive-jerk
+NONE candidate has a positive first phase starting at the speed cap or
+a positive last phase ending at the cap. With zero endpoint acceleration
+its interior peak exceeds the cap by J times that phase duration squared.
+All four excesses (1.03e-13 to 6.38e-13 in/s) pass `Profile::check`
+with v_eps = 1e-12. This leaves four candidates including a valid VEL
+profile. The NONE and VEL candidates have the same direction, so the
+four-profile duplicate checks in `Block::calculate_block` fail and
+Ruckig returns -110. In a diagnostic build, excluding just that
+over-cap NONE candidate left three candidates and selected the VEL
+profile in all four cases without the analytical fallback. This test
+did not change the bundled library.
+
+Standalone Clang Release builds of unmodified Ruckig v0.19.4 (a8db97a)
+and upstream 4b30fdc both accepted all four inputs with current and target
+limit checks enabled, then returned -110 from calculate in all four cases.
+These reproductions use only the one-axis Ruckig API.
+
+### Sampled speed caps within knot intervals
+
+The [experimental patch](../tools/spatial_station_caps.patch) applies to
+PathTempo 0c895ab. Production still uses uniform interval caps. In a separate
+checkout, run `git -C path_tempo apply ../tools/spatial_station_caps.patch`
+from the NGC root and rebuild PathTempo and its consumers together. The patch
+changes private station data. Run `path_tempo_tests` and compare Release
+Simulation runs against the unpatched build using the same inputs.
+
+Only the full geometric jerk coefficient cap varies. Each differential
+station uses the cube root of path jerk divided by the magnitude of the
+third derivative, with no extra restriction for zero magnitude. Programmed,
+static, curvature and axis caps remain uniform. Build the conservative
+baseline first. With sampled corrections enabled, try the new caps on
+uncorrected coupled pieces with at least three stations and more than 0.1%
+variation. Newton uses one-sided endpoint caps and integrates its linear
+acceleration model to each interior sample on the nearer half. No new
+optimization variables are needed.
+
+The scalar transition solver still takes one speed limit, the highest
+sampled cap. Reject candidates that exceed local caps at differential
+stations or either geometry bracketing a phase endpoint. Retain coupled
+checks, repair, materialization and stop proofs. Sampling does not prove
+the envelope between stations. The reported piece limit is now a ceiling,
+so it cannot reconstruct the envelope by itself.
+
+On shortened adaptive pockets at 100% feed, whole-chain Spatial G64 motion
+fell from 158.799000 to 158.642558 s. Of 1,518 junction blend timing pieces,
+468 had a reported cap increase over 0.1% and 197 had an entry or exit speed
+above the old cap by more than one part per million. A separate trial using
+two nearby jerk metrics for the Newton midpoint instead of the worst across
+the interval saved another 0.014 s of total planned motion. It is excluded
+from the patch and rolling results.
+
+Three alternating Release runs per version on the same shortened program
+with rolling Spatial, velocity-targeted smoothing and scaled F words.
+Total planned seconds include G64, rapids and fixed commands and exclude
+probes, waits and planning. Planning is elapsed time with CSV export off.
+Paired values show production then prototype.
+
+| Feed | Total planned program (s) | Saved (s) | Median planning (ms) | Slowest window (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| 50% | 256.664054 / 256.522562 | 0.141492 | 411 / 418 | 13.8 / 14.4 |
+| 100% | 172.635507 / 172.495124 | 0.140383 | 457 / 427 | 37.7 / 31.8 |
+| 150% | 162.426589 / 162.348355 | 0.078234 | 417 / 448 | 54.8 / 64.7 |
+
+Motion totals repeated. At 50% feed the prototype retained the baseline
+on two of 45 published windows versus one in production. All published
+windows accepted Spatial at 100% and 150%. A single rolling pair on
+`g64_dense_timing_test.ngc` at programmed feed gave 1.773969 s total
+planned motion for both. The small gains and mixed planning times favor
+keeping this experimental. The old offline comparison freed blend boundary
+states as well, so its gains cannot be attributed to varying caps alone.
+
 ### Directional speed headroom in Spatial
 
 PathTempo now credits the available speed on the side where acceleration
@@ -252,7 +535,24 @@ count and reduced the average from 50.83 to 26.47 ms. Total planned
 motion differed by only 0.26 s. Try to achieve similar latency at the
 original feed while measuring the effect on total program duration.
 
-**Current behavior.** In [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h),
+**Timing-piece policy.** The production planner now targets 350 timing
+pieces per rolling prefix. It counts one per spline knot interval and one
+per unsplit primitive. An open chain needs 700 before the first search.
+The planner looks for a retained line interior or cluster spline knot at
+or beyond 350 pieces, reserving at least 350 pieces for the suffix. A
+line split leaves part of the line on each side. At chain end the planner
+can use a shorter suffix and drains remaining motion before reading the
+next message. If no rolling cut succeeds it waits for more geometry or
+compiles the ended chain to rest. The target is a workload estimate,
+with no minimum execution time or guaranteed upper bound on CPU time.
+
+The producer also publishes pending continuous geometry at an eligible
+anchor after accumulating 128 timing pieces, even if nominal time is
+short. This changes batching only. The stop proof still uses predicted
+duration and the configured lookahead. Infinite lookahead preserves the
+diagnostic whole-chain mode.
+
+**Previous baseline.** In [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h),
 `shouldPlanRollingPrefix()` normally waits for twice the configured
 lookahead in nominal duration. The checked-in five-second setting gives
 a ten-second trigger. Ended chains are handled separately.
@@ -264,7 +564,7 @@ limit. Other pieces use nominal duration. This estimate omits dynamic
 coupling and can differ from final motion time. The geometry producer's
 192-source reconstruction window is independent of trajectory lookahead.
 
-**First experiment.** Keep the current policy as a baseline. Compare it
+**Alternative experiment.** Keep the previous policy as a baseline. Compare it
 against using accumulated predicted duration for the initial rolling
 trigger, retaining the same lookahead and candidate rules. Preserve nominal
 duration for diagnostics and existing proof logic. Update the estimate
@@ -274,7 +574,7 @@ shortened pockets, Rosette 100k and the full 1.2M at the original feed.
 Use the [benchmark settings](program_benchmark.md#rolling-spatial-window-benchmarks).
 Alternate runs, hold geometry settings fixed and record the build revision.
 
-**Second experiment.** If long windows persist, compare a work budget
+**Further work.** If long windows persist, compare a work budget
 based on timing pieces and source commands or markers. Measure how
 correction passes, materialization, subdivisions and failed cut attempts
 affect the estimate. A trigger by itself cannot limit work when no cut is

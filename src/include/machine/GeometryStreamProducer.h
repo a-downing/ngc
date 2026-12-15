@@ -79,6 +79,7 @@ namespace ngc {
         std::map<PreparedCommandId, PreparedCommandRecord> m_commandRecords;
         std::vector<PreparedPathPiece> m_pendingPieces;
         double m_pendingDuration = 0.0;
+        std::size_t m_pendingTimingPieces = 0;
         std::set<PreparedCommandId> m_activatedCommands;
         // A short anchor is shared at its midpoint. Keep a suffix for the next fit.
         static constexpr std::size_t reconstructionWindow = 192;
@@ -141,6 +142,7 @@ namespace ngc {
             tag(piece);
             if(piece.programmedFeed > 0.0)
                 m_pendingDuration += piece.length() / piece.programmedFeed;
+            m_pendingTimingPieces += piece.timingPieceCount();
             m_pendingPieces.push_back(std::move(piece));
         }
 
@@ -197,6 +199,7 @@ namespace ngc {
             ++m_diagnostics.slicesPublished;
             m_pendingPieces.clear();
             m_pendingDuration = 0.0;
+            m_pendingTimingPieces = 0;
             pruneCommandRecords();
             return true;
         }
@@ -269,7 +272,11 @@ namespace ngc {
             for (std::size_t index = 0; index < outgoing; ++index) {
                 appendPending(std::move(prepared->pieces[index]));
             }
-            if (m_pendingDuration >= m_policy.publishNominalDuration && !publishPending()) {
+            // Dense, fast paths can accumulate thousands of pieces in a fraction
+            // of a second. Publish at an anchor without changing the prepared curves.
+            constexpr std::size_t PUBLISH_TIMING_PIECES = 128;
+            if ((m_pendingDuration >= m_policy.publishNominalDuration || m_pendingTimingPieces >= PUBLISH_TIMING_PIECES)
+                && !publishPending()) {
                 return false;
             }
             appendPending(std::move(prepared->pieces[outgoing]));

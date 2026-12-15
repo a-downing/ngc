@@ -72,21 +72,23 @@ scalar column always uses the coarse grid.
 ## Investigating the gap
 
 Run python -B tools/program_benchmark.py program.ngc --diagnose-gap to
-compare six LPs per whole G64 chain on the same adaptive grid. This is
-an offline experiment. The summary table retains the original benchmark.
+compare seven LPs per whole G64 chain on the same adaptive grid. The
+continuous geometric summary uses the strongest of the first three
+results and the scalar bound. The scalar table is unchanged.
 
 1. Solve the original continuous geometric relaxation.
 2. Account for time spent accelerating and braking inside each cell.
    At distance s along a cell of length d, squared speed cannot exceed
    min(V^2, x0 + 2As, x1 + 2A(d-s)). Integrate the reciprocal speed and
    add supporting planes in the endpoint squared speeds x0 and x1.
-3. Reconstruct PathTempo's initial velocity caps from the prepared geometry
+3. Add the jerk-limited time envelope described below.
+4. Reconstruct PathTempo's initial velocity caps from the prepared geometry
    at 16 subdivisions per knot interval, including axis limits.
-4. Apply Spatial's final piece velocity caps after corrections.
-5. Also apply its scalar acceleration caps.
-6. Also apply its scalar jerk caps.
+5. Apply Spatial's final piece velocity caps after corrections.
+6. Also apply its scalar acceleration caps.
+7. Also apply its scalar jerk caps.
 
-Stages 3 through 6 change the problem. They keep the machine vector limits
+Stages 4 through 7 change the problem. They keep the machine vector limits
 unchanged. The incremental differences depend on ordering and do not
 measure recoverable savings. Local primal timing gaps can be negative
 since adjacent pieces trade time. The separate straight-line check holds
@@ -95,7 +97,215 @@ fastest jerk-limited ramps to and from the speed cap. It skips lines
 without sufficient distance for those ramps. It does not test whether
 other boundary states would be faster.
 
+### Jerk-limited time envelope
+
+For each end of a cell, measure time s inward. The initial acceleration
+B is the entry acceleration or the negative of the exit acceleration.
+For a window of length h the distance traveled equals
+`h sqrt(x) + integral((h-s) b(s), s=0..h)`, where x is squared endpoint
+speed. The two windows together fit within a known minimum cell time,
+even when the LP later changes its timing. Allow the intervening motion
+to travel at the speed cap V.
+
+The first cut bounds acceleration by B + J s up to a fixed switch, then
+by A. The second accounts for the need to reduce acceleration near V.
+Add the nonnegative quantity `r (V - speed(h))/2` to the distance with
+`0 <= r <= h`. The acceleration weight becomes `h - r/2 - s`. On the
+last r seconds it integrates to zero, and integration by parts with
+jerk at least -J bounds the weighted integral by `J r^3/12`. On the
+earlier portion the weight stays positive, so the first cut's acceleration
+bound still works. A tangent upper bound on sqrt(x) makes both distance
+inequalities linear. The trial solution only selects window lengths,
+switches and tangents. These cuts need no assumed motion interpolant.
+
+### Results with directional headroom
+
+NGC 7951aba, shortened adaptive pockets as described below, 100% programmed
+feed, whole-chain Spatial, velocity-targeted smoothing, 10,368 adaptive
+intervals. All values are G64 motion seconds, excluding rapids, fixed
+commands, probes, waits and computation.
+
+| Model | G64 seconds |
+| --- | ---: |
+| Original continuous geometric relaxation | 147.310621 |
+| Add acceleration and braking envelope | 151.324723 |
+| Add both jerk cuts | 151.625053 |
+| Also impose Spatial's final scalar speed, acceleration and jerk caps | 156.113830 |
+| Whole-chain Spatial trajectory | 158.799000 |
+
+The jerk cuts raised the bound by 0.300330 s. The remaining difference
+is 7.173947 s under the continuous geometric relaxation and 2.685170 s
+with frozen scalar caps. Neither difference measures attainable savings.
+Production checks sampled geometry and permits some sub-servo exceptions.
+The numerical dual for the continuous model cannot certify a production
+optimality gap.
+
+## Offline dynamic programming reference
+
+Build the Release diagnostic with phase export. Use a trusted Simulation
+program as above. The following ranges refer to the shortened adaptive
+pockets input without N25870 and N25880. Each range indexes the whole
+export from zero, including the first timing piece and excluding the last
+index. Keep each search inside one continuous chain. Use one BLAS thread
+for the small dense refinement problems.
+
+```sh
+cmake --build build --target ngc_simulation_diagnostic
+python -B tools/test_spatial_dp.py
+python -B tools/spatial_dp.py short.ngc 282:286 2944:2949 3059:3068 --output search.json
+python -B tools/spatial_dp.py short.ngc --replay search.json
+python -B tools/spatial_dp.py short.ngc 3059:3068 --geometric-cap --output capped.json
+```
+
+[The search](../tools/spatial_dp.py) fixes the two outer Spatial states.
+At interior boundaries it grids velocity and tangential acceleration,
+including Spatial coordinates and a second velocity grid within one eighth
+of the speed cap on either side of Spatial. Sizes 5, 9 and 17 are nested.
+Each edge traverses one timing piece. The choices are the actual exported
+Spatial phases, analytical straight-line ramps with cruise where possible,
+and pairs of constant-jerk phases switching at 20%, 35%, 50%, 65% or 80%
+of the duration. For fraction f and duration T the middle acceleration is
+`2(v1-v0)/T - f a0 - (1-f) a1`. Solve the resulting quadratic distance
+equation for both positive times. The search enforces programmed and static
+feed, scalar acceleration 10 and jerk 500, coupled path and axis limits.
+It does not import Spatial's conservative corrected scalar caps.
+
+Backward dynamic programming minimizes remaining time over those edges.
+After cheap rejection tests, validate each winning path and remove failing
+edges until the cheapest remaining path passes or the graph disconnects.
+This finds the finite graph minimum for the sampled checks. It cannot
+certify the continuous optimum. Memory grows rapidly with grid size,
+especially for interior retained lines. The optional continuous SLSQP
+refinement keeps the same phase counts and can fail or worsen timing.
+Save only the faster validated path per grid. Each JSON phase records
+duration, starting velocity, starting acceleration and jerk in that order.
+
+Check scalar speed extrema analytically. Check geometry at phase endpoints
+and 2,049 equally spaced times per phase using cubic interpolation of 65
+geometry samples per timing piece. Replay uses 8,193 times and 129 geometry
+samples. Neither check proves continuous feasibility or verifies production
+axis-polynomial materialization, stop tails or rolling handoffs.
+
+### Regional results
+
+100% programmed feed, shortened adaptive pockets, whole-chain Spatial
+with velocity-targeted smoothing. All values are local G64 motion seconds
+with the same outer states. No rapids, fixed commands or planning time.
+
+| Region | Spatial | Grid 5 | Grid 9 | Grid 17 | Best including refinement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Cluster spline 282–285 | 0.091036 | 0.090585 | 0.090585 | 0.090585 | 0.090190 |
+| Arc, junction blend, arc 2944–2948 | 0.103639 | 0.103639 | 0.100749 | 0.098850 | 0.097350 |
+| Paired blends and three lines 3059–3067 | 4.484827 | 4.379204 | 4.378068 | 4.369908 | 4.369908 |
+| Same pair with extra pointwise geometric cap | 4.484827 | 4.426301 | 4.398073 | 4.382630 | 4.382630 |
+
+Every saved candidate passed denser replay. Continuous refinement failed
+on the paired region. Four of its original Spatial edges failed the nominal
+jerk check on the interpolated geometry, peaking around 503.225 in/s³
+against 500. NGC reports a 1% dynamic tolerance. The other regions retained
+all original edges. Grid 17 for the uncapped pair used 4,864 states and
+933,625 candidate edges after initial screening. One search took 12.4 s
+elapsed, excluding export and continuous refinement.
+
+The grid 17 pair traversed each blend from about 0.422 in/s with
+acceleration -7.5 in/s² to 0.422 in/s with acceleration +7.5 in/s².
+Spatial used about 0.256 in/s at both joins. The isolated geometric
+term reached about 765 in/s³ while coupled path jerk stayed below
+485 in/s³ on the blends. Adding the isolated pointwise cap cost 0.012722 s
+on that grid. The comparison covers one region, with no whole-program
+savings estimate. Avoid adding the overlapping individual blend results.
+
+## Reconstructing the relaxed motion
+
+Run the following with a fresh CSV filename. The diagnostic uses whole-chain
+Spatial and excludes everything outside G64 motion.
+
+```sh
+python -B tools/program_benchmark.py program.ngc --reconstruct cells.csv
+```
+
+The [reconstruction tool](../tools/reconstruct_bound.py) exports the final
+LP solution on the jerk-envelope grid and then solves the same problem with
+two additional necessary conditions. Each mode has one row per LP cell,
+including the two extra rest-end subdivisions when present. Sum `seconds`
+within one mode for the primal duration. The `piece_*` comparisons repeat
+within a timing piece. Count each (plan, piece_index) once. The dual is
+reported separately and the last primal may still violate pending cuts.
+
+For each cell, fit a quintic distance polynomial through both endpoint
+positions, speeds and accelerations. Sample it at 129 equally spaced times.
+Use the chain rule with cubic interpolation of the 17 exported derivative
+samples per timing piece. Keep both sides of joins separate. Ratios above
+1.00001 count as violations. The CSV records the time of peak coupled jerk
+as a fraction of cell time. These checks describe this interpolant only.
+They cannot certify motion between samples or establish global optimality.
+
+Two other checks do not depend on the quintic.
+
+- At fixed duration T, acceleration, speed and distance determine three
+  moments of the normalized jerk `(1 + jerk/J)/2` on the unit interval.
+  A function between zero and one with fixed mass has extreme first moments
+  when concentrated at either end. At fixed centroid its smallest second
+  moment fills a centered interval. Apply the same test to the complement
+  for the opposite inequality. The CSV reports the first failed condition.
+- With duration free, bound the earliest possible handoff using speed,
+  acceleration and jerk limits and the first-moment inequalities. Inside
+  that guaranteed time, bound speed from both ends using maximum positive
+  and negative jerk. Check for unavoidable overspeed or reversal, and
+  integrate the positive minimum speed over disjoint end windows. If
+  that travel exceeds the cell length, adding time cannot help without
+  changing the boundary states. These are numerical exclusion tests
+  under the scalar model. Passing them leaves feasibility undecided.
+
+For cells still in contention, try the original time and 49 logarithmically
+spaced increases from 0.0001% through 100%. The first passing quintic gives
+`sampled_seconds`. Blank means no candidate found or the boundary states
+were excluded. This search cannot determine minimum repair time.
+
+The second LP reserves speed for unavoidable acceleration over fixed
+windows no longer than the minimum cell time. It also tightens the mean
+acceleration constraint. The acceleration is bounded above by a tent
+of slopes +J and -J from the endpoint accelerations. Spatial averaging
+weights time by speed/distance, at most V/d. Even concentrating this
+weight around the tent peak leaves mean absolute time offset at least
+d/(4V). Subtract Jd/(4V) from the peak and repeat for negated acceleration.
+Neither cut relies on a failure of the chosen interpolation.
+
+### Reconstruction results
+
+Shortened adaptive pockets at 100% programmed feed, whole-chain Spatial
+158.799000 s G64 motion only. The 10,368 adaptive intervals produced
+10,370 LP cells. The failure columns overlap.
+
+| LP mode | Numerical lower bound (s) | Fixed-time scalar jerk failures | Fixed states excluded at every duration | Sampled quintic coupled jerk failures |
+| --- | ---: | ---: | ---: | ---: |
+| Jerk envelope | 151.625053 | 6,548 | 6,191 | 7,908 |
+| Additional reachability cuts | 151.841924 | 6,334 | 6,278 | 7,338 |
+
+In the first LP, 4,821 cells forced overtravel and 1,710 forced overspeed,
+with 340 in both sets. The time search found longer sampled quintics on
+2,377 cells adding 0.745636 s. After the new cuts it found 2,530 adding
+0.592863 s. These are partial searches on different subsets. Neither
+sum can be added to the dual to obtain a stronger bound or a feasible plan.
+
+| Geometry | Spatial G64 (s) | First LP primal (s) | Second LP primal (s) |
+| --- | ---: | ---: | ---: |
+| Junction blends | 23.682166 | 20.809833 | 20.866701 |
+| Retained lines | 53.814167 | 51.758076 | 51.813488 |
+| Cluster splines | 69.423699 | 67.748684 | 67.842909 |
+| Retained arcs | 11.878969 | 11.308459 | 11.318826 |
+
+On source line 2099 the first LP takes 0.047908 s less than Spatial on
+retained line 666. The LP enters and leaves near 0.501 in/s while Spatial
+uses 0.256 in/s. Three of the four LP cells on the line and all four
+cells in the preceding timing piece have excluded boundary states.
+These differences locate optimistic regions. They do not establish
+recoverable savings. The additional cuts raise the bound by 0.216871 s
+but the optimizer moves to other infeasible states.
+
 ## Shortened adaptive pockets results
+
+These earlier results predate directional headroom and the jerk envelope.
 
 The measured Simulation input was a copy of `adaptive_pockets.ngc` without
 the two final retracts at N25870 and N25880. The original run encountered
@@ -205,6 +415,12 @@ reconstruction, PathTempo `55547dd` and Ruckig `1be60cc` completed the
 1,200,000 relief moves in the local simulation fixture `Rosette-1200k.nc`.
 The original file SHA-256 is
 `d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464`.
+
+The local metric file now includes `G64 P0.127` immediately after the
+units line. Its SHA-256 is
+`21e55b3ee439459f80e2834cb13ffbe434a8718ba054d8ca53f5bf4d30995f38`.
+Skip the insertion below when starting from that version. The coordinate
+translations are still needed for the isolated Simulation fixture.
 
 For reproduction, copy the repository's machine.toml, tool_table.txt and
 autoload directory into an isolated Simulation directory. In a copy of the
@@ -344,3 +560,37 @@ Local artifacts, if still present, are in `build/adaptive-spatial-check/`
 (`adaptiveFull-*`, `pocketsFull-*`, `pocketsShort-*`) and
 `build/rosette-spatial-005/` (`prefix1200000.log` and `compare0.log`
 through `compare3.log`). The original Rosette input is untracked.
+
+### Timing-piece window comparison
+
+These paired Windows Clang Release runs use the same Simulation inputs
+and options as the rolling benchmarks above. Each pair gives the previous
+nominal-duration policy followed by the 350-piece policy, one run each.
+Both builds used the working tree based on NGC `8894e17` and PathTempo
+`55547dd`. Each Rosette input contains the first 30,000 relief moves
+with the original plunge and a final retract. Only the relief feed changes.
+The dense line fixture uses G20, G64 P0.00001 and F180, followed by
+2,100 absolute G1 moves along X in 0.0001-inch increments and M30.
+
+| Input | Windows | Mean window (ms) | Max window (ms) | Total planning (ms) | Planned program (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rosette 3600 mm/min | 8 / 23 | 59.16 / 23.70 | 89.10 / 36.40 | 474 / 545 | 215.192 / 215.668 |
+| Rosette 1828.8 mm/min | 16 / 23 | 30.51 / 22.72 | 46.60 / 27.16 | 489 / 523 | 214.934 / 215.160 |
+| Adaptive | 26 / 14 | 16.73 / 29.93 | 28.26 / 44.37 | 436 / 420 | 208.050 / 207.767 |
+| Pockets | 21 / 22 | 21.67 / 25.57 | 27.40 / 37.83 | 456 / 564 | 174.145 / 174.094 |
+| Dense line | 1 / 24 | 228.66 / 18.49 | 228.66 / 22.84 | 229 / 444 | 1.274 / 1.044 |
+
+Both Rosette feeds produced 22 prefixes of 350 pieces and a final 206.
+Mean latency became much less sensitive to feed, at a cost of more total
+planning and slightly longer motion. Adaptive reached 478 pieces and
+Pockets reached 456 because eligible cuts can occur later. Both recorded
+higher maximum latency. These observations do not establish a deadline.
+
+The dense line had 23 accepted rolling cuts plus the terminal window.
+The sampled diagnostic printed only 23 PLAN lines. Its middle windows
+typically supplied about 42 ms of motion. Earlier trials ran out of queued
+motion. The final planner estimates the distance to accelerate and stop
+before trying short line handoffs, then compiles both sides for verification.
+Accelerated Simulation also checks rolling supply at mid-batch refills.
+Five additional 1x runs and three additional 50x runs completed without
+underrun. Physical Machine performance was not measured.

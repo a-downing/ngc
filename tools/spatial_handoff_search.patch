@@ -1,0 +1,112 @@
+--- a/src/Planner.cpp
++++ b/src/Planner.cpp
+@@ -1133,6 +1133,7 @@
+             return "sampled coupled-path constraint correction";
+         };
+
++        bool reserve = false;
+         const auto coupledTimeScale = [&](const LocalPiece &piece, const ScalarTransition &transition) -> std::expected<double, PlanningError> {
+             if (!piece.requiresCoupledCheck) {
+                 return 1.0;
+@@ -1148,7 +1149,7 @@
+             const auto checkState = [&](const LocalPiece::Station &station, const double velocity,
+                                         const double acceleration, const double jerk) {
+                 if (piece.uniformSpeed > 0) {
+-                    consider(velocity, station.stationSpeed, 1.0);
++                    consider(velocity, station.stationSpeed * (reserve ? 0.999 : 1.0), 1.0);
+                 }
+                 auto accelerationSquared = 0.0;
+                 auto jerkSquared = 0.0;
+@@ -1164,8 +1165,8 @@
+                     consider(std::abs(coordinateJerk), limits.coordinateJerk[axis], 1.0 / 3.0);
+                 }
+
+-                consider(std::sqrt(accelerationSquared), limits.pathAcceleration, 0.5);
+-                consider(std::sqrt(jerkSquared), limits.pathJerk, 1.0 / 3.0);
++                consider(std::sqrt(accelerationSquared), limits.pathAcceleration * (reserve ? 0.999 : 1.0), 0.5);
++                consider(std::sqrt(jerkSquared), limits.pathJerk * (reserve ? 0.98 : 1.0), 1.0 / 3.0);
+             };
+
+             auto firstSegment = std::size_t {0};
+@@ -1903,6 +1904,81 @@
+                             }
+                         }
+                     }
++                    // Second experiment: vary one boundary between curved pieces.
++                    // Reserve extra authority for variation between stations.
++                    reserve = true;
++                    if (settings.applySampledCorrections) {
++                        for (std::size_t i = 1; i < localPieces.size(); ++i) {
++                            auto &l = localPieces[i - 1];
++                            auto &r = localPieces[i];
++                            if (!l.requiresCoupledCheck || !r.requiresCoupledCheck || l.stations.empty() || r.stations.empty() || l.uniformSpeed ||
++                                r.uniformSpeed) {
++                                continue;
++                            }
++                            auto best = boundaryStates[i];
++                            const auto old = best;
++                            const double lv =
++                                l.maximumVelocity == initialMaximumVelocities[i - 1] ? l.stations.back().stationSpeed : l.maximumVelocity;
++                            const double rv = r.maximumVelocity == initialMaximumVelocities[i] ? r.stations.front().stationSpeed : r.maximumVelocity;
++                            const double cap = std::min(lv, rv);
++                            if (cap <= old.velocity + 1e-6 || old.velocity < 0.6 * cap) {
++                                continue;
++                            }
++                            auto first = transitions[i - 1];
++                            auto second = transitions[i];
++                            const double A = std::min(l.maximumAcceleration, r.maximumAcceleration);
++                            const double step = std::min(cap - old.velocity, A * std::min(l.length, r.length) / old.velocity);
++                            if (lv > l.maximumVelocity) {
++                                l.uniformSpeed = l.maximumVelocity;
++                                l.maximumVelocity = lv;
++                            }
++                            if (rv > r.maximumVelocity) {
++                                r.uniformSpeed = r.maximumVelocity;
++                                r.maximumVelocity = rv;
++                            }
++                            const auto link = [&](std::size_t k) {
++                                for (double split : {0.5, 0.2, 0.8}) {
++                                    if (groups.splitTransition(k, split)) {
++                                        return true;
++                                    }
++                                }
++                                return false;
++                            };
++                            for (double scale : {1., 0.5, 0.25, 0.125, 0.0625}) {
++                                const double velocity = old.velocity + scale * step;
++                                if (velocity <= best.velocity) {
++                                    continue;
++                                }
++                                for (double acceleration :
++                                     {0., old.acceleration, old.acceleration - A / 8, old.acceleration + A / 8, old.acceleration / 2}) {
++                                    if (std::abs(acceleration) > A) {
++                                        continue;
++                                    }
++                                    boundaryStates[i] = {velocity, acceleration};
++                                    if (!link(i - 1) || !link(i)) {
++                                        continue;
++                                    }
++                                    if (transitions[i - 1].duration() + transitions[i].duration() + 1e-8 < first.duration() + second.duration()) {
++                                        best = boundaryStates[i];
++                                        first = transitions[i - 1];
++                                        second = transitions[i];
++                                    }
++                                }
++                            }
++                            if (best.velocity == old.velocity) {
++                                for (auto *p : {&l, &r}) {
++                                    if (p->uniformSpeed > 0) {
++                                        p->maximumVelocity = p->uniformSpeed;
++                                        p->uniformSpeed = 0;
++                                    }
++                                }
++                            }
++                            boundaryStates[i] = best;
++                            transitions[i - 1] = first;
++                            transitions[i] = second;
++                        }
++                    }
++                    reserve = false;
+
+                 } else {
+                     runSweeps(BOUNDARY_STATE_REFINEMENT_MAXIMUM_SWEEPS, BOUNDARY_STATE_REFINEMENT_DURATION_RESOLUTION, [&](const std::size_t station, double &improvement) {

@@ -140,22 +140,26 @@ def diagnose(chain, length, feed, acc, jerk, geometry, axes, gap):
         for field in ("velocity", "acceleration", "jerk"))
     if np.any(velocity > initial + 1e-7):
         raise ValueError("reconstructed initial cap below final speed limit")
-    baseline = None
+    geometric = 0.
     print(f"G64 chain starting at line {chain[0]['line']}")
     print(f"Speed cuts: {sum(initial + 1e-8 < feed)} initial, "
           f"{sum(velocity < initial - 1e-8)} corrected")
+    # Keep the best dual before any planner-specific limits are imposed.
     for stage, *limits in (
             ("original", feed, acc, jerk),
             ("acceleration envelope", feed, acc, jerk),
+            ("jerk envelope", feed, acc, jerk),
             ("initial velocity", initial, acc, jerk),
             ("Spatial velocity", velocity, acc, jerk),
             ("Spatial acceleration", velocity, acceleration, jerk),
             ("Spatial jerk", velocity, acceleration, scalar_jerk)):
         value, times = bound(distances, *(np.repeat(x, splits) for x in limits),
                              1, stations, axes, return_times=True, path_limits=(acc[0], jerk[0]),
-                             envelope=baseline is not None)
-        if baseline is None:
-            baseline = value
+                             envelope=stage != "original",
+                             jerk_envelope=stage not in ("original", "acceleration envelope"))
+        if stage in ("original", "acceleration envelope", "jerk envelope"):
+            geometric = max(geometric, value)
+        if stage == "original":
             original = np.add.reduceat(times, starts)
         print(f"  {stage:24} {value:11.6f} s", flush=True)
 
@@ -176,7 +180,7 @@ def diagnose(chain, length, feed, acc, jerk, geometry, axes, gap):
         print(f"  {len(checked)} cruising lines: original gap "
               f"{sum(residual[i] for i, _ in checked):.6f} s, "
               f"max absolute fixed-boundary error {max(map(abs, losses)):.3g} s")
-    return baseline, len(stations)
+    return geometric, len(stations)
 
 
 def compare(rolling, whole, divisions, adaptive=False, diagnose_gap=False):
@@ -259,6 +263,8 @@ def main():
     grid.add_argument("--adaptive", action="store_true", help="refine high-gap intervals selectively")
     grid.add_argument("--diagnose-gap", action="store_true",
                       help="compare successive relaxations on one adaptive grid")
+    grid.add_argument("--reconstruct", type=Path, metavar="CSV",
+                      help="audit G64 LP states before and after reachability cuts")
     grid.add_argument("--probe-line", type=int, help="optimize junction blends on this source line")
     grid.add_argument("--probe-blends", type=Path, metavar="CSV",
                       help="compare all junction blends and write a new results file")
@@ -274,6 +280,11 @@ def main():
         for name in ("machine.toml", "tool_table.txt"):
             shutil.copy(name, work)
         shutil.copytree("autoload", work / "autoload")
+        if args.reconstruct:
+            from reconstruct_bound import report
+            whole = run(exe, program, work, "spatial", divisions=16)
+            report(*whole, args.reconstruct)
+            return
         if args.probe_line is not None or args.probe_blends or args.probe_regions:
             from blend_probe import report
             whole = run(exe, program, work, "spatial", divisions=64)

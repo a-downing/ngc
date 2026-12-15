@@ -24,10 +24,8 @@ def seed(piece, phases):
              float(piece["entry_acceleration"]))] * phases
 
 
-def probe(pieces, phases=4, mode="coupled", *, fixed=()):
+def geometry_evaluator(pieces, mode):
     length = np.array([float(p["length"]) for p in pieces])
-    seeds = [seed(p, phases) for p in pieces]
-    ids = np.repeat(np.arange(len(length)), list(map(len, seeds)))
     offsets = np.r_[0., length.cumsum()]
     curves = []
     for p in pieces:
@@ -59,6 +57,15 @@ def probe(pieces, phases=4, mode="coupled", *, fixed=()):
             # Keep the geometric jerk cap pointwise instead of per interval.
             return (*ratios, norm(third)*u**3/J)
         return ratios
+
+    return evaluate
+
+
+def probe(pieces, phases=4, mode="coupled", *, fixed=()):
+    length = np.array([float(p["length"]) for p in pieces])
+    seeds = [seed(p, phases) for p in pieces]
+    ids = np.repeat(np.arange(len(length)), list(map(len, seeds)))
+    evaluate = geometry_evaluator(pieces, mode)
 
     def field(name):
         return np.array([float(p[name]) for p in pieces])

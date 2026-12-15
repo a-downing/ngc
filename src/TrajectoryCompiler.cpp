@@ -1903,9 +1903,9 @@ namespace ngc {
 
         std::vector<GeometryPiece> pieces;
         auto timingPieceCount=std::size_t{0};
-        for(const auto &prepared:geometry.pieces)
-            timingPieceCount+=prepared.splineKnotIntervals.empty()
-                ?std::size_t{1}:prepared.splineKnotIntervals.size();
+        for (const auto &prepared : geometry.pieces) {
+            timingPieceCount += prepared.timingPieceCount();
+        }
         pieces.reserve(timingPieceCount);
         auto workspace=std::make_shared<CurveEvaluationWorkspace>();
         std::unordered_map<PreparedCommandId,std::size_t> inputById;
@@ -3419,7 +3419,13 @@ namespace ngc {
                 result->pieceTiming.reserve(pieces.size());
                 const auto divisions = m_continuousPlanningEffort.diagnosticGeometryDivisions;
                 result->timingGeometry.clear();
+                result->timingPhases.clear();
                 if (divisions) {
+                    result->timingPhases.reserve(planned->timeLaw.segments.size());
+                    for (const auto &segment : planned->timeLaw.segments) {
+                        result->timingPhases.push_back({static_cast<std::size_t>(segment.piece - 1),
+                            segment.duration, segment.velocity(0), segment.acceleration(0), segment.jerk()});
+                    }
                     result->timingGeometry.reserve(pieces.size() * (divisions + 1));
                     for (const auto &piece : pieces) {
                         for (unsigned i = 0; i <= divisions; ++i) {

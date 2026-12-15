@@ -8,6 +8,7 @@
 #include <deque>
 #include <expected>
 #include <format>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -125,6 +126,8 @@ namespace ngc {
     class TrajectoryPlanner {
     private:
         TrajectoryCompiler m_compiler;
+        std::size_t m_rollingTarget;
+        std::size_t m_windowTimingPieces = 0;
         std::deque<TrajectoryPlannerInput> m_window;
         std::optional<PreparedContinuousGeometry> m_preparedWindow;
         std::optional<ContinuousChainId> m_preparedChain;
@@ -274,8 +277,7 @@ namespace ngc {
             return std::accumulate(geometry.pieces.begin(),geometry.pieces.end(),
                 std::size_t{0},[](const std::size_t total,
                                   const PreparedPathPiece &piece) {
-                    return total+(piece.splineKnotIntervals.empty()
-                        ?std::size_t{1}:piece.splineKnotIntervals.size());
+                    return total + piece.timingPieceCount();
                 });
         }
 
@@ -761,12 +763,19 @@ namespace ngc {
         }
 
     public:
-        explicit TrajectoryPlanner(const TrajectoryLimits limits = {})
-            : m_compiler(limits) { }
+        // A line cut leaves part of that line in the suffix. Require progress by at least one whole piece.
+        explicit TrajectoryPlanner(const TrajectoryLimits limits = {}, const std::size_t rollingTarget = 350)
+            : m_compiler(limits), m_rollingTarget(std::max(std::size_t{2}, rollingTarget)) {
+            // The whole-chain diagnostic requests infinite lookahead, including at chain end.
+            if (std::isinf(limits.lookaheadDuration)) {
+                m_rollingTarget = std::numeric_limits<std::size_t>::max();
+            }
+        }
 
         void reset(const EpochId epoch, const position_t &position = {}) {
             m_window.clear();
             m_preparedWindow.reset();
+            m_windowTimingPieces = 0;
             m_preparedChain.reset();
             m_preparedChainEnded=false;
             m_compiler.reset(epoch, position);
@@ -844,10 +853,8 @@ namespace ngc {
                 ||m_continuousBoundary.acceleration.length()>1e-10);
         }
         bool shouldPlanRollingPrefix() const {
-            if(!m_preparedWindow) return false;
-            if(m_preparedChainEnded) return true;
-            return m_preparedWindow->diagnostics.nominalDuration
-                >=2.0*m_compiler.limits().lookaheadDuration;
+            // Collect a prefix and a provisional suffix of comparable complexity.
+            return m_preparedWindow && (m_preparedChainEnded || m_windowTimingPieces / 2 >= m_rollingTarget);
         }
         bool enqueue(TrajectoryPlannerInput input) {
             if(isContinuousMotion(input.command,input.metadata.pathMode)) {
@@ -970,11 +977,11 @@ namespace ngc {
             }
             geometry.pieces.insert(geometry.pieces.end(),
                 slice.pieces.begin(),slice.pieces.end());
-            geometry.diagnostics.nominalDuration+=std::accumulate(
-                slice.pieces.begin(),slice.pieces.end(),0.0,
-                [](const double total,const PreparedPathPiece &piece) {
-                    return total+preparedNominalDuration(piece);
-                });
+            for (const auto &piece : slice.pieces) {
+                m_windowTimingPieces += piece.timingPieceCount();
+                geometry.diagnostics.nominalDuration += preparedNominalDuration(piece);
+            }
+
             return true;
         }
 
@@ -1180,56 +1187,46 @@ namespace ngc {
                 std::vector<Candidate> candidates;
                 constexpr auto MAXIMUM_ROLLING_CANDIDATES = std::size_t{8};
                 candidates.reserve(MAXIMUM_ROLLING_CANDIDATES);
-                const auto retainLatestCandidate = [&](const Candidate candidate) {
-                    if (candidates.size() < MAXIMUM_ROLLING_CANDIDATES) {
-                        candidates.push_back(candidate);
-                    } else {
-                        std::move(
-                            candidates.begin() + 1, candidates.end(),
-                            candidates.begin());
-                        candidates.back() = candidate;
+
+                // Prefer the first legal cuts at or beyond the target. A line split
+                // contributes one timing piece to each side. A cluster split partitions
+                // its existing knot intervals. Leave small terminal remainders intact.
+                std::size_t preceding = 0;
+                for (std::size_t index = 0; index < m_preparedWindow->pieces.size(); ++index) {
+                    if (m_windowTimingPieces <= m_rollingTarget) {
+                        break;
                     }
-                };
-                const auto totalDuration=std::accumulate(
-                    m_preparedWindow->pieces.begin(),m_preparedWindow->pieces.end(),0.0,
-                    [](const double total,const PreparedPathPiece &piece) {
-                        return total+preparedPredictedDuration(piece);
-                    });
-                auto precedingDuration=0.0;
-                constexpr std::array FRACTIONS{0.25,0.5,0.75};
-                for(std::size_t index=0;index<m_preparedWindow->pieces.size();++index) {
-                    const auto &piece=m_preparedWindow->pieces[index];
-                    if(piece.programmedFeed<=0.0) break;
-                    const auto duration=preparedPredictedDuration(piece);
-                    if(piece.kind==PreparedPieceKind::RetainedLineSection
-                       &&piece.curve->geometricallyLinear) {
-                        for(const auto fraction:FRACTIONS) {
-                            const auto prefixDuration=precedingDuration+duration*fraction;
-                            const auto suffixDuration=totalDuration-prefixDuration;
-                            if(prefixDuration>=m_compiler.limits().lookaheadDuration
-                               &&suffixDuration>1e-9
-                               &&(allowTerminalStop||suffixDuration
-                                    >=m_compiler.limits().lookaheadDuration))
-                                retainLatestCandidate({index,piece.length()*fraction});
+                    const auto &piece = m_preparedWindow->pieces[index];
+                    if (piece.programmedFeed <= 0.0) {
+                        break;
+                    }
+                    const auto consider = [&](const std::size_t count, const double distance) {
+                        if (count < m_rollingTarget || (!allowTerminalStop && m_windowTimingPieces - count < m_rollingTarget)) {
+                            return;
                         }
-                    } else if(piece.kind==PreparedPieceKind::ClusterSpline) {
-                        auto clusterDuration=0.0;
-                        for(std::size_t interval=0;
-                                interval+1<piece.splineKnotIntervals.size();++interval) {
-                            const auto &knot=piece.splineKnotIntervals[interval];
-                            if(knot.programmedFeed<=0.0) break;
-                            clusterDuration+=preparedPredictedDuration(knot);
-                            const auto prefixDuration=precedingDuration+clusterDuration;
-                            const auto suffixDuration=totalDuration-prefixDuration;
-                            if(prefixDuration>=m_compiler.limits().lookaheadDuration
-                               &&suffixDuration>1e-9
-                               &&(allowTerminalStop||suffixDuration
-                                    >=m_compiler.limits().lookaheadDuration))
-                                retainLatestCandidate({index,
-                                    knot.curveTo-piece.curveFrom});
+
+                        // Keep early choices near the target, but let new cuts enter
+                        // the search if every earlier proof failed on the last slice.
+                        if (candidates.size() == MAXIMUM_ROLLING_CANDIDATES) {
+                            candidates.erase(candidates.begin() + MAXIMUM_ROLLING_CANDIDATES / 2);
+                        }
+                        candidates.push_back({index, distance});
+                    };
+
+                    if (piece.kind == PreparedPieceKind::RetainedLineSection && piece.curve->geometricallyLinear) {
+                        for (const auto fraction : {0.25, 0.5, 0.75}) {
+                            consider(preceding + 1, piece.length() * fraction);
+                        }
+                    } else if (piece.kind == PreparedPieceKind::ClusterSpline) {
+                        for (std::size_t interval = 0; interval + 1 < piece.splineKnotIntervals.size(); ++interval) {
+                            const auto &knot = piece.splineKnotIntervals[interval];
+                            if (knot.programmedFeed <= 0.0) {
+                                break;
+                            }
+                            consider(preceding + interval + 1, knot.curveTo - piece.curveFrom);
                         }
                     }
-                    precedingDuration+=duration;
+                    preceding += piece.timingPieceCount();
                 }
 
                 for(const auto &candidate:candidates) {
@@ -1239,8 +1236,32 @@ namespace ngc {
                     const auto target = initialProofDuration(split->velocityLimit);
                     const auto suffixProof = suffixStopFeasibilityPrefix(split->suffix, target);
                     std::optional<PreparedContinuousGeometry> longerProof;
-                    const auto initialVelocityFraction=m_lastRollingVelocityFraction
-                        ?std::min(1.0,2.0**m_lastRollingVelocityFraction):1.0;
+                    auto initialVelocityFraction = m_lastRollingVelocityFraction
+                        ? std::min(1.0, 2.0 * *m_lastRollingVelocityFraction) : 1.0;
+                    // With very short line windows, estimate the distance needed
+                    // to reach the cut speed and stop afterwards. This only seeds
+                    // the search. Every cut still needs both compilation proofs.
+                    if (m_preparedWindow->pieces[candidate.piece].kind == PreparedPieceKind::RetainedLineSection
+                        && m_compiler.continuousPlanningEffort().boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Spatial
+                        && split->suffix.diagnostics.nominalDuration < target) {
+                        const auto length = [](const PreparedContinuousGeometry &geometry) {
+                            return std::accumulate(geometry.pieces.begin(), geometry.pieces.end(), 0.0,
+                                [](const double total, const auto &piece) { return total + piece.length(); });
+                        };
+                        const auto prefixLength = length(split->prefix);
+                        const auto suffixLength = length(split->suffix);
+                        const auto entry = m_continuousBoundary.velocity.length();
+
+                        while (initialVelocityFraction >= 0.02) {
+                            const auto speed = split->velocityLimit * initialVelocityFraction;
+                            const auto approach = 0.5 * (entry + speed) * initialProofDuration(std::max(0.0, speed - entry));
+                            const auto stop = 0.5 * speed * initialProofDuration(speed);
+                            if (approach <= prefixLength && stop <= suffixLength) {
+                                break;
+                            }
+                            initialVelocityFraction *= 0.5;
+                        }
+                    }
                     for(unsigned attempt=0;attempt<6;++attempt) {
                         const auto velocityFraction=initialVelocityFraction*std::pow(0.5,attempt);
                         const auto velocity=split->velocityLimit*velocityFraction;
@@ -1295,6 +1316,7 @@ namespace ngc {
                         m_continuousBoundary=boundary;
                         m_lastRollingVelocityFraction=velocityFraction;
                         m_preparedWindow=std::move(split->suffix);
+                        m_windowTimingPieces = preparedTimingPieceCount(*m_preparedWindow);
                         m_lastRollingFailure.clear();
                         retainPreparedInputs(*m_preparedWindow);
                         auto finalized=finalize(std::move(*prefix),std::move(inputs));
@@ -1325,6 +1347,7 @@ namespace ngc {
                     context,continuous.error()));
                 m_window.clear();
                 m_preparedWindow.reset();
+                m_windowTimingPieces = 0;
                 m_preparedChain.reset();
                 m_preparedChainEnded=false;
                 const auto &terminal=(*continuous)->chunks.back().branchState;
@@ -1339,8 +1362,8 @@ namespace ngc {
        }
 
         bool shouldPlanImmediately() const {
-            return !m_window.empty()
-                && !isContinuousMotion(m_window.front().command,m_window.front().metadata.pathMode);
+            return m_preparedChainEnded || (!m_window.empty()
+                && !isContinuousMotion(m_window.front().command, m_window.front().metadata.pathMode));
         }
     };
 }

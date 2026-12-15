@@ -3660,6 +3660,36 @@ G1 F60 X2
         worker.join();
     }
 
+    void testDenseRollingRefill() {
+        // The entire nominal path fits inside one accelerated scheduler batch.
+        std::string source = "G20 G64 P0.00001\nF180\n";
+        for (int command = 1; command <= 2100; ++command) {
+            source += std::format("G1 X{:.5f}\n", command * 0.0001);
+        }
+        source += "M30\n";
+
+        ngc::MachineSessionManager worker;
+        const auto authority = worker.state().authority;
+        require(worker.powerOn(authority), "dense rolling simulation should power on");
+        worker.setTickMultiplier(50);
+        require(worker.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial}),
+                "dense rolling simulation should use Spatial");
+        require(worker.start(authority, {{source, "dense-refill.ngc"}}, ngc::ToolTable{}), "dense rolling simulation should start");
+
+        auto snapshot = worker.snapshot();
+        for (int attempt = 0; attempt < 10000 && snapshot.status != ngc::SimulationStatus::Completed
+             && snapshot.status != ngc::SimulationStatus::Error; ++attempt) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            snapshot = worker.snapshot();
+        }
+        require(snapshot.status == ngc::SimulationStatus::Completed,
+                std::format("dense rolling motion must refill through the last window: {}", snapshot.error));
+        require(snapshot.trajectoryPlanning.continuousHorizons > 2 && snapshot.trajectoryPlanning.maximumWindowCommands < 2100,
+                "dense geometry must publish incrementally even below the nominal geometry duration");
+        requireNear(snapshot.machinePosition.x, 0.21, "dense motion must reach its final position");
+        worker.join();
+    }
+
     void testTimedSimulationPublishesSnapshotsDuringPlanning() {
         std::string source="G0 X100\nG64 P0.001\n";
         constexpr int COMMANDS=800;
@@ -8214,7 +8244,8 @@ G1 F60 X2
             });
         auto rollingLimits=trajectoryLimits;
         rollingLimits.lookaheadDuration=0.2*clusterNominalDuration;
-        ngc::TrajectoryPlanner clusterPlanner(rollingLimits);
+        const auto target = found->timingPieceCount() / 2;
+        ngc::TrajectoryPlanner clusterPlanner(rollingLimits, target);
         clusterPlanner.setContinuousPlanningEffort(planningEffort);
         ngc::CurveEvaluationWorkspace clusterWorkspace;
         const auto clusterStart=ngc::positionAtDistance(
@@ -8230,12 +8261,14 @@ G1 F60 X2
         };
         require(clusterPlanner.enqueuePrepared(clusterSlice),
                 clusterPlanner.lastPreparedEnqueueError());
+        require(clusterPlanner.shouldPlanRollingPrefix(), "a single cluster must count each timing interval");
         require(clusterPlanner.endPreparedChain(clusterSlice.chain),
                 "the focused cluster rolling chain should end cleanly");
         const auto rolledCluster=clusterPlanner.planWindow();
         require(rolledCluster&&*rolledCluster,
                 rolledCluster?"cluster spline did not produce a rolling prefix"
                     :rolledCluster.error());
+        require(clusterPlanner.shouldPlanImmediately(), "an ended chain must drain its retained suffix before the next message");
         require(clusterPlanner.diagnostics().rollingBoundaryCandidates>0
                     &&clusterPlanner.diagnostics().maximumRollingSuffixProbePieces>0
                     &&clusterPlanner.diagnostics().maximumRollingSuffixProbePieces
@@ -8261,7 +8294,7 @@ G1 F60 X2
         sourceOnlyRecord.id = 10000;
         sourceOnlyRecord.presentationActivation = false;
         cappedClusterPiece.sourceCommands.push_back(sourceOnlyRecord.id);
-        ngc::TrajectoryPlanner cappedClusterPlanner(rollingLimits);
+        ngc::TrajectoryPlanner cappedClusterPlanner(rollingLimits, target);
         cappedClusterPlanner.setContinuousPlanningEffort(planningEffort);
         cappedClusterPlanner.reset(99, clusterStart);
         auto cappedClusterCommands = records;
@@ -8312,29 +8345,57 @@ G1 F60 X2
     }
 
     void testSpatialSuffixStopProof() {
-        ngc::PreparedCommandRecord line;
-        line.id = 1;
-        line.command = ngc::MoveLine{{}, {8, 0, 0, 0, 0, 0}, 60.0};
-        line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
-        line.metadata.pathTolerance = 0.01;
-        const auto geometry = ngc::prepareContinuousGeometry(std::array{line}, 0.01, {});
-        require(geometry.has_value(), geometry ? "" : geometry.error());
-        const ngc::PreparedGeometrySlice slice{
-            .epoch = 1, .sequence = 1, .chain = 1, .commands = {line},
-            .pieces = geometry->pieces, .nominalDuration = 8.0,
+        constexpr std::size_t TARGET = 2;
+        const auto enqueueLines = [](ngc::TrajectoryPlanner &planner, const double feed, const bool rolling = true) {
+            for (std::size_t id = 1; id <= 4; ++id) {
+                const auto x = 8.0 * static_cast<double>(id);
+                ngc::PreparedCommandRecord line;
+                line.id = id;
+                line.command = ngc::MoveLine{{x - 8.0, 0, 0, 0, 0, 0}, {x, 0, 0, 0, 0, 0}, feed};
+                line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+                line.metadata.pathTolerance = 0.01;
+                auto geometry = ngc::prepareContinuousGeometry(std::array{line}, 0.01, {x - 8.0, 0, 0, 0, 0, 0});
+                require(geometry.has_value(), geometry ? "" : geometry.error());
+                geometry->pieces.front().id = id;
+                const ngc::PreparedGeometrySlice slice{
+                    .epoch = 1, .sequence = id, .chain = 1, .commands = {line},
+                    .pieces = geometry->pieces, .nominalDuration = 480.0 / feed,
+                };
+                require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
+                require(planner.shouldPlanRollingPrefix() == (rolling && id == 2 * TARGET),
+                        "rolling readiness must depend on timing pieces across slices regardless of feed");
+            }
         };
+
+        ngc::TrajectoryPlanner fast({}, TARGET);
+        fast.reset(1, {});
+        enqueueLines(fast, 1200.0);
+        fast.reset(2, {});
+        require(!fast.shouldPlanRollingPrefix(), "reset must discard the rolling window");
+
+        ngc::TrajectoryLimits wholeLimits;
+        wholeLimits.lookaheadDuration = std::numeric_limits<double>::infinity();
+        ngc::TrajectoryPlanner whole(wholeLimits, TARGET);
+        whole.reset(1, {});
+        enqueueLines(whole, 60.0, false);
+        require(whole.endPreparedChain(1), "whole-chain diagnostic should accept the chain end");
+        const auto complete = whole.planWindow();
+        require(complete && *complete && whole.windowSize() == 0 && whole.diagnostics().rollingBoundaryCandidates == 0,
+                "whole-chain diagnostics must bypass rolling cuts even at chain end");
 
         // At unit speed the path limits suggest a 0.2 s stop. With the
         // tighter X limit, even constant deceleration needs 0.5 units.
         for (const double acceleration : {10.0, 1.0}) {
             ngc::TrajectoryLimits limits;
             limits.axisAcceleration = {acceleration, 10, 10, 10, 10, 10};
-            ngc::TrajectoryPlanner planner(limits);
+            ngc::TrajectoryPlanner planner(limits, TARGET);
             planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
             planner.reset(1, {});
-            require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
-            const auto plan = planner.planWindow();
+            enqueueLines(planner, 60.0);
+            const auto plan = planner.planWindow(false);
             require(plan && *plan, plan ? "expected a rolling prefix" : plan.error());
+            require(planner.preparedPieceCount() == 3 && !planner.shouldPlanRollingPrefix(),
+                    "the cut line and two later lines must count once each in the retained suffix");
             const auto &stats = planner.diagnostics();
             const auto &chunk = std::get<ngc::PlanChunk>((*plan)->items.back());
             require(stats.rollingBoundaryCandidates == 1 && stats.rollingSuffixProbeFailures == (acceleration == 1.0 ? 1u : 0u)
@@ -9519,6 +9580,7 @@ int main() {
         testSimulationToolPoseFollowsMotionAfterCalibratingToolChange();
         testAdaptivePocketsStartsSimulation();
         testTimedSimulationRefillsMultiPacketContinuousBatch();
+        testDenseRollingRefill();
         testTimedSimulationPublishesSnapshotsDuringPlanning();
         testImmediatePreviewBuildsGeometryWithoutTrajectoryExecution();
         testGeometryProducerBlendsAcrossMotionModeChanges();

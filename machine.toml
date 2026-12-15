@@ -12,7 +12,7 @@ path_jerk = 500
 rapid_velocity = 3.33
 # machine-units
 arc_chord_tolerance = 0.0001
-# minimum seconds of provisional G64 motion before a proven rolling split
+# predicted seconds of provisional G64 motion for the rolling stop proof
 lookahead_duration = 5
 
 [simulation]

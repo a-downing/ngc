@@ -639,6 +639,11 @@ namespace ngc {
         // NRT-only development evidence; never crosses MotionBackend.
         std::vector<ContinuousPieceTimingDiagnostic> pieceTiming;
         std::vector<TimingGeometryStation> timingGeometry;
+        struct TimingPhase {
+            std::size_t piece;
+            double duration, velocity, acceleration, jerk;
+        };
+        std::vector<TimingPhase> timingPhases;
         std::string correctionHistory;
         std::size_t geometryVerificationAttempts = 0;
         std::size_t geometryVerificationHighWater = 0;
@@ -664,7 +669,7 @@ namespace ngc {
         position_t axisAcceleration = unlimitedAxes();   // Machine units per second squared.
         position_t axisJerk = unlimitedAxes();           // Machine units per second cubed.
         AxisPositionLimits axisPosition;
-        // Minimum NRT rolling-horizon duration; proof may extend it.
+        // Predicted duration used to select geometry for a rolling stop proof.
         double lookaheadDuration = 2.0;
     };
 

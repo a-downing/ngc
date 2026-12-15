@@ -108,8 +108,69 @@ def acceleration_cut(solution, x, t, d, v, a):
                rhs[bad])
 
 
+def jerk_cut(solution, x, b, t, d, v, a, j, tmin):
+    """Support the distance lost to finite jerk at both ends of a cell."""
+    # In time measured inward from either end, acceleration cannot exceed
+    # min(A, B + J*s). Reverse B at the exit. Choose window lengths from
+    # trial ramps to V with and without unwinding acceleration. Only cut selection
+    # uses this trial. The inequality holds for any admissible lengths.
+    speed = np.sqrt(np.maximum(x @ solution, 1e-10))
+    u = np.stack((speed[:-1], speed[1:]))
+    acc = b @ solution
+    start = np.clip(np.stack((acc[:-1], -acc[1:])), -a, a)
+    dv = np.maximum(0., v-u)
+    ramp = (a-start)/j
+    reach = (np.sqrt(start**2 + 2*j*dv)-start)/j
+    reach = np.where(reach <= ramp, reach, (dv + 0.5*j*ramp**2)/a)
+    peak = np.minimum(a, np.sqrt(j*dv + start**2/2))
+    hold = np.maximum(0., dv - (a**2-start**2/2)/j)/a
+    full = np.maximum(0., peak-start)/j + hold + peak/j
+    # Use both supports. Each has fixed non-overlapping windows for
+    # every feasible trajectory. The trial LP time is not a cell minimum.
+    for duration, tail in ((reach, 0.), (full, peak/j)):
+        h = duration * np.minimum(1., tmin/np.maximum(duration.sum(axis=0), 1e-15))
+        r = np.minimum(h, tail)
+        yield from ramp_cut(solution, x, b, t, d, v, a, j, u, ramp, h, r)
+
+
+def ramp_cut(solution, x, b, t, d, v, a, j, u, ramp, h, r):
+    # Add r/2 * (V - speed(h)) >= 0 to the distance integral. The
+    # acceleration weight becomes w-s. Over the last r seconds it has
+    # zero mean, so integrating by parts with jerk >= -J gives J*r³/12.
+    # Earlier, use B+J*s until p and A afterwards. Tangent sqrt(x) from
+    # above at u². The middle of the cell can cruise at V.
+    w = h-r/2
+    p = np.minimum(h-r, ramp)
+    weight = p*(w-p/2)
+    constant = (w*u/2 + j*p**2*(w/2-p/3)
+                + a*((w-p)**2-(r/2)**2)/2 + j*r**3/12)
+    slope = w/(2*u*v)
+    rhs = ((constant-v*w).sum(axis=0)-d)/v
+    row = (-t - diags(slope[0]) @ x[:-1] - diags(slope[1]) @ x[1:]
+           - diags(weight[0]/v) @ b[:-1] + diags(weight[1]/v) @ b[1:])
+    bad = row @ solution > rhs + 1e-8
+    if bad.any():
+        yield row[bad], rhs[bad]
+
+
+def headroom_cuts(solution, x, b, v, a, j, tmin):
+    """Reserve speed for acceleration that cannot unwind before the cap."""
+    for speed2, inward in ((x[:-1], b[:-1]), (x[1:], -b[1:])):
+        h = np.clip((inward @ solution)/j, 0., tmin)
+        # For fixed h <= T, sqrt(x) + G <= V with G = B*h - J*h²/2.
+        # When G > 0, V² - x >= (2V-G)*G. Use a constant lower bound
+        # on the first factor. For G <= 0 the inequality is redundant.
+        factor = 2*v - np.clip(a*h-j*h*h/2, 0., v)
+        row = speed2 + diags(factor*h) @ inward
+        rhs = v*v + factor*j*h*h/2
+        bad = row @ solution > rhs + 1e-8
+        if bad.any():
+            yield row[bad], rhs[bad]
+
+
 def bound(length, speed, acc, jerk, divisions, geometry=None, axes=None, *,
-          return_times=False, path_limits=None, envelope=False):
+          return_times=False, path_limits=None, envelope=False, jerk_envelope=False,
+          return_profile=False, reachability=False):
     # Resolve the endpoint jerk ramps separately from the uniform grid.
     mesh = []
     nodes = [0]
@@ -155,6 +216,12 @@ def bound(length, speed, acc, jerk, divisions, geometry=None, axes=None, *,
     for delta in (b[1:]-b[:-1], 2*mean-b[1:]-b[:-1]):
         rows.extend([delta-budget, -delta-budget])
     rhs = [a, a, np.zeros(4*n)]
+    if reachability:
+        # b(s) <= (b0+b1+JT)/2 - J*abs(time - peak_time).
+        # The spatial mean weights time by speed/d <= V/d, so the
+        # smallest possible mean absolute offset is d/(4V). Apply
+        # the same argument to -b. Tighten the last two mean rows.
+        rhs[-1][2*n:] = np.tile(-j*d/(2*v), 2)
 
     # Mean x exceeds its endpoint average by at most J t d/4:
     # integrate b(s)*(1-2s/d), whose positive weight integrates to d/4.
@@ -175,7 +242,10 @@ def bound(length, speed, acc, jerk, divisions, geometry=None, axes=None, *,
         vector_limits = (a[nodes[:-1]], j[nodes[:-1]])
         if path_limits is not None:
             vector_limits = tuple(np.full(len(nodes)-1, value) for value in path_limits)
-    for _ in range(8 if geometry is not None else 6):
+    rounds = 8 if geometry is not None else 6
+    if jerk_envelope and geometry is None:
+        rounds = 16
+    for _ in range(rounds):
         if active.any():
             slope = 2*point[active]**1.5/d[active]
             rows.append(-upper[active] - diags(slope) @ t[active])
@@ -197,8 +267,18 @@ def bound(length, speed, acc, jerk, divisions, geometry=None, axes=None, *,
         dual = reduced @ np.where(reduced < 0, high, low) - factor*(weights @ limits)
         best = max(best, dual)
         cuts = 0
-        if envelope:
+        if reachability:
+            for row, limits in headroom_cuts(sol.x, x, b, v, a, j, tmin):
+                rows.append(row)
+                rhs.append(limits)
+                cuts += len(limits)
+        if envelope or jerk_envelope:
             for row, limits in acceleration_cut(sol.x, x, t, d, v, a):
+                rows.append(row)
+                rhs.append(limits)
+                cuts += len(limits)
+        if jerk_envelope:
+            for row, limits in jerk_cut(sol.x, x, b, t, d, v, a, j, tmin):
                 rows.append(row)
                 rhs.append(limits)
                 cuts += len(limits)
@@ -212,6 +292,12 @@ def bound(length, speed, acc, jerk, divisions, geometry=None, axes=None, *,
         active = d/np.sqrt(point) - sol.x[-n:] > 1e-9
         if not cuts and not active.any():
             break
+    if return_profile:
+        # Keep the extra endpoint cells and the final primal separate from
+        # the best dual. The final iteration can still have pending cuts.
+        return best, dict(distance=d, speed_limit=v, acceleration_limit=a,
+                          jerk_limit=j, nodes=np.asarray(nodes), time=t @ sol.x,
+                          squared_speed=x @ sol.x, acceleration=b @ sol.x)
     if return_times:
         return best, np.add.reduceat(sol.x[-n:], nodes[:-1:divisions])
     return best
