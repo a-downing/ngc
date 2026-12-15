@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 #include "evaluator/Evaluator.h"
@@ -8328,6 +8329,24 @@ G1 F60 X2
                     clusterPlanner.windowSize(),
                     clusterPlanner.preparedNominalDuration(),clusterNominalDuration));
 
+        require((*rolledCluster)->window && (*rolledCluster)->window->alternative,
+                "rolling cluster must own its on-path stop");
+        const auto &clusterWindow = *(*rolledCluster)->window;
+        const auto &clusterStop = *clusterWindow.alternative;
+        const auto &stopPiece = clusterStop.geometry.pieces.back();
+        require(clusterWindow.chainEnded && clusterWindow.throughSlice == 1 && clusterWindow.chain == 1
+                    && stopPiece.curve == found->curve && !stopPiece.splineKnotIntervals.empty()
+                    && stopPiece.curveTo == stopPiece.splineKnotIntervals.back().curveTo,
+                "stop cursor must retain the original cluster and exact knot boundary");
+        if (!clusterStop.remainder.pieces.empty()) {
+            const auto &next = clusterStop.remainder.pieces.front();
+            require(next.curve == stopPiece.curve && next.curveFrom == stopPiece.curveTo
+                        && next.splineKnotIntervals.front().curveFrom == stopPiece.curveTo,
+                    "stationary cursor must partition cluster intervals without reconstructing the spline");
+        } else {
+            require(stopPiece.curveTo == found->curveTo, "empty cluster remainder must be at the end");
+        }
+
         auto cappedClusterPiece = *found;
         constexpr auto LOW_CLUSTER_VELOCITY_CAP = 0.001;
         for (auto &interval : cappedClusterPiece.splineKnotIntervals) {
@@ -8472,6 +8491,92 @@ G1 F60 X2
                 "retained failures changed the selected polynomials or command activations");
     }
 
+    void testOwnedRollingWindows() {
+        ngc::TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        ngc::TrajectoryPlanner planner(limits);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+        planner.reset(73);
+        std::vector<ngc::PreparedCommandRecord> commands;
+        ngc::position_t from{};
+        for (std::size_t i = 1; i <= 500; ++i) {
+            const ngc::position_t to{0.0001 * i, 0, 0, 0, 0, 0};
+            ngc::PreparedCommandRecord line;
+            line.id = i;
+            line.command = ngc::MoveLine{from, to, 180.0};
+            line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.00001;
+            commands.push_back(line);
+            from = to;
+        }
+        auto geometry = ngc::prepareContinuousGeometry(commands, 0.00001, {});
+        require(geometry.has_value(), geometry ? "" : geometry.error());
+        const ngc::PreparedGeometrySlice slice{
+            .epoch = 73, .sequence = 42, .chain = 7, .commands = commands, .pieces = std::move(geometry->pieces),
+        };
+        require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
+        require(planner.endPreparedChain(7), "end dense window chain");
+
+        std::unordered_set<ngc::ChunkId> chunks;
+        std::unordered_set<ngc::SpanId> spans;
+        std::unordered_set<ngc::ExecutionMarkerId> markers;
+        const auto checkChunk = [&](const ngc::PlanChunk &chunk, ngc::BranchSequence &branch) {
+            require(chunk.epoch == 73 && chunk.predecessorBranch == branch && chunk.id == chunk.branch
+                        && chunks.insert(chunk.id).second, "duplicate or disconnected window chunk");
+            branch = chunk.branch;
+            for (const auto &span : chunk.normalMotion) {
+                require(spans.insert(span.id).second, "normal span ID collision");
+            }
+            for (const auto &span : chunk.stopTail) {
+                require(spans.insert(span.id).second, "independent tail span ID collision");
+            }
+            for (const auto &marker : chunk.markers) {
+                require(markers.insert(marker.id).second, "alternative marker ID collision");
+            }
+        };
+
+        ngc::BranchSequence branch = 0;
+        std::size_t normalActivations = 0;
+        ngc::WindowId previous = 0;
+        bool multiplePackets = false;
+        while (planner.windowSize() != 0) {
+            const auto result = planner.planWindow();
+            require(result && *result && (*result)->window, result ? "missing dense window" : result.error());
+            const auto &plan = **result;
+            const auto &window = *plan.window;
+            require(window.epoch == 73 && window.id > previous && window.predecessor.value_or(0) == previous,
+                    "window IDs must identify the preceding moving exit in the same epoch");
+            previous = window.id;
+            require(window.chain == 7 && window.throughSlice == 42 && window.chainEnded, "missing chain provenance");
+            for (const auto &item : plan.items) {
+                checkChunk(std::get<ngc::PlanChunk>(item), branch);
+            }
+            normalActivations += plan.activations.size();
+            if (!window.alternative) {
+                require(planner.windowSize() == 0, "terminal plan left pending commands");
+                break;
+            }
+
+            const auto &stop = *window.alternative;
+            multiplePackets |= plan.items.size() > 1 && stop.chunks.size() > 1;
+            auto stopBranch = branch;
+            for (const auto &chunk : stop.chunks) {
+                checkChunk(chunk, stopBranch);
+            }
+            for (const auto &activation : stop.activations) {
+                const auto &owner = stop.chunks.at(activation.chunk);
+                const auto marker = std::ranges::find(owner.markers, activation.marker, &ngc::ExecutionMarker::id);
+                require(marker != owner.markers.end() && owner.normalMotion[marker->span].id == activation.span
+                            && marker->parameter == activation.parameter, "alternative activation has no matching polynomial");
+            }
+            const auto remaining = std::ranges::count_if(stop.remainder.commands, &ngc::PreparedCommandRecord::presentationActivation);
+            require(normalActivations + stop.activations.size() + remaining == commands.size(),
+                    "stopping must preserve each activation exactly once across the stationary cursor");
+        }
+        require(multiplePackets && normalActivations == commands.size(), "expected two multi-packet routes with complete normal activation");
+    }
+
     void testReducedSpeedStopProofSize() {
         ngc::TrajectoryLimits limits;
         limits.pathJerk = 500;
@@ -8509,7 +8614,8 @@ G1 F60 X2
 
     void testSpatialSuffixStopProof() {
         constexpr std::size_t TARGET = 2;
-        const auto enqueueLines = [](ngc::TrajectoryPlanner &planner, const double feed, const bool rolling = true) {
+        const auto enqueueLines = [](ngc::TrajectoryPlanner &planner, const double feed, const bool rolling = true,
+                                     const ngc::PreparedPathPiece *stations = nullptr) {
             for (std::size_t id = 1; id <= 4; ++id) {
                 const auto x = 8.0 * static_cast<double>(id);
                 ngc::PreparedCommandRecord line;
@@ -8520,8 +8626,17 @@ G1 F60 X2
                 auto geometry = ngc::prepareContinuousGeometry(std::array{line}, 0.01, {x - 8.0, 0, 0, 0, 0, 0});
                 require(geometry.has_value(), geometry ? "" : geometry.error());
                 geometry->pieces.front().id = id;
+                std::vector<ngc::PreparedCommandRecord> records{line};
+                if (stations && id == stations->id) {
+                    for (const auto distance : {stations->curveFrom, stations->curveTo}) {
+                        auto activation = line;
+                        activation.id = 100 + records.size();
+                        geometry->pieces.front().activationStations.push_back({activation.id, distance});
+                        records.push_back(activation);
+                    }
+                }
                 const ngc::PreparedGeometrySlice slice{
-                    .epoch = 1, .sequence = id, .chain = 1, .commands = {line},
+                    .epoch = 1, .sequence = id, .chain = 1, .commands = std::move(records),
                     .pieces = geometry->pieces, .nominalDuration = 480.0 / feed,
                 };
                 require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
@@ -8546,6 +8661,11 @@ G1 F60 X2
         require(complete && *complete && whole.windowSize() == 0 && whole.diagnostics().rollingBoundaryCandidates == 0,
                 "whole-chain diagnostics must bypass rolling cuts even at chain end");
 
+        require((*complete)->window && !(*complete)->window->alternative && (*complete)->window->chainEnded
+                    && (*complete)->window->normalExit.velocity.length() == 0
+                    && (*complete)->window->normalExit.acceleration.length() == 0,
+                "terminal windows must certify rest without an alternative");
+
         // At unit speed the path limits suggest a 0.2 s stop. With the
         // tighter X limit, even constant deceleration needs 0.5 units.
         for (const double acceleration : {10.0, 1.0}) {
@@ -8564,6 +8684,52 @@ G1 F60 X2
             require(stats.rollingBoundaryCandidates == 1 && stats.rollingSuffixProbeFailures == (acceleration == 1.0 ? 1u : 0u)
                         && std::abs(chunk.branchState.velocity.length() - 1.0) < 1e-8,
                     "extend an insufficient stop proof before reducing the boundary velocity");
+            require((*plan)->window && (*plan)->window->alternative && !(*plan)->window->chainEnded,
+                    "a moving window must retain the winning suffix even before chain end");
+            const auto &stop = *(*plan)->window->alternative;
+            require(stats.rollingSuffixProbeTimeLaw.compilation.calls == stats.rollingSuffixProbeFailures + 1,
+                    "the winning proof must be compiled exactly once including on extended retry");
+            require(!stop.chunks.empty() && stop.chunks.front().predecessorBranch == chunk.branch
+                        && stop.chunks.back().stopTailPolicy == ngc::StopTailPolicy::StopAllowed,
+                    "alternative must link to the moving branch and end at rest");
+            const auto &motion = stop.chunks.back().normalMotion;
+            const auto end = ngc::executionSpanEnd(motion[motion.size - 1]);
+            require((stop.rest.position - end.position).length() <= 1e-8 && end.velocity.length() <= 1e-10
+                        && end.acceleration.length() <= 1e-10 && stop.rest.velocity.length() == 0
+                        && stop.rest.acceleration.length() == 0,
+                    "the emitted last normal polynomial must reach the certified stationary exit");
+            require(!stop.remainder.pieces.empty() && stop.remainder.pieces.front().curve == stop.geometry.pieces.back().curve
+                        && stop.remainder.pieces.front().curveFrom == stop.geometry.pieces.back().curveTo,
+                    "an interior line stop must own the exact remaining line");
+
+            if (acceleration == 10.0) {
+                ngc::TrajectoryPlanner marked(limits, TARGET);
+                marked.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+                marked.reset(1);
+                enqueueLines(marked, 60.0, true, &stop.geometry.pieces.front());
+                const auto markedPlan = marked.planWindow(false);
+                require(markedPlan && *markedPlan && (*markedPlan)->window && (*markedPlan)->window->alternative,
+                        "expected a window with activation stations exactly at B and S");
+                const auto &route = *(*markedPlan)->window->alternative;
+                require((*markedPlan)->activations.size() == 2 && route.activations.size() == 1
+                            && route.geometry.commands.at(route.activations.front().input).id == 101
+                            && route.activations.front().parameter == 0.0,
+                        "activation at B belongs to the outgoing route");
+                require(!route.remainder.pieces.empty() && !route.remainder.pieces.front().activationStations.empty()
+                            && route.remainder.pieces.front().activationStations.front().command == 102,
+                        "activation at interior S must wait for restart");
+            }
+
+            require(planner.endPreparedChain(1), "retained chain must accept its end");
+            auto next = planner.planWindow();
+            require(next && *next, next ? "missing successor" : next.error());
+            const auto &successor = std::get<ngc::PlanChunk>((*next)->items.front());
+            require(successor.predecessorBranch == chunk.branch && successor.id > stop.chunks.back().id
+                        && successor.normalMotion[0].id > stop.chunks.back().stopTail[stop.chunks.back().stopTail.size - 1].id,
+                    "normal successor must bypass alternative IDs while linking to the original branch");
+            planner.reset(2);
+            require(stop.chunks.front().epoch == 1 && stop.remainder.pieces.back().curveTo > 0,
+                    "planner advance and reset must leave the owned window intact");
         }
     }
 
@@ -9831,6 +9997,7 @@ int main() {
         testExecutionPolynomialEvaluation();
         testSpatialSuffixStopProof();
         testRollingPrefixFailureReuse();
+        testOwnedRollingWindows();
         testReducedSpeedStopProofSize();
         testCollinearJunctionBlendUsesLinearTiming();
         testShortLineMidpointCurvatureInference();

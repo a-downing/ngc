@@ -1519,6 +1519,34 @@ namespace ngc {
 
     TrajectoryCompiler::TrajectoryCompiler(TrajectoryLimits limits) : m_limits(limits) { }
 
+    void TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {
+        const auto spanOffset = m_nextSpan - 1;
+        const auto markerOffset = m_nextExecutionMarker - 1;
+        auto predecessor = m_previousBranch;
+        for (auto &chunk : stop.chunks) {
+            chunk.epoch = m_epoch;
+            chunk.id = m_nextChunk++;
+            chunk.branch = chunk.id;
+            chunk.predecessorBranch = predecessor;
+            predecessor = chunk.branch;
+            for (auto &span : chunk.normalMotion) {
+                span.id += spanOffset;
+            }
+            for (auto &span : chunk.stopTail) {
+                span.id += spanOffset;
+            }
+            m_nextSpan += chunk.normalMotion.size + chunk.stopTail.size;
+            for (auto &marker : chunk.markers) {
+                marker.id += markerOffset;
+            }
+            m_nextExecutionMarker += chunk.markers.size;
+        }
+        for (auto &activation : stop.activations) {
+            activation.span += spanOffset;
+            activation.marker += markerOffset;
+        }
+    }
+
     void TrajectoryCompiler::reset(const EpochId epoch, const position_t &position) {
         m_epoch = epoch;
         m_nextChunk = 1;

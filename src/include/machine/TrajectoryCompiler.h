@@ -707,6 +707,22 @@ namespace ngc {
         void reportProgress() const {
             if(m_progressCallback) m_progressCallback();
         }
+        // Reserve identifiers for a verified stop compiled in a fresh local
+        // namespace. Keep the normal exit pose and predecessor for the next cut.
+        void assignAlternativeIds(ContinuousTrajectoryPlan &stop);
+
+        struct RouteIds {
+            EpochId epoch;
+            BranchSequence predecessor;
+            ChunkId chunk;
+            SpanId span;
+            ExecutionMarkerId marker;
+        };
+
+        RouteIds nextRouteIds() const {
+            return {m_epoch, m_previousBranch, m_nextChunk, m_nextSpan, m_nextExecutionMarker};
+        }
+
         const position_t &plannedPosition() const { return m_position; }
         void reconcileHeldPosition(const position_t &position) { m_position = position; }
 

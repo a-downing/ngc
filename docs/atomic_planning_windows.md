@@ -3,7 +3,9 @@
 **Status — architecture accepted.** See the [Phase 1 findings](atomic_planning_phase1.md)
 and [rolling proof search experiments](rolling_proof_search.md).
 The [protocol specification](atomic_planning_protocol.md) and budgets are provisional.
-Production still executes individual chunks. Phase 2 requires separate authorization.
+[Phase 2](atomic_planning_phase2.md) retains both routes in the NRT planner.
+Production still publishes and executes individual normal chunks.
+Pool admission and retirement remain Phase 3 work.
 
 ## Goal and scope
 
@@ -86,7 +88,7 @@ injection even if the benchmarks never underrun again.
 
 | Area | Read first | Relevant behavior |
 | --- | --- | --- |
-| Rolling planning | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), `planWindow`, `splitPreparedGeometry`, `suffixStopFeasibilityPrefix`, `proveSuffixStop` | The class is named `TrajectoryPlanner` here. A temporary compiler reset to epoch 1 compiles a suffix section from exact boundary PVA to rest. The helper returns a Boolean. The winning plan is discarded. Prefix success advances compiler and retained geometry state. |
+| Rolling planning | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), `planWindow`, `splitPreparedGeometry`, `suffixStopFeasibilityPrefix`, `proveSuffixStop` | The class is named `TrajectoryPlanner` here. A temporary compiler reset to epoch 1 compiles a suffix section from exact boundary PVA to rest. The owning window retains the winning plan and its exact remainder. Both routes must pass verification before advancement. |
 | Compilation | [TrajectoryCompiler.h](../src/include/machine/TrajectoryCompiler.h), [TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp), `compileContinuous`, `stoppingSpans` | The normal continuous execution spans are verified quintics. Each moving chunk also has an independently generated cubic axis-space Ruckig stop. This stop has no path geometry input. It cannot guarantee path following. |
 | Verification and publication | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), `verifyStopBranch`, local `finalize` function, [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) | `PlannedExecution` stages items and activations. The driver publishes one item at a time, tracks outstanding chunks and treats a held stop with retained moving work as an error. |
 | Backend contract | [MotionBackend.h](../src/include/machine/MotionBackend.h), [ExecutionItemOperations.cpp](../src/ExecutionItemOperations.cpp) | A `PlanChunk` holds up to 256 normal execution spans, 16 stop-tail execution spans, 256 markers and 16 scheduled events. Current validation requires a nonempty stop tail. |
@@ -379,9 +381,7 @@ capacity failure. Preserve feedback and cancellation progress independently.
    `proveSuffixStop` and `suffixStopFeasibilityPrefix`. Preserve the short
    proof, longer retry and reduced-speed search. Compile the matching
    prefix with private compiler state. Reuse the winning polynomials.
-2. Today the Boolean probe accepts a nonempty compiler result. Only
-   `finalize` runs `verifyContinuousPlan` and `verifyStopBranch` on the
-   published prefix. Apply both gates to both routes. Check the actual
+2. Apply `verifyContinuousPlan` and `verifyStopBranch` to both routes. Check the actual
    materialized prefix exit against the alternative entry and any moving
    successor using existing continuity tolerances. Verify stationary
    completion, geometry, coupled dynamics, axis limits, soft limits and

@@ -2,7 +2,7 @@
 
 [Accepted design](atomic_planning_windows.md) ? [Measurements](atomic_planning_phase1.csv) ? [Protocol and test budgets](atomic_planning_protocol.md)
 
-The [Phase 1.5 search results](rolling_proof_search.md) cover the subsequent planner optimization. This report characterizes NGC 27ab648. No slot, restart, branch protocol or new planning behavior is implemented. The legacy executor still requires individual continuations. Review the measurements before starting Phase 2.
+The [Phase 1.5 search results](rolling_proof_search.md) cover the subsequent planner optimization. This report characterizes NGC 27ab648. No slot, restart, branch protocol or new planning behavior is implemented. The legacy executor still requires individual continuations. The [Phase 2 report](atomic_planning_phase2.md) describes how the planner now retains both routes.
 
 ## Findings
 
@@ -102,7 +102,7 @@ Values use internal inches and seconds. Each cut starts with the prepared geomet
 
 **Extended proof, Pockets, fourth cut.** The window had 722 timing pieces and 514 commands. At prepared piece index 66, attempt 0, B was (-1.02358830487, 5.37428712234, -2.19125216913), speed 0.858245955214 and acceleration magnitude 9.75402217. The six-piece probe failed in 0.098 ms because PathTempo could not reach the remaining path at the fixed initial velocity. At the same B the 319-piece retry succeeded in 10.648 ms. S was (-1.00675114199, 5.54376240391, -2.18325216913) at declared rest. The suffix had three chunks, 626 normal execution spans, 12 tail execution spans and 223 markers. The 350-piece prefix had three chunks, 651 normal execution spans, 19 tail execution spans and 250 markers. Pockets tried 16 extended proofs, three of which paired with winning prefixes. In contrast, its first cut discarded a successful 314-piece retry and accepted a 13-piece proof at half speed.
 
-The reported rest state is the compiler's branch state after normalization. These traces do not independently certify all polynomial components. Today the Boolean suffix gate discards the result before prefix compilation. Only the prefix passes the planner's additional continuous-plan and stop-branch checks. The full suffix stays in the rolling window and the next solve still starts at B.
+The reported rest state is the compiler's branch state after normalization. These traces do not independently certify all polynomial components. In the Phase 1 baseline the Boolean suffix gate discarded the result before prefix compilation. Only the prefix passed the planner's additional continuous-plan and stop-branch checks. The full suffix stayed in the rolling window and the next solve started at B.
 
 ## Deterministic tests
 

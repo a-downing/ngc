@@ -51,12 +51,41 @@ namespace ngc {
 
     using SingleCommandDiagnostic = std::function<void(const TrajectoryPlannerInput &, double)>;
 
+    // The geometry from B to S and the remainder from S together describe
+    // the moving cursor at B. Both partitions own their activation records.
+    struct OnPathStop {
+        std::vector<PlanChunk> chunks;
+        std::vector<TimedCommandActivation> activations;
+        PreparedContinuousGeometry geometry;
+        PreparedContinuousGeometry remainder;
+        MotionState rest;
+    };
+
+    using WindowId = std::uint64_t;
+
+    struct ContinuousWindow {
+        EpochId epoch;
+        WindowId id;
+        // Absent at an initial entry. Only moving continuations are built here.
+        std::optional<WindowId> predecessor;
+        ContinuousChainId chain;
+        GeometrySequence throughSlice;
+        bool chainEnded;
+        MotionState entry;
+        MotionState normalExit;
+        std::optional<OnPathStop> alternative;
+    };
+
     struct PlannedExecution {
         MachineCommand command;
         TrajectoryPlanningMetadata metadata;
         std::vector<ExecutionItem> items;
         std::vector<TrajectoryPlannerInput> inputs;
         std::vector<TimedCommandActivation> activations;
+
+        // items, inputs and activations own the normal route. The legacy
+        // driver publishes only those items.
+        std::optional<ContinuousWindow> window;
 
         template<typename Item>
         PlannedExecution(MachineCommand commandValue, TrajectoryPlanningMetadata metadataValue,
@@ -133,6 +162,10 @@ namespace ngc {
         std::optional<PreparedContinuousGeometry> m_preparedWindow;
         std::optional<ContinuousChainId> m_preparedChain;
         bool m_preparedChainEnded = false;
+        GeometrySequence m_lastPreparedSlice = 0;
+        WindowId m_nextWindow = 1;
+        // Keep the emitted seam separate from the analytic PVA used by the solver.
+        std::optional<MotionState> m_emittedExit;
         TrajectoryPlanningDiagnostics m_diagnostics;
         MotionState m_continuousBoundary{};
         std::optional<double> m_lastRollingVelocityFraction;
@@ -469,29 +502,50 @@ namespace ngc {
             return std::min(stopTime, limits.lookaheadDuration);
         }
 
-        bool proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
-                             double blendScale) {
+        std::unique_ptr<ContinuousTrajectoryPlan> proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
+                const double blendScale) {
             m_diagnostics.maximumRollingSuffixProbePieces = std::max(
                 m_diagnostics.maximumRollingSuffixProbePieces, preparedTimingPieceCount(proof));
             TrajectoryCompiler probe(m_compiler.limits());
             probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
             probe.setProgressCallback(m_compiler.progressCallback());
             probe.reset(1, boundary.position);
-            const auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
+            auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
             const auto &stats = probe.lastTimeLawDiagnostics();
             m_diagnostics.timeLaw += stats;
             m_diagnostics.rollingSuffixProbeTimeLaw += stats;
             if (plan && *plan) {
-                return true;
+                if (auto verified = verifyRoute(**plan, proof, boundary, true); verified) {
+                    return std::move(*plan);
+                } else {
+                    m_lastRollingFailure = "suffix: " + verified.error();
+                }
+            } else {
+                m_lastRollingFailure = plan ? "suffix: empty plan" : "suffix: " + plan.error();
             }
 
             ++m_diagnostics.rollingSuffixProbeFailures;
             m_diagnostics.failedRollingProbes += stats.compilation;
-            m_lastRollingFailure = plan ? "suffix: empty plan" : "suffix: " + plan.error();
-            return false;
+
+            return nullptr;
         }
 
-        PreparedContinuousGeometry suffixStopFeasibilityPrefix(
+        struct StopSection {
+            PreparedContinuousGeometry geometry;
+            std::optional<PreparedPathPiece> right;
+
+            PreparedContinuousGeometry remainder(const PreparedContinuousGeometry &source) const {
+                std::vector<PreparedPathPiece> pieces;
+                if (right) {
+                    pieces.push_back(*right);
+                }
+                pieces.insert(pieces.end(), source.pieces.begin() + geometry.pieces.size(), source.pieces.end());
+
+                return geometryForPieces(source, std::move(pieces));
+            }
+        };
+
+        StopSection suffixStopFeasibilityPrefix(
                 const PreparedContinuousGeometry &source, double target) const {
             auto precedingDuration=0.0;
             for(std::size_t index=0;index<source.pieces.size();++index) {
@@ -504,7 +558,7 @@ namespace ngc {
                     const auto localDistance=(target-precedingDuration)
                         *piece.programmedFeed;
                     if (auto split = splitPreparedGeometry(source, index, localDistance)) {
-                        return split->prefix();
+                        return {split->prefix(), std::move(split->right)};
                     }
                 } else if(piece.kind==PreparedPieceKind::ClusterSpline) {
                     auto intervalDuration=0.0;
@@ -515,7 +569,7 @@ namespace ngc {
                         intervalDuration+=preparedPredictedDuration(knot);
                         if(precedingDuration+intervalDuration<target) continue;
                         if (auto split = splitPreparedGeometry(source, index, knot.curveTo - piece.curveFrom)) {
-                            return split->prefix();
+                            return {split->prefix(), std::move(split->right)};
                         }
                         break;
                     }
@@ -525,9 +579,9 @@ namespace ngc {
                 std::vector<PreparedPathPiece> prefixPieces(
                     source.pieces.begin(),source.pieces.begin()
                         +static_cast<std::ptrdiff_t>(index+1));
-                return geometryForPieces(source,std::move(prefixPieces));
+                return {geometryForPieces(source, std::move(prefixPieces)), std::nullopt};
             }
-            return source;
+            return {source, std::nullopt};
         }
 
         static std::vector<TrajectoryPlannerInput> preparedInputs(
@@ -725,6 +779,10 @@ namespace ngc {
             BranchSequence predecessor=chunks.front().predecessorBranch;
             for(std::size_t chunkIndex=0;chunkIndex<chunks.size();++chunkIndex) {
                 const auto &chunk=chunks[chunkIndex];
+                if (!chunk.normalMotion.validSize() || !chunk.stopTail.validSize() || !chunk.markers.validSize()
+                        || !chunk.events.validSize() || chunk.events.size != 0) {
+                    return std::unexpected("invalid continuous route packet");
+                }
                 if(chunk.predecessorBranch!=predecessor)
                     return std::unexpected(std::format(
                         "continuous chunk {} predecessor branch {} does not match expected {}",
@@ -747,6 +805,98 @@ namespace ngc {
                 predecessor=chunk.branch;
             }
             return {};
+        }
+
+        static bool continuousSeam(const MotionState &exit, const MotionState &entry) {
+            return (exit.position - entry.position).length() <= 1e-8
+                && (exit.velocity - entry.velocity).length() <= 1e-7
+                && (exit.acceleration - entry.acceleration).length() <= 1e-7;
+        }
+
+        static MotionState emittedExit(const ContinuousTrajectoryPlan &plan) {
+            const auto &motion = plan.chunks.back().normalMotion;
+            return executionSpanEnd(motion[motion.size - 1]);
+        }
+
+        std::expected<void, std::string> verifyRoute(const ContinuousTrajectoryPlan &plan,
+                const PreparedContinuousGeometry &geometry, const MotionState &entry, const bool stationary) const {
+            if (auto result = verifyContinuousPlan(plan.chunks); !result) {
+                return result;
+            }
+            if (!continuousSeam(entry, executionSpanStart(plan.chunks.front().normalMotion[0]))) {
+                return std::unexpected("discontinuous emitted route entry");
+            }
+            for (const auto &chunk : plan.chunks) {
+                if (auto result = verifyStopBranch(chunk); !result) {
+                    return std::unexpected(std::format("chunk {} stop branch: {}", chunk.id, result.error()));
+                }
+            }
+            if (stationary) {
+                const auto end = emittedExit(plan);
+                const auto &last = geometry.pieces.back();
+                CurveEvaluationWorkspace workspace;
+                const auto expected = positionAtDistance(*last.curve, last.curveTo, workspace);
+                if (!((end.position - expected).length() <= 1e-8 && end.velocity.length() <= 1e-10
+                        && end.acceleration.length() <= 1e-10)) {
+                    return std::unexpected(std::format("uncertified stationary exit: position error={} velocity={} acceleration={}",
+                        (end.position - expected).length(), end.velocity.length(), end.acceleration.length()));
+                }
+            }
+
+            return {};
+        }
+
+        // The compiler emits all normal IDs first, then the tails. Markers
+        // use local polynomial indices while activations carry permanent IDs.
+        static bool validReferences(const ContinuousTrajectoryPlan &plan, const PreparedContinuousGeometry &geometry,
+                TrajectoryCompiler::RouteIds ids, const bool stationary) {
+            auto nextSpan = ids.span;
+            auto nextTail = nextSpan;
+            for (const auto &chunk : plan.chunks) {
+                nextTail += chunk.normalMotion.size;
+            }
+            std::size_t index = 0;
+            std::vector<ExecutionMarkerId> activated(geometry.commands.size());
+            for (std::size_t i = 0; i < plan.chunks.size(); ++i) {
+                const auto &chunk = plan.chunks[i];
+                const bool terminal = stationary && i + 1 == plan.chunks.size();
+                if (chunk.epoch != ids.epoch || chunk.id == 0 || chunk.id != ids.chunk++
+                        || chunk.id != chunk.branch || chunk.predecessorBranch != ids.predecessor
+                        || (chunk.stopTailPolicy == StopTailPolicy::StopAllowed) != terminal) {
+                    return false;
+                }
+                ids.predecessor = chunk.branch;
+                for (const auto &span : chunk.normalMotion) {
+                    if (span.id == 0 || span.id != nextSpan++) {
+                        return false;
+                    }
+                }
+                for (const auto &span : chunk.stopTail) {
+                    if (span.id == 0 || span.id != nextTail++) {
+                        return false;
+                    }
+                }
+                for (const auto &marker : chunk.markers) {
+                    if (index >= plan.activations.size()) {
+                        return false;
+                    }
+                    const auto &activation = plan.activations[index++];
+                    if (activation.chunk != i || activation.span != chunk.normalMotion[marker.span].id
+                            || activation.marker != marker.id || activation.parameter != marker.parameter
+                            || activation.input >= activated.size() || activated[activation.input]) {
+                        return false;
+                    }
+                    activated[activation.input] = marker.id;
+                }
+            }
+            for (std::size_t i = 0; i < geometry.commands.size(); ++i) {
+                const auto expected = geometry.commands[i].presentationActivation ? ids.marker++ : 0;
+                if (activated[i] != expected) {
+                    return false;
+                }
+            }
+
+            return index == plan.activations.size() && ids.chunk != 0 && nextTail != 0 && ids.marker != 0;
         }
 
         void record(const ExecutionItem &item,const std::size_t commandCount=1) {
@@ -805,6 +955,8 @@ namespace ngc {
             m_preparedChain.reset();
             m_preparedChainEnded=false;
             m_failedPrefixes.clear();
+            m_nextWindow = 1;
+            m_emittedExit.reset();
             m_compiler.reset(epoch, position);
             m_continuousBoundary={position,{},{}};
             m_lastRollingVelocityFraction.reset();
@@ -1005,6 +1157,7 @@ namespace ngc {
                         record.continuousScaleOverride})) return reject(std::format(
                             "continuous command {} was rejected by the command window", record.id));
             }
+            m_lastPreparedSlice = slice.sequence;
             geometry.pieces.insert(geometry.pieces.end(),
                 slice.pieces.begin(),slice.pieces.end());
             for (const auto &piece : slice.pieces) {
@@ -1102,22 +1255,24 @@ namespace ngc {
             const auto blendScale=std::max(
                 pathTolerance.value_or(DEFAULT_BLEND_SCALE),1e-9);
             const auto context=continuousWindowContext();
-            const auto finalize=[&](std::unique_ptr<ContinuousTrajectoryPlan> continuous,
-                                    std::vector<TrajectoryPlannerInput> inputs)
-                    -> std::expected<std::unique_ptr<PlannedExecution>,std::string> {
-                if(auto verified=verifyContinuousPlan(continuous->chunks);!verified)
-                    return std::unexpected(std::format(
-                        "fatal continuous-motion verification failure: {}; packets={}; cause: {}",
-                        context,continuous->chunks.size(),verified.error()));
-                for(std::size_t chunk=0;chunk<continuous->chunks.size();++chunk)
-                    if(auto verified=verifyStopBranch(continuous->chunks[chunk]);!verified)
-                        return std::unexpected(std::format(
-                            "fatal continuous-motion stop-branch verification failure: {}; packet={} "
-                            "chunk={} normal spans={} stop spans={}; cause: {}",context,chunk,
-                            continuous->chunks[chunk].id,
-                            continuous->chunks[chunk].normalMotion.size,
-                            continuous->chunks[chunk].stopTail.size,verified.error()));
-
+            if (m_nextWindow == std::numeric_limits<WindowId>::max()) {
+                return std::unexpected("continuous window identifier exhausted");
+            }
+            const auto normalIds = m_compiler.nextRouteIds();
+            const auto routeEntry = m_emittedExit.value_or(m_continuousBoundary);
+            const auto finalize = [&](std::unique_ptr<ContinuousTrajectoryPlan> continuous,
+                    std::vector<TrajectoryPlannerInput> inputs, std::optional<OnPathStop> alternative) {
+                ContinuousWindow window{
+                    .epoch = normalIds.epoch,
+                    .id = m_nextWindow,
+                    .predecessor = m_emittedExit ? std::optional{m_nextWindow - 1} : std::nullopt,
+                    .chain = *m_preparedChain,
+                    .throughSlice = m_lastPreparedSlice,
+                    .chainEnded = m_preparedChainEnded,
+                    .entry = executionSpanStart(continuous->chunks.front().normalMotion[0]),
+                    .normalExit = continuous->chunks.back().branchState,
+                    .alternative = std::move(alternative),
+                };
                 auto representativeCommand=inputs.front().command;
                 auto representativeMetadata=inputs.front().metadata;
                 std::vector<ExecutionItem> items;
@@ -1196,6 +1351,8 @@ namespace ngc {
                 auto planned=std::make_unique<PlannedExecution>(
                     std::move(representativeCommand),std::move(representativeMetadata),
                     std::move(items),std::move(inputs),std::move(continuous->activations));
+                planned->window = std::move(window);
+                ++m_nextWindow;
                 for(std::size_t item=0;item<planned->items.size();++item)
                     record(planned->items[item],item==0?activeInputs:0);
                 const auto planningSeconds=std::chrono::duration<double>(
@@ -1272,7 +1429,7 @@ namespace ngc {
 
                     std::optional<PreparedContinuousGeometry> prefix;
                     std::optional<PreparedContinuousGeometry> suffix;
-                    std::optional<PreparedContinuousGeometry> longerProof;
+                    std::optional<StopSection> longerProof;
                     bool prefixFirst = false;
                     auto initialVelocityFraction = m_lastRollingVelocityFraction
                         ? std::min(1.0, 2.0 * *m_lastRollingVelocityFraction) : 1.0;
@@ -1340,10 +1497,18 @@ namespace ngc {
                             const auto &stats = prefixPlanner.lastTimeLawDiagnostics();
                             m_diagnostics.timeLaw += stats;
                             m_diagnostics.rollingPrefixProbeTimeLaw += stats;
-                            if (!result) {
+                            if (result && *result) {
+                                auto checked = verifyRoute(**result, *prefix, routeEntry, false);
+                                if (!checked) {
+                                    result = std::unexpected(checked.error());
+                                } else if (!continuousSeam(emittedExit(**result), boundary)) {
+                                    result = std::unexpected("discontinuous emitted prefix exit");
+                                }
+                            }
+                            if (!result || !*result) {
                                 ++m_diagnostics.rollingPrefixProbeFailures;
                                 m_diagnostics.failedRollingProbes += stats.compilation;
-                                m_lastRollingFailure = "prefix: " + result.error();
+                                m_lastRollingFailure = result ? "prefix: empty plan" : "prefix: " + result.error();
                                 m_failedPrefixes.push_back(key);
 
                                 return false;
@@ -1352,17 +1517,24 @@ namespace ngc {
 
                             return true;
                         };
+                        std::optional<StopSection> shortProof;
+                        StopSection *winningProof = nullptr;
+                        std::unique_ptr<ContinuousTrajectoryPlan> stop;
                         const auto proveStop = [&] {
                             if (!suffix) {
                                 suffix = split->suffix();
                             }
                             const auto target = initialProofDuration(velocity);
-                            const auto proof = suffixStopFeasibilityPrefix(*suffix, target);
+                            shortProof = suffixStopFeasibilityPrefix(*suffix, target);
+                            const auto &proof = shortProof->geometry;
                             setPlanningActivity(std::format(
                                 "proving prepared G64 suffix: candidate_piece={} attempt={} commands={} pieces={} nominal={:.3f}s retained_nominal={:.3f}s",
                                 candidate.piece, attempt, proof.commands.size(), proof.pieces.size(),
                                 proof.diagnostics.nominalDuration, suffix->diagnostics.nominalDuration));
-                            if (proveSuffixStop(proof, boundary, blendScale)) {
+                            stop = proveSuffixStop(proof, boundary, blendScale);
+                            if (stop) {
+                                winningProof = &*shortProof;
+
                                 return true;
                             }
 
@@ -1375,7 +1547,10 @@ namespace ngc {
                                 longerProof = suffixStopFeasibilityPrefix(*suffix, horizon);
                             }
 
-                            return proveSuffixStop(*longerProof, boundary, blendScale);
+                            winningProof = &*longerProof;
+                            stop = proveSuffixStop(longerProof->geometry, boundary, blendScale);
+
+                            return stop != nullptr;
                         };
 
                         const bool feasible = prefixFirst ? compilePrefix() && proveStop() : proveStop() && compilePrefix();
@@ -1383,8 +1558,28 @@ namespace ngc {
                             continue;
                         }
 
+                        const auto exit = emittedExit(*plan);
+                        if (!continuousSeam(exit, executionSpanStart(stop->chunks.front().normalMotion[0]))) {
+                            m_lastRollingFailure = "discontinuous prefix to stop seam";
+                            continue;
+                        }
+                        const auto stopIds = prefixPlanner.nextRouteIds();
+                        prefixPlanner.assignAlternativeIds(*stop);
+                        if (!validReferences(*plan, *prefix, normalIds, false)
+                                || !validReferences(*stop, winningProof->geometry, stopIds, true)) {
+                            m_lastRollingFailure = "invalid rolling window references";
+                            continue;
+                        }
+
+                        OnPathStop alternative;
+                        alternative.rest = stop->chunks.back().branchState;
+                        alternative.remainder = winningProof->remainder(*suffix);
+                        alternative.geometry = std::move(winningProof->geometry);
+                        alternative.chunks = std::move(stop->chunks);
+                        alternative.activations = std::move(stop->activations);
+                        auto finalized = finalize(std::move(plan), preparedInputs(*prefix), std::move(alternative));
+                        m_emittedExit = exit;
                         m_failedPrefixes.clear();
-                        auto inputs = preparedInputs(*prefix);
                         m_compiler = std::move(prefixPlanner);
                         m_continuousBoundary = boundary;
                         m_lastRollingVelocityFraction = velocityFraction;
@@ -1392,10 +1587,7 @@ namespace ngc {
                         m_windowTimingPieces = preparedTimingPieceCount(*m_preparedWindow);
                         m_lastRollingFailure.clear();
                         retainPreparedInputs(*m_preparedWindow);
-                        auto finalized = finalize(std::move(plan), std::move(inputs));
-                        if (finalized) {
-                            m_planningActivity.clear();
-                        }
+                        m_planningActivity.clear();
 
                         return finalized;
                     }
@@ -1415,22 +1607,32 @@ namespace ngc {
                     "terminal-compiling prepared G64: commands={} pieces={} nominal={:.3f}s",
                     m_preparedWindow->commands.size(),m_preparedWindow->pieces.size(),
                     m_preparedWindow->diagnostics.nominalDuration));
-                auto continuous=m_compiler.compileContinuous(*m_preparedWindow,blendScale,
+                auto terminalPlanner = m_compiler;
+                auto continuous = terminalPlanner.compileContinuous(*m_preparedWindow, blendScale,
                     m_continuousBoundary,std::nullopt);
-                m_diagnostics.timeLaw+=m_compiler.lastTimeLawDiagnostics();
+                m_diagnostics.timeLaw += terminalPlanner.lastTimeLawDiagnostics();
                 if(!continuous) return std::unexpected(std::format(
                     "fatal prepared continuous-motion compilation failure: {}; cause: {}",
                     context,continuous.error()));
+                if (auto checked = verifyRoute(**continuous, *m_preparedWindow, routeEntry, true); !checked) {
+                    return std::unexpected(std::format("terminal window verification failed: {}: {}", context, checked.error()));
+                }
+                if (!validReferences(**continuous, *m_preparedWindow, normalIds, true)) {
+                    return std::unexpected("invalid terminal window references");
+                }
+                const auto terminal = (*continuous)->chunks.back().branchState;
+                auto finalized = finalize(std::move(*continuous), std::move(inputs), std::nullopt);
+                m_compiler = std::move(terminalPlanner);
                 m_window.clear();
                 m_failedPrefixes.clear();
                 m_preparedWindow.reset();
                 m_windowTimingPieces = 0;
                 m_preparedChain.reset();
-                m_preparedChainEnded=false;
-                const auto &terminal=(*continuous)->chunks.back().branchState;
-                m_continuousBoundary=terminal;
-                auto finalized=finalize(std::move(*continuous),std::move(inputs));
-                if(finalized) m_planningActivity.clear();
+                m_preparedChainEnded = false;
+                m_continuousBoundary = terminal;
+                m_emittedExit.reset();
+                m_planningActivity.clear();
+
                 return finalized;
             }
 

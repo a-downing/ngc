@@ -8,7 +8,7 @@
  #include <expected>
  #include <format>
  #include <limits>
-@@ -444,6 +445,21 @@
+@@ -502,6 +503,21 @@
              return std::min(stopTime, limits.lookaheadDuration);
          }
 
@@ -27,15 +27,15 @@
 +                last.velocity.length(), last.acceleration.length());
 +        }
 +
-         bool proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
-                              double blendScale) {
+         std::unique_ptr<ContinuousTrajectoryPlan> proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
+                 const double blendScale) {
              m_diagnostics.maximumRollingSuffixProbePieces = std::max(
-@@ -452,11 +468,19 @@
+@@ -510,12 +526,20 @@
              probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
              probe.setProgressCallback(m_compiler.progressCallback());
              probe.reset(1, boundary.position);
 +            const auto beginProof = std::chrono::steady_clock::now();
-             const auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
+             auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
 +            std::fprintf(stderr, "TRACE proof %zu %.12g %.12g %.12g %.12g %.12g %.9g %s\n",
 +                preparedTimingPieceCount(proof), boundary.position.x, boundary.position.y, boundary.position.z,
 +                boundary.velocity.length(), boundary.acceleration.length(),
@@ -45,20 +45,21 @@
              m_diagnostics.timeLaw += stats;
              m_diagnostics.rollingSuffixProbeTimeLaw += stats;
              if (plan && *plan) {
-+                tracePlan("suffix", **plan);
+                 if (auto verified = verifyRoute(**plan, proof, boundary, true); verified) {
++                    tracePlan("suffix", **plan);
 +
-                 return true;
-             }
-
-@@ -1087,6 +1111,7 @@
-                             continuous->chunks[chunk].normalMotion.size,
-                             continuous->chunks[chunk].stopTail.size,verified.error()));
-
+                     return std::move(*plan);
+                 } else {
+                     m_lastRollingFailure = "suffix: " + verified.error();
+@@ -1273,6 +1297,7 @@
+                     .normalExit = continuous->chunks.back().branchState,
+                     .alternative = std::move(alternative),
+                 };
 +                tracePlan("normal", *continuous);
                  auto representativeCommand=inputs.front().command;
                  auto representativeMetadata=inputs.front().metadata;
                  std::vector<ExecutionItem> items;
-@@ -1305,6 +1330,10 @@
+@@ -1472,6 +1497,10 @@
                          }
 
                          ++m_diagnostics.rollingBoundaryCandidates;
@@ -69,14 +70,14 @@
                          const FailedPrefix key{candidate.piece, candidate.distance, velocity};
                          if (std::ranges::find(previousFailures, key) != previousFailures.end()) {
                              ++m_diagnostics.rollingPrefixCacheHits;
-@@ -1374,6 +1403,7 @@
-                         }
-
-                         m_failedPrefixes.clear();
+@@ -1578,6 +1607,7 @@
+                         alternative.chunks = std::move(stop->chunks);
+                         alternative.activations = std::move(stop->activations);
+                         auto finalized = finalize(std::move(plan), preparedInputs(*prefix), std::move(alternative));
 +                        std::fprintf(stderr, "TRACE moving\n");
-                         auto inputs = preparedInputs(*prefix);
+                         m_emittedExit = exit;
+                         m_failedPrefixes.clear();
                          m_compiler = std::move(prefixPlanner);
-                         m_continuousBoundary = boundary;
 --- a/src/include/machine/SpscChannel.h
 +++ b/src/include/machine/SpscChannel.h
 @@ -41,6 +41,10 @@
