@@ -6,6 +6,7 @@ The [protocol specification](atomic_planning_protocol.md) and budgets are provis
 [Phase 2](atomic_planning_phase2.md) retains both routes in the NRT planner.
 Production still publishes and executes individual normal chunks.
 [Phase 3](atomic_planning_phase3.md) implements pool admission and retirement in isolation.
+[Phase 4](atomic_planning_phase4.md) executes admitted windows in an opt-in core mode.
 
 ## Goal and scope
 

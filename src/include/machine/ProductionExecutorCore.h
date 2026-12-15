@@ -16,6 +16,7 @@
 #include "machine/EmergencyStop.h"
 #include "machine/LatestValueMailbox.h"
 #include "machine/MotionBackend.h"
+#include "machine/PlanningWindowPool.h"
 #include "machine/SpscChannel.h"
 
 namespace ngc {
@@ -114,6 +115,28 @@ namespace ngc {
         TriggeredMoveId completedMove = 0;
     };
 
+    enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld };
+    enum class WindowChoice { Internal, Successor, Alternative, Complete, FaultTail };
+    struct WindowDecision {
+        BranchSequence branch;
+        WindowChoice choice;
+        std::uint64_t successor = 0;
+    };
+    struct WindowRest {
+        MotionState commanded;
+        bool supply;
+    };
+    struct WindowEvent {
+        EpochId epoch;
+        std::uint64_t window;
+        std::variant<ChunkAccepted, ExecutionMarkerReached, WindowDecision, ChunkRetired, WindowRest> effect;
+    };
+    struct WindowSnapshot {
+        ExecutionSnapshot execution;
+        std::uint64_t window;
+        WindowPhase phase;
+    };
+
     class ProductionExecutorCore final : public MotionBackend {
     public:
         static constexpr std::size_t PLAN_CAPACITY = 8;
@@ -129,6 +152,13 @@ namespace ngc {
         explicit ProductionExecutorCore(
             double servoPeriod,
             ProductionExecutorConfiguration configuration = {});
+
+        // Isolated window mode. The sole publisher uses the pool writer API
+        // instead of tryPublish. Lifecycle events retain their own channel.
+        ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration, std::uint64_t windowSession);
+        PlanningWindowPool *windowPool() noexcept;
+        bool tryTakeWindowEvent(WindowEvent &event) noexcept;
+        bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept;
 
         ProductionExecutorCore(const ProductionExecutorCore &) = delete;
         ProductionExecutorCore &operator=(const ProductionExecutorCore &) = delete;
@@ -166,6 +196,35 @@ namespace ngc {
         [[nodiscard]] ExecutionSnapshot currentSnapshot() const noexcept;
 
     private:
+        using Pool = PlanningWindowPool;
+        struct WindowRuntime {
+            WindowRuntime(std::uint64_t session, double period) : pool(session, period) {}
+
+            Pool pool;
+            SpscChannel<WindowEvent, Pool::ROUTE_EVENTS> events;
+            LatestValueMailbox<WindowSnapshot> snapshots;
+            const Pool::Descriptor *active = nullptr;
+            const PlanChunk *chunk = nullptr;
+            Pool::Cursor cursor{};
+            ExecutorDemand run{};
+            std::uint64_t id = 0;
+            WindowPhase phase = WindowPhase::None;
+            unsigned index = 0;
+            unsigned emitted = 0;
+        };
+        std::unique_ptr<WindowRuntime> m_windows;
+
+        bool hasExecution() const noexcept;
+        bool executingPlan() const noexcept;
+        void serviceWindows() noexcept;
+        void enterWindow(Pool::Boundary boundary) noexcept;
+        void enterWindowChunk(unsigned index) noexcept;
+        void completeWindowChunk() noexcept;
+        void discardWindows() noexcept;
+        void returnWindow() noexcept;
+        void emitWindow(const WindowEvent &event) noexcept;
+        bool verifyWindowSeam(const MotionState &entry) noexcept;
+
         struct PlanSlot {
             std::atomic<bool> occupied{false};
             ExecutionItem item{};
@@ -344,7 +403,6 @@ namespace ngc {
         void publishSnapshot() noexcept;
         void refreshSnapshot() noexcept;
 
-        [[nodiscard]] PlanChunk &activeChunk() noexcept;
         [[nodiscard]] const PlanChunk &activeChunk() const noexcept;
         [[nodiscard]] TriggeredMove &activeTriggeredMove() noexcept;
         [[nodiscard]] const TriggeredMove &activeTriggeredMove() const noexcept;

@@ -41,6 +41,14 @@ namespace ngc {
             return true;
         }
 
+        // Producer-side upper bound on occupied entries.
+        std::size_t occupied() const noexcept {
+            const auto head = m_head.load(std::memory_order_relaxed);
+            const auto tail = m_tail.load(std::memory_order_acquire);
+
+            return head >= tail ? head - tail : STORAGE_SIZE - tail + head;
+        }
+
         bool empty() const noexcept {
             return m_tail.load(std::memory_order_relaxed) == m_head.load(std::memory_order_acquire);
         }

@@ -55,6 +55,7 @@ add_library(ngc_core STATIC
         src/MachineConfiguration.cpp
         src/ProgramExecutionController.cpp
         src/ProductionExecutorCore.cpp
+        src/ProductionExecutorWindows.cpp
         src/PlanningWindowPool.cpp
         src/PreparedGeometry.cpp
         src/ServicedMotionOperation.cpp

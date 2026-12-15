@@ -485,6 +485,13 @@ namespace ngc {
         m_slots[handle.slot].returned.store(handle.generation, std::memory_order_release);
     }
 
+    void Pool::rejectDeferred() noexcept {
+        if (m_deferred) {
+            release(*m_deferred, Status::Stale, {});
+            m_deferred.reset();
+        }
+    }
+
     bool Pool::revoke(const Handle handle) noexcept {
         if (m_ready != handle) {
             return false;

@@ -331,7 +331,7 @@ namespace ngc {
 
     PublishResult ProductionExecutorCore::tryPublish(
         const ExecutionItem &item) noexcept {
-        if (!execution_item::valid(item)) {
+        if (m_windows || !execution_item::valid(item)) {
             return PublishResult::Invalid;
         }
 
@@ -389,6 +389,10 @@ namespace ngc {
 
     SubmitResult ProductionExecutorCore::trySubmit(
         const ControlRequest &request) noexcept {
+        // Window mode has no service motion or ordered lifecycle requests.
+        if (m_windows && !std::holds_alternative<FaultResetRequest>(request)) {
+            return SubmitResult::Full;
+        }
         const auto previous = m_queuedControls.fetch_add(
             1, std::memory_order_acq_rel);
         if (previous >= CONTROL_CAPACITY) {
@@ -447,6 +451,9 @@ namespace ngc {
         convergeDemand();
         serviceIngress();
         convergeDemand();
+        if (m_windows) {
+            serviceWindows();
+        }
         publishSnapshot();
     }
 
@@ -467,17 +474,25 @@ namespace ngc {
         convergeDemand();
         serviceIngress();
         convergeDemand();
+        if (m_windows) {
+            serviceWindows();
+        }
+
+        if (advanceExecution && m_windows && !hasExecution() && m_windows->pool.ready()
+                && demandAllowsActivation() && m_snapshot.demandAccepted && m_snapshot.state == BackendState::Held) {
+            enterWindow({m_demand, Pool::Entry::Initial, 0, m_snapshot.lastBranch, m_snapshot.commanded});
+        }
 
         if (advanceExecution
             && (m_snapshot.state == BackendState::Running
                 || m_snapshot.state == BackendState::Holding)) {
             if (m_jog.has_value()) {
                 advanceJog(m_servoPeriod);
-            } else if (!m_active.has_value()
+            } else if (!hasExecution()
                        && demandAllowsActivation()) {
                 activateNext();
             }
-            if (!m_jog.has_value() && m_active.has_value()
+            if (!m_jog.has_value() && hasExecution()
                 && (m_snapshot.state == BackendState::Running
                     || m_snapshot.state == BackendState::Holding)) {
                 advanceActive(m_servoPeriod);
@@ -677,8 +692,13 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::serviceIngress() noexcept {
+        // Window mode keeps lifecycle replies in this independent ring.
+        // Leave requests in bounded ingress while the reader is stalled.
+        if (m_windows && m_events.occupied() >= CONTROL_CAPACITY * 2) {
+            return;
+        }
         IngressRecord record;
-        while (m_ingress.tryPop(record)) {
+        for (unsigned i = 0; i < INGRESS_CAPACITY && m_ingress.tryPop(record); ++i) {
             if (record.kind == IngressKind::PublishedPlan) {
                 if (!m_plans.tryPush(record.planSlot)) {
                     accountForDequeued(record.planSlot);
@@ -726,7 +746,7 @@ namespace ngc {
         if (m_jog.has_value()) {
             return beginJogStop(JogStopReason::RequestedStop);
         }
-        if (!m_active.has_value()) {
+        if (!hasExecution()) {
             discardExecution();
             m_controlledStoppedEpoch = m_demand.epoch;
             m_snapshot.state = BackendState::Held;
@@ -740,6 +760,11 @@ namespace ngc {
         }
 
         serviceControl(ControlledStopRequest{}, true);
+        if (m_windows && !m_planStop && !m_stopping) {
+            fault(INVALID_EXECUTION_STATE_FAULT);
+
+            return false;
+        }
 
         return m_snapshot.state == BackendState::Holding
             || m_snapshot.state == BackendState::Held;
@@ -773,6 +798,17 @@ namespace ngc {
             return m_snapshot.state == BackendState::Held;
         };
 
+        // Do not admit further Hold/Resume cycles or new stationary
+        // epochs against a blocked lifecycle reader. Protective actions
+        // for the live epoch always have independent space.
+        if (m_windows && m_events.occupied() >= CONTROL_CAPACITY * 2
+                && ((m_demand.mode == ExecutorDemandMode::Run && m_snapshot.state == BackendState::Held)
+                    || (m_demand.mode != ExecutorDemandMode::Disabled && m_demand.epoch != m_snapshot.epoch))) {
+            reject();
+
+            return;
+        }
+
         switch (m_demand.mode) {
             case ExecutorDemandMode::Disabled:
                 if (m_snapshot.state == BackendState::Running
@@ -792,6 +828,9 @@ namespace ngc {
                 return;
 
             case ExecutorDemandMode::Run:
+                if (m_windows && !m_snapshot.demandAccepted) {
+                    return;
+                }
                 if (!establishEpoch() || !enable()) {
                     return;
                 }
@@ -815,7 +854,7 @@ namespace ngc {
                 if (!establishEpoch()) {
                     reject();
                 } else if (m_snapshot.state == BackendState::Running) {
-                    if (m_active.has_value()) {
+                    if (hasExecution()) {
                         serviceControl(FeedHoldRequest{}, true);
                     } else {
                         m_snapshot.state = BackendState::Held;
@@ -835,7 +874,7 @@ namespace ngc {
                            && !beginDemandStop()) {
                     return;
                 } else if (m_controlledStoppedEpoch == m_demand.epoch
-                           && !m_active.has_value()
+                           && !hasExecution()
                            && m_queuedExecutionItems.load(
                                std::memory_order_acquire) != 0) {
                     discardExecution();
@@ -912,9 +951,8 @@ namespace ngc {
                     && value.epoch == m_snapshot.epoch
                     && value.epoch != m_controlledStoppedEpoch;
                 if (success && feedHeld) {
-                    success = m_active.has_value() && !m_stopping;
-                    if (success && std::holds_alternative<PlanChunk>(
-                            m_planSlots[*m_active].item)) {
+                    success = hasExecution() && !m_stopping;
+                    if (success && executingPlan()) {
                         m_feedRetiming.held = false;
                         m_feedRetiming.resuming = true;
                         m_feedRetiming.acceleration = 0.0;
@@ -933,7 +971,7 @@ namespace ngc {
                         success = false;
                     }
                 } else if (success) {
-                    success = !m_active.has_value()
+                    success = !hasExecution()
                         && m_queuedExecutionItems.load(
                             std::memory_order_acquire) != 0;
                 }
@@ -948,9 +986,8 @@ namespace ngc {
                 success = !m_jog.has_value()
                     && m_snapshot.state == BackendState::Running
                     && !m_feedRetiming.resuming
-                    && m_active.has_value() && !m_stopping;
-                if (success && std::holds_alternative<PlanChunk>(
-                        m_planSlots[*m_active].item)) {
+                    && hasExecution() && !m_stopping;
+                if (success && executingPlan()) {
                     success = feedHoldAvailable();
                 } else if (success
                            && std::holds_alternative<TriggeredMove>(
@@ -976,11 +1013,10 @@ namespace ngc {
                             || m_snapshot.state == BackendState::Holding
                             || (m_snapshot.state == BackendState::Held
                                 && m_feedRetiming.held))
-                        && m_active.has_value();
+                        && hasExecution();
                 }
                 if (success && !stoppingJog
-                    && std::holds_alternative<PlanChunk>(
-                        m_planSlots[*m_active].item)) {
+                    && executingPlan()) {
                     success = !m_stopping && beginPlanStop();
                     if (success) {
                         resetFeedRetiming();
@@ -1060,7 +1096,7 @@ namespace ngc {
                         (JointMask{1} << MAX_JOINTS) - 1);
                 success = !m_jog.has_value()
                     && m_snapshot.state == BackendState::Held
-                    && !m_active.has_value() && value.joints != 0
+                    && !hasExecution() && value.joints != 0
                     && (value.joints & ~validJointMask) == 0;
                 for (JointId joint = 0;
                      success && joint < MAX_JOINTS; ++joint) {
@@ -1172,17 +1208,16 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::advanceActive(double seconds) noexcept {
-        while (m_active.has_value() && seconds > 0.0
+        while (hasExecution() && seconds > 0.0
                && (m_snapshot.state == BackendState::Running
                    || m_snapshot.state == BackendState::Holding)) {
-            const auto &item = m_planSlots[*m_active].item;
             if (m_planStop.has_value()) {
                 advancePlanStop(seconds);
-            } else if (std::holds_alternative<PlanChunk>(item)) {
+            } else if (executingPlan()) {
                 advancePlan(seconds);
-            } else if (std::holds_alternative<TriggeredMove>(item)) {
+            } else if (std::holds_alternative<TriggeredMove>(m_planSlots[*m_active].item)) {
                 advanceTriggered(seconds);
-            } else if (std::holds_alternative<TriggeredJointMove>(item)) {
+            } else if (std::holds_alternative<TriggeredJointMove>(m_planSlots[*m_active].item)) {
                 advanceTriggeredJoints(seconds);
             } else {
                 fault(INVALID_EXECUTION_STATE_FAULT);
@@ -1474,9 +1509,14 @@ namespace ngc {
             return;
         }
 
-        emit(ChunkRetired{epoch, activeChunk().id});
-        release(*m_active);
-        m_active.reset();
+        if (m_windows) {
+            discardWindows();
+            m_outputState = {};
+        } else {
+            emit(ChunkRetired{epoch, activeChunk().id});
+            release(*m_active);
+            m_active.reset();
+        }
 
         std::uint8_t index = 0;
         while (m_plans.tryPop(index)) {
@@ -1515,11 +1555,10 @@ namespace ngc {
             }
         }
 
-        while (m_active.has_value() && referenceSeconds > 0.0
+        while (hasExecution() && referenceSeconds > 0.0
                && (m_snapshot.state == BackendState::Running
                    || m_snapshot.state == BackendState::Holding)
-               && std::holds_alternative<PlanChunk>(
-                   m_planSlots[*m_active].item)) {
+               && executingPlan()) {
             const auto &span = currentSpan();
             const auto remaining =
                 std::max(span.duration - m_spanElapsed, 0.0);
@@ -1531,7 +1570,9 @@ namespace ngc {
             }
             m_spanElapsed += consumed;
 
-            const auto parameter = std::clamp(
+            const bool complete = m_windows ? consumed == remaining || m_spanElapsed >= span.duration
+                : m_spanElapsed + 1e-12 >= span.duration;
+            const auto parameter = complete && m_windows ? 1.0 : std::clamp(
                 m_spanElapsed * span.inverseDuration, 0.0, 1.0);
             m_snapshot.activeSpan = span.id;
             m_snapshot.spanProgress = parameter;
@@ -1566,12 +1607,15 @@ namespace ngc {
                 .stopTail = m_stopping,
                 .plannedMotion = true,
             };
+            if (m_windows && !m_stopping) {
+                m_windows->cursor = {activeChunk().id, span.id, parameter};
+            }
             emitExecutionMarkersThrough(parameter);
             if (m_snapshot.state == BackendState::Faulted) {
                 return;
             }
 
-            if (m_spanElapsed + 1e-12 < span.duration) {
+            if (!complete) {
                 break;
             }
             completeSpan();
@@ -2292,7 +2336,7 @@ namespace ngc {
     bool ProductionExecutorCore::initializeJog(
         const StartContinuousJogRequest &request) noexcept {
         if (m_snapshot.state != BackendState::Held
-            || m_active.has_value() || m_jog.has_value()
+            || hasExecution() || m_jog.has_value()
             || request.jog == 0 || !validJogTarget(request.target)
             || !validJogLimits(request.limits)
             || !validJogLimits(request.stopLimits)
@@ -2359,7 +2403,7 @@ namespace ngc {
     bool ProductionExecutorCore::initializeJog(
         const StartIncrementalJogRequest &request) noexcept {
         if (m_snapshot.state != BackendState::Held
-            || m_active.has_value() || m_jog.has_value()
+            || hasExecution() || m_jog.has_value()
             || request.jog == 0 || !validJogTarget(request.target)
             || !validJogLimits(request.limits)
             || !validJogLimits(request.stopLimits)
@@ -2601,6 +2645,16 @@ namespace ngc {
         const auto count = m_stopping
             ? activeChunk().stopTail.size : activeChunk().normalMotion.size;
         if (m_span < count) {
+            if (m_windows && !m_stopping) {
+                if (!verifyWindowSeam(executionSpanStart(currentSpan()))) {
+                    fault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
+
+                    return;
+                }
+                m_windows->cursor = {activeChunk().id, currentSpan().id, 0};
+                m_snapshot.activeSpan = currentSpan().id;
+                m_snapshot.spanProgress = 0;
+            }
             applyScheduledEventsForCurrentSpan();
             if (m_snapshot.state == BackendState::Faulted) {
                 return;
@@ -2610,20 +2664,27 @@ namespace ngc {
             return;
         }
 
+        if (m_windows && !m_stopping) {
+            completeWindowChunk();
+
+            return;
+        }
         if (!m_stopping) {
             selectContinuationOrStop();
 
             return;
         }
 
-        const auto chunk = activeChunk();
+        const auto &chunk = activeChunk();
         if (!applyAxisMotionState(chunk.stopState)) {
             return;
         }
         m_snapshot.lastBranch = chunk.branch;
         if (m_stopTailFaultCode != 0) {
             const auto faultCode = m_stopTailFaultCode;
-            emit(ChunkRetired{chunk.epoch, chunk.id});
+            if (!m_windows) {
+                emit(ChunkRetired{chunk.epoch, chunk.id});
+            }
             discardExecution();
             fault(faultCode);
 
@@ -2646,7 +2707,7 @@ namespace ngc {
         }
 
         const auto currentIndex = *m_active;
-        const auto current = activeChunk();
+        const auto &current = activeChunk();
         if (hasContinuation) {
             const auto &continuation = m_planSlots[continuationIndex].item;
             const auto matchesCurrentBranch =
@@ -2731,7 +2792,7 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::applyScheduledEventsForCurrentSpan() noexcept {
-        if (m_stopping || !m_active.has_value()) {
+        if (m_stopping || !hasExecution()) {
             return;
         }
 
@@ -2760,7 +2821,7 @@ namespace ngc {
 
     void ProductionExecutorCore::emitExecutionMarkersThrough(
         const double parameter) noexcept {
-        if (m_stopping || !m_active.has_value()) {
+        if (m_stopping || !hasExecution()) {
             return;
         }
 
@@ -2779,13 +2840,18 @@ namespace ngc {
                 return;
             }
 
-            emit(ExecutionMarkerReached{
+            const ExecutionMarkerReached reached{
                 .epoch = chunk.epoch,
                 .chunk = chunk.id,
                 .marker = marker.id,
                 .span = chunk.normalMotion[m_span].id,
                 .parameter = marker.parameter,
-            });
+            };
+            if (m_windows) {
+                emitWindow({chunk.epoch, m_windows->id, reached});
+            } else {
+                emit(reached);
+            }
             ++m_nextMarker;
             if (m_snapshot.state == BackendState::Faulted) {
                 return;
@@ -2815,6 +2881,10 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::fault(const std::uint32_t code) noexcept {
+        if (m_windows) {
+            discardExecution();
+            m_windows->pool.admit({});
+        }
         m_snapshot.state = BackendState::Faulted;
         m_snapshot.faultCode = code;
         m_outputState = {};
@@ -2855,6 +2925,9 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::discardExecution() noexcept {
+        if (m_windows) {
+            discardWindows();
+        }
         if (m_active.has_value()) {
             release(*m_active);
             m_active.reset();
@@ -2883,7 +2956,7 @@ namespace ngc {
 
     void ProductionExecutorCore::discardIngress() noexcept {
         IngressRecord record;
-        while (m_ingress.tryPop(record)) {
+        for (unsigned i = 0; i < INGRESS_CAPACITY && m_ingress.tryPop(record); ++i) {
             if (record.kind == IngressKind::PublishedPlan) {
                 accountForDequeued(record.planSlot);
                 release(record.planSlot);
@@ -2908,6 +2981,9 @@ namespace ngc {
     void ProductionExecutorCore::publishSnapshot() noexcept {
         refreshSnapshot();
         m_snapshots.publish(m_snapshot);
+        if (m_windows) {
+            m_windows->snapshots.publish({m_snapshot, m_windows->id, m_windows->phase});
+        }
     }
 
     void ProductionExecutorCore::refreshSnapshot() noexcept {
@@ -2920,9 +2996,7 @@ namespace ngc {
                     std::memory_order_acquire));
         m_snapshot.queuedExecutionItems =
             m_queuedExecutionItems.load(std::memory_order_acquire);
-        if (m_active.has_value()
-            && std::holds_alternative<PlanChunk>(
-                m_planSlots[*m_active].item)) {
+        if (executingPlan()) {
             const auto &chunk = activeChunk();
             if (m_stopping) {
                 m_snapshot.stopBranchRemainingSeconds =
@@ -2942,11 +3016,19 @@ namespace ngc {
             : 0.0;
     }
 
-    PlanChunk &ProductionExecutorCore::activeChunk() noexcept {
-        return std::get<PlanChunk>(m_planSlots[*m_active].item);
+    bool ProductionExecutorCore::hasExecution() const noexcept {
+        return m_active.has_value() || (m_windows && m_windows->chunk);
+    }
+
+    bool ProductionExecutorCore::executingPlan() const noexcept {
+        return m_windows ? m_windows->chunk != nullptr
+            : m_active && std::holds_alternative<PlanChunk>(m_planSlots[*m_active].item);
     }
 
     const PlanChunk &ProductionExecutorCore::activeChunk() const noexcept {
+        if (m_windows) {
+            return *m_windows->chunk;
+        }
         return std::get<PlanChunk>(m_planSlots[*m_active].item);
     }
 

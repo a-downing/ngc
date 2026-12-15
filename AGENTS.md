@@ -546,6 +546,12 @@ state. Allocate disjoint chunk, execution span and marker IDs in the same
 epoch while keeping the next normal predecessor and solver pose at the
 moving exit. The chunk driver publishes only normal items. Retaining an NRT
 alternative gives the executor no authority to select it.
+Only an explicitly window-enabled `ProductionExecutorCore` can execute a
+committed `PlanningWindowPool` descriptor. Keep this mode separate from
+legacy item publication. It advances both resident routes through the normal
+retimable cursor, chooses once at the moving exit and distinguishes terminal
+rest from supply hold. Supply hold cannot restart on Run alone. Independent
+fault tails remain mandatory. Neither production runtime enables this mode.
 
 PathTempo owns continuous scalar timing. NGC supplies ordered timing pieces with differential stations and boundary PVA, then materializes the scalar law into axis-space execution polynomials. Continuous timing must enforce programmed feed, aggregate path limits, per-axis limits, coupled acceleration `q' a + q'' v^2`, and coupled jerk `q' j + 3 q'' v a + q''' v^3`. PathTempo always applies its sampled differential-station corrections during the initial timing passes using the configured limits without caller-side derating. NGC then adaptively constructs local-coordinate endpoint-PVA quintics for all normal continuous motion, certifies their derivative-control bounds and ordered geometry, returns unresolved per-piece corrections to PathTempo in one batch, and emits the complete verified quintic sequence only after the corrected solve converges. NGC's materializer and final packet gates allow a one-percent verification tolerance above configured aggregate and per-axis acceleration and jerk limits; velocity uses only a `1e-7` relative numerical ratio tolerance. A sub-servo quintic that exceeds the tolerated pointwise jerk limit may pass only when its complete acceleration-control hull proves that the resulting acceleration excursion fits within the same tolerated servo-period jerk budget. NGC's emitted-polynomial extrema, C2 continuity, capacity, activation ownership, and stop safety remain final gates. Exact-stop normal motion and every stop tail remain cubics padded into the same degree-aware representation and use the same one-percent dynamic-limit verification tolerance. Bounded planning resource exhaustion is a detailed fatal error, not permission to publish partial or unproved work.
 

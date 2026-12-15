@@ -1,9 +1,12 @@
 #include "machine/PlanningWindowPool.h"
+#include "machine/ProductionExecutorCore.h"
 #include "machine/TrajectoryPlanner.h"
 
+#include <format>
 #include <iostream>
 #include <stdexcept>
 #include <thread>
+#include <unordered_set>
 
 namespace {
     using namespace ngc;
@@ -22,6 +25,7 @@ namespace {
         TrajectoryPlanner planner{{}, 2};
         Plan first;
         Plan second;
+        std::vector<Plan> remaining;
 
         Fixture() {
             planner.reset(1);
@@ -44,6 +48,10 @@ namespace {
             check(planner.endPreparedChain(1), "end chain");
             second = std::move(planner.planWindow().value());
             check(second && second->window->predecessor == first->window->id, "moving successor");
+            while ((remaining.empty() ? second : remaining.back())->window->alternative) {
+                remaining.push_back(std::move(planner.planWindow().value()));
+                check(remaining.back() != nullptr, "terminal plan");
+            }
         }
     };
 
@@ -71,7 +79,11 @@ namespace {
         for (unsigned i = size(plan); i > 0; --i) {
             check(pool.stage(h, i - 1) == Status::Ok, "indexed upload");
         }
-        check(pool.commit(h, planner) == expected, "commit result");
+        const auto status = pool.commit(h, planner);
+        if (status != expected) {
+            throw std::runtime_error(std::format("window {} ({} chunks) commit {} expected {}", plan->window->id,
+                size(plan), static_cast<int>(status), static_cast<int>(expected)));
+        }
 
         return h;
     }
@@ -198,6 +210,431 @@ namespace {
         }
 
         return plan;
+    }
+
+    using Core = ProductionExecutorCore;
+
+    void demand(Core &core, const DemandGeneration generation, const ExecutorDemandMode mode, const EpochId epoch = 1) {
+        check(core.publishDemand({generation, epoch, mode}) == DemandPublishResult::Published, "publish lifecycle");
+    }
+
+    std::unique_ptr<Core> executor(const double period = 0.001) {
+        ProductionExecutorConfiguration config;
+        config.controlledStopLimits.velocity.x = 2;
+        config.controlledStopLimits.acceleration.x = 20;
+        config.controlledStopLimits.jerk.x = 200;
+        config.feedHold.tangentialAcceleration = 20;
+        config.feedHold.tangentialJerk = 200;
+        auto core = std::make_unique<Core>(period, config, 123);
+        demand(*core, 1, ExecutorDemandMode::Run);
+
+        return core;
+    }
+
+    WindowSnapshot observe(Core &core) {
+        WindowSnapshot snapshot;
+        check(core.tryTakeWindowSnapshot(snapshot), "window snapshot");
+
+        return snapshot;
+    }
+
+    std::vector<WindowEvent> effects(Core &core) {
+        std::vector<WindowEvent> result;
+        WindowEvent event;
+        while (core.tryTakeWindowEvent(event)) {
+            result.push_back(event);
+        }
+
+        return result;
+    }
+
+    // Constant geometry isolates packet boundaries and exact event timing.
+    // Each packet owns one marker at zero and one at one.
+    Plan timed(const Fixture &f, const unsigned normal, const unsigned alternative, const double duration,
+            const unsigned offset = 0) {
+        const auto count = normal + alternative;
+        auto plan = packets(f, count, 2 * count);
+        auto &window = *plan->window;
+        if (offset) {
+            window.id = 2;
+            window.predecessor = 1;
+        }
+        if (alternative) {
+            window.alternative.emplace();
+        }
+        for (unsigned i = 0; i < count; ++i) {
+            auto &chunk = std::get<PlanChunk>(plan->items[i]);
+            chunk.id = chunk.branch = offset + i + 1;
+            chunk.predecessorBranch = i ? chunk.id - 1 : (offset ? offset - 1 : 0);
+            auto &span = chunk.normalMotion[0];
+            span.id += offset * 2;
+            chunk.stopTail[0].id += offset * 2;
+            span.duration = duration;
+            span.inverseDuration = 1 / duration;
+            span.inverseDurationSquared = span.inverseDuration * span.inverseDuration;
+            span.inverseDurationCubed = span.inverseDurationSquared * span.inverseDuration;
+            for (unsigned j = 0; j < 2; ++j) {
+                auto &marker = chunk.markers[j];
+                marker.id += offset * 2;
+                marker.parameter = j;
+                auto &activation = plan->activations[2 * i + j];
+                activation.span = span.id;
+                activation.marker = marker.id;
+                activation.parameter = j;
+                if (i >= normal) {
+                    auto &stop = *window.alternative;
+                    activation.chunk -= normal;
+                    activation.input -= normal * 2;
+                    stop.activations.push_back(activation);
+                    stop.geometry.commands.emplace_back();
+                }
+            }
+            if (i >= normal) {
+                window.alternative->chunks.push_back(chunk);
+            }
+        }
+        plan->items.resize(normal);
+        plan->inputs.erase(plan->inputs.begin() + 2 * normal, plan->inputs.end());
+        plan->activations.resize(2 * normal);
+
+        return plan;
+    }
+
+    void denseMotion() {
+        TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        TrajectoryPlanner planner(limits, 1100);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+        planner.reset(1);
+        std::vector<PreparedCommandRecord> commands;
+        position_t from{};
+        for (unsigned i = 1; i <= 1700; ++i) {
+            const position_t to{0.0001 * i, 0, 0, 0, 0, 0};
+            auto &line = commands.emplace_back();
+            line.id = i;
+            line.command = MoveLine{from, to, 180};
+            line.metadata.pathMode = ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.00001;
+            from = to;
+        }
+        auto geometry = prepareContinuousGeometry(commands, 0.00001, {});
+        check(geometry && planner.enqueuePrepared({.epoch = 1, .sequence = 1, .chain = 1,
+            .commands = commands, .pieces = std::move(geometry->pieces)}) && planner.endPreparedChain(1), "dense geometry");
+        Plan plan = std::move(planner.planWindow().value());
+        check(plan && plan->window->alternative.has_value(), "dense moving plan");
+        const auto &stop = *plan->window->alternative;
+        check(size(plan) > Core::PLAN_CAPACITY && stop.chunks.size() > 1, "dense multi-chunk routes");
+        auto core = executor(0.0001);
+        auto &pool = *core->windowPool();
+        const auto h = submit(pool, plan, planner);
+        core->serviceImmediate();
+        double x = 0;
+        for (unsigned i = 0; i < 10000; ++i) {
+            core->servoTick();
+            const auto s = core->currentSnapshot();
+            check(!s.faultCode && s.commanded.position.x >= x - 1e-10 && s.commanded.position.x <= x + 0.000301,
+                "dense route progress");
+            x = s.commanded.position.x;
+            if (s.state == BackendState::Held) {
+                break;
+            }
+        }
+        const auto s = observe(*core);
+        check(pool.returned(h) && s.phase == WindowPhase::SupplyHeld
+            && (s.execution.commanded.position - stop.rest.position).length() < 1e-8
+            && s.execution.commanded.velocity.length() == 0 && s.execution.commanded.acceleration.length() == 0,
+            "dense route supply rest");
+        const auto events = effects(*core);
+        check(events.size() == 3 * size(plan) + plan->activations.size() + stop.activations.size() + 1,
+            "dense route complete ledger");
+        std::size_t next = 0;
+        for (const auto &event : events) {
+            if (const auto *marker = std::get_if<ExecutionMarkerReached>(&event.effect)) {
+                const auto &activation = next < plan->activations.size() ? plan->activations[next]
+                    : stop.activations.at(next - plan->activations.size());
+                check(marker->marker == activation.marker && marker->span == activation.span
+                    && marker->parameter == activation.parameter, "dense route marker order");
+                ++next;
+            }
+        }
+        check(next == plan->activations.size() + stop.activations.size(), "dense route marker count");
+    }
+
+    void resident(const Fixture &f) {
+        constexpr double tick = 1e-5;
+        auto core = executor(tick);
+        auto &pool = *core->windowPool();
+        const auto plan = timed(f, 9, 4, tick);
+        const auto h = submit(pool, plan, f.planner);
+        core->serviceImmediate();
+        check(effects(*core).empty() && !pool.returned(h), "admission has no effects");
+        for (unsigned i = 0; i < 13; ++i) {
+            core->servoTick();
+        }
+        const auto s = observe(*core);
+        check(pool.returned(h) && s.phase == WindowPhase::SupplyHeld && s.window == 1
+            && s.execution.state == BackendState::Held && !s.execution.faultCode, "resident stop without publisher");
+        const auto events = effects(*core);
+        check(events.size() == 66, "all resident effects");
+        for (unsigned i = 0; i < 13; ++i) {
+            const auto base = i * 5;
+            check(std::get<ChunkAccepted>(events[base].effect).chunk == i + 1
+                && std::get<ExecutionMarkerReached>(events[base + 1].effect).marker == i * 2 + 1
+                && std::get<ExecutionMarkerReached>(events[base + 2].effect).parameter == 1
+                && std::get<WindowDecision>(events[base + 3].effect).choice == (i == 8 ? WindowChoice::Alternative
+                    : i == 12 ? WindowChoice::Complete : WindowChoice::Internal)
+                && std::get<ChunkRetired>(events[base + 4].effect).chunk == i + 1, "endpoint order");
+        }
+        check(std::get<WindowRest>(events.back().effect).supply, "supply rest event");
+    }
+
+    void decisionTick(const Fixture &f) {
+        constexpr double tick = 1e-5;
+        for (unsigned delay : {1U, 2U, 3U}) {
+            auto core = executor(tick);
+            auto &pool = *core->windowPool();
+            const auto a = submit(pool, timed(f, 3, 1, tick), f.planner);
+            for (unsigned i = 0; i < delay; ++i) {
+                core->servoTick();
+            }
+            const auto n = submit(pool, timed(f, 1, 1, tick, 4), f.planner);
+            for (unsigned i = delay; i < 5; ++i) {
+                core->servoTick();
+            }
+            const auto s = observe(*core);
+            const auto events = effects(*core);
+            const bool late = delay == 3;
+            check(pool.returned(a) && pool.returned(n) && s.phase == WindowPhase::SupplyHeld
+                && s.window == (late ? 1 : 2) && events.size() == (late ? 21 : 26), "decision tick ownership");
+            check(std::get<WindowDecision>(events[13].effect).choice == (late ? WindowChoice::Alternative : WindowChoice::Successor)
+                && std::get<ChunkAccepted>(events[15].effect).chunk == (late ? 4 : 5), "one irreversible decision");
+        }
+
+        auto core = executor(4 * tick);
+        auto &pool = *core->windowPool();
+        const auto a = submit(pool, timed(f, 5, 1, tick), f.planner);
+        core->servoTick();
+        const auto n = submit(pool, timed(f, 1, 1, tick, 6), f.planner);
+        core->servoTick();
+        const auto events = effects(*core);
+        check(pool.returned(a) && pool.returned(n) && observe(*core).phase == WindowPhase::SupplyHeld
+            && events.size() == 36 && std::get<WindowDecision>(events[23].effect).successor == 2
+            && std::get<WindowDecision>(events[28].effect).choice == WindowChoice::Alternative, "two exits in one tick");
+    }
+
+    void realMotion(const Fixture &f) {
+        for (const bool continuation : {false, true}) {
+            auto core = executor();
+            auto &pool = *core->windowPool();
+            const auto a = submit(pool, f.first, f.planner);
+            core->servoTick();
+            if (continuation) {
+                submit(pool, f.second, f.planner);
+            }
+            std::size_t next = 0;
+            double previous = 0;
+            for (unsigned i = 0; i < 50000 && core->currentSnapshot().state != BackendState::Held; ++i) {
+                core->servoTick();
+                const auto s = core->currentSnapshot();
+                check(!s.faultCode && s.commanded.position.x >= previous - 1e-10
+                    && s.commanded.position.x <= previous + 0.0021, "continuous commanded motion");
+                previous = s.commanded.position.x;
+                Pool::Disposition result;
+                std::shared_ptr<const PlannedExecution> associations;
+                while (pool.poll(result, associations)) {
+                    if (result.status == Status::Activated && result.id.window > 1 && next < f.remaining.size()) {
+                        submit(pool, f.remaining[next++], f.planner);
+                    }
+                }
+            }
+            const auto s = observe(*core);
+            const auto &end = continuation ? (f.remaining.empty() ? f.second : f.remaining.back())->window->normalExit : f.first->window->alternative->rest;
+            check((continuation || pool.returned(a)) && s.phase == (continuation ? WindowPhase::Terminal : WindowPhase::SupplyHeld)
+                && (s.execution.commanded.position - end.position).length() < 1e-8
+                && s.execution.commanded.velocity.length() == 0 && s.execution.commanded.acceleration.length() == 0,
+                "real rolling endpoint");
+            const auto events = effects(*core);
+            const auto rest = std::get<WindowRest>(events.back().effect);
+            check(rest.supply != continuation && (rest.commanded.position - s.execution.commanded.position).length() == 0,
+                "matching stationary observation");
+            demand(*core, 2, ExecutorDemandMode::Run);
+            core->servoTick();
+            check(effects(*core).empty() && observe(*core).phase == s.phase, "no automatic departure");
+        }
+    }
+
+    void controls(const Fixture &f) {
+        for (unsigned action = 0; action < 5; ++action) {
+            auto core = executor();
+            auto &pool = *core->windowPool();
+            const auto a = submit(pool, f.first, f.planner);
+            core->servoTick();
+            if (action == 0) {
+                // Begin braking just before B. Complete Feed Hold inside the
+                // alternative and resume with the same marker cursor.
+                const double duration = pool.active(a)->normal.duration;
+                for (double elapsed = 0.001; elapsed + 0.02 < duration; elapsed += 0.001) {
+                    core->servoTick();
+                }
+                demand(*core, 2, ExecutorDemandMode::FeedHold);
+                for (unsigned i = 0; i < 500; ++i) {
+                    core->servoTick();
+                }
+                const auto held = observe(*core);
+                check(held.phase == WindowPhase::Alternative && held.execution.state == BackendState::Held
+                    && !pool.returned(a) && held.execution.commanded.velocity.length() == 0, "hold across B");
+                demand(*core, 3, ExecutorDemandMode::Run);
+                for (unsigned i = 0; i < 12000 && !pool.returned(a); ++i) {
+                    core->servoTick();
+                }
+                check(observe(*core).phase == WindowPhase::SupplyHeld && pool.returned(a), "resume alternative");
+                std::unordered_set<ExecutionMarkerId> markers;
+                for (const auto &event : effects(*core)) {
+                    if (const auto *marker = std::get_if<ExecutionMarkerReached>(&event.effect)) {
+                        check(markers.insert(marker->marker).second, "replayed marker");
+                    }
+                }
+                check(markers.size() == f.first->activations.size() + f.first->window->alternative->activations.size(),
+                    "all selected markers");
+
+                continue;
+            }
+
+            const auto n = submit(pool, f.second, f.planner);
+            for (unsigned i = 0; i < 500; ++i) {
+                core->servoTick();
+            }
+            if (action == 1 || action == 2) {
+                demand(*core, 2, action == 1 ? ExecutorDemandMode::Stop : ExecutorDemandMode::Disabled);
+                for (unsigned i = 0; i < 500; ++i) {
+                    core->servoTick();
+                }
+                const auto s = observe(*core);
+                check(s.execution.state == (action == 1 ? BackendState::Held : BackendState::Disabled)
+                    && s.execution.commanded.velocity.length() == 0, "controlled cancellation");
+            } else if (action == 3) {
+                core->latchEmergencyStop();
+            } else {
+                core->reportHostFault(123);
+            }
+            check(pool.returned(a) && pool.returned(n) && core->outputState().safeOutputsRequired, "cancel both slots");
+            for (const auto &event : effects(*core)) {
+                check(!std::holds_alternative<ChunkRetired>(event.effect) && !std::holds_alternative<WindowRest>(event.effect),
+                    "abandonment is not completion");
+            }
+        }
+    }
+
+    void independentFaults(const Fixture &f) {
+        auto core = executor(0.01);
+        auto &pool = *core->windowPool();
+        const auto a = submit(pool, timed(f, 1, 1, 0.02), f.planner);
+        core->servoTick();
+        auto wrong = timed(f, 1, 1, 0.02, 2);
+        std::get<PlanChunk>(wrong->items.front()).predecessorBranch = 0;
+        const auto n = submit(pool, wrong, f.planner);
+        core->servoTick();
+        check(pool.returned(n) && !pool.returned(a) && core->currentSnapshot().state == BackendState::Running,
+            "bad predecessor selects independent tail");
+        for (unsigned i = 0; i < 101; ++i) {
+            core->servoTick();
+        }
+        const auto events = effects(*core);
+        check(pool.returned(a) && core->currentSnapshot().faultCode == PLAN_CONTINUATION_DISCONTINUITY_FAULT
+            && core->outputState().safeOutputsRequired && events.size() == 4
+            && std::get<WindowDecision>(events.back().effect).choice == WindowChoice::FaultTail,
+            "independent tail finishes with fault");
+
+        ProductionExecutorConfiguration config;
+        config.axisPosition.maximum.x = 0.1;
+        auto limited = std::make_unique<Core>(0.001, config, 12);
+        demand(*limited, 1, ExecutorDemandMode::Run);
+        const auto h = submit(*limited->windowPool(), f.first, f.planner);
+        for (unsigned i = 0; i < 1000 && !limited->windowPool()->returned(h); ++i) {
+            limited->servoTick();
+        }
+        const auto s = limited->currentSnapshot();
+        check(limited->windowPool()->returned(h) && s.faultCode == SOFT_LIMIT_INVARIANT_FAULT
+            && s.commanded.position.x <= 0.1 + 1e-9, "RT position limit");
+    }
+
+    void lifecyclePressure(const Fixture &f) {
+        auto core = executor();
+        auto &pool = *core->windowPool();
+        const auto h = submit(pool, timed(f, 1, 1, 1), f.planner);
+        core->servoTick();
+        for (unsigned i = 1; i <= 32; ++i) {
+            demand(*core, 2 * i, ExecutorDemandMode::FeedHold);
+            core->servoTick();
+            demand(*core, 2 * i + 1, ExecutorDemandMode::Run);
+            core->servoTick();
+        }
+        check(core->currentSnapshot().state == BackendState::Held && !core->currentSnapshot().demandAccepted,
+            "blocked lifecycle reader backpressures Resume");
+        demand(*core, 66, ExecutorDemandMode::Stop);
+        core->servoTick();
+        check(pool.returned(h) && core->currentSnapshot().demandAccepted && core->outputState().safeOutputsRequired,
+            "protected stop under pressure");
+        ExecutionEvent event;
+        unsigned count = 0;
+        while (core->tryTakeEvent(event)) {
+            ++count;
+        }
+        check(count == 33, "no lost lifecycle events");
+    }
+
+    void pressure(const Fixture &f) {
+        auto core = executor(0.01);
+        auto &pool = *core->windowPool();
+        const auto terminal = packets(f, 33, 4096);
+        const auto h = submit(pool, terminal, f.planner);
+        for (unsigned i = 0; i < 3400; ++i) {
+            core->servoTick();
+        }
+        check(pool.returned(h) && observe(*core).phase == WindowPhase::Terminal, "blocked terminal drain");
+        reply(pool, h, Status::Ok, terminal);
+        reply(pool, h, Status::Activated, terminal);
+        reply(pool, h, Status::Retired, terminal);
+
+        demand(*core, 2, ExecutorDemandMode::Run, 2);
+        auto a = timed(f, 1, 1, 0.01);
+        a->window->epoch = 2;
+        std::get<PlanChunk>(a->items.front()).epoch = 2;
+        a->window->alternative->chunks.front().epoch = 2;
+        auto &span = std::get<PlanChunk>(a->items.front()).normalMotion[0];
+        span.duration = 0.02;
+        span.inverseDuration = 50;
+        span.inverseDurationSquared = 2500;
+        span.inverseDurationCubed = 125000;
+        const auto active = submit(pool, a, f.planner);
+        core->servoTick();
+        auto n = packets(f, 33, 4096);
+        n->window->epoch = 2;
+        n->window->id = 2;
+        n->window->predecessor = 1;
+        for (auto &item : n->items) {
+            auto &chunk = std::get<PlanChunk>(item);
+            chunk.epoch = 2;
+            chunk.id += 2;
+            chunk.branch += 2;
+            chunk.predecessorBranch = chunk.id == 3 ? 1 : chunk.id - 1;
+            chunk.normalMotion[0].id += 4;
+            chunk.stopTail[0].id += 4;
+            for (auto &marker : chunk.markers) {
+                marker.id += 4;
+            }
+        }
+        for (auto &activation : n->activations) {
+            activation.marker += 4;
+            activation.span += 4;
+        }
+        const auto deferred = submit(pool, n, f.planner);
+        core->servoTick();
+        check(pool.returned(deferred) && observe(*core).phase == WindowPhase::Alternative, "pressure misses B");
+        core->servoTick();
+        check(pool.returned(active) && pool.returned(deferred) && observe(*core).phase == WindowPhase::SupplyHeld
+            && effects(*core).size() == 4207, "deferred successor stale with blocked drain");
     }
 
     void capacity(const Fixture &f) {
@@ -334,6 +771,14 @@ int main() {
         malformed(fixture);
         restart(fixture);
         reuse(fixture);
+        denseMotion();
+        resident(fixture);
+        decisionTick(fixture);
+        realMotion(fixture);
+        controls(fixture);
+        pressure(fixture);
+        independentFaults(fixture);
+        lifecyclePressure(fixture);
         std::cout << "Chunk " << sizeof(PlanChunk) << ", descriptor " << sizeof(Pool::Descriptor)
             << ", slot " << Pool::slotBytes() << ", handle " << sizeof(Pool::Handle) << ", disposition " << sizeof(Pool::Disposition) << '\n';
     } catch (const std::exception &error) {

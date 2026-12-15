@@ -127,9 +127,15 @@ namespace ngc {
         // Activation here grants read ownership only. No execution or effects.
         std::optional<Status> admit(const Boundary &boundary) noexcept;
         std::optional<Handle> ready() const noexcept { return m_ready; }
+        const Descriptor *readyDescriptor() const noexcept {
+            return m_ready ? &m_slots[m_ready->slot].descriptor : nullptr;
+        }
         Status activate(Handle handle, const Boundary &boundary) noexcept;
         const Descriptor *active(Handle handle) const noexcept;
         const PlanChunk *chunk(Handle handle, unsigned index) const noexcept;
+        // Close a deferred moving submission at the fork without consuming
+        // any newly submitted work during advancement.
+        void rejectDeferred() noexcept;
         bool revoke(Handle handle) noexcept;
         bool retire(Handle handle, Cursor cursor) noexcept;
         void drainAfterWriterClosed(Cursor cursor) noexcept;
