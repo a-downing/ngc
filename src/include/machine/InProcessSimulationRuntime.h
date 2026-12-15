@@ -12,9 +12,9 @@
 #include "machine/BackendRuntime.h"
 #include "machine/MachineConfiguration.h"
 #include "machine/MockTrajectoryDiagnostics.h"
+#include "machine/SimulationExecutor.h"
 
 namespace ngc {
-    class SimulationExecutor;
     struct SimulationRuntimeSnapshot {
         double servoPeriodSeconds = 0.001;
         double schedulerPeriodSeconds = 0.01;
@@ -34,7 +34,7 @@ namespace ngc {
     public:
         explicit InProcessSimulationRuntime(const TrajectoryLimits &limits = {},
                                             const SimulationTiming &timing = {});
-        explicit InProcessSimulationRuntime(const MachineConfiguration &configuration);
+        explicit InProcessSimulationRuntime(const MachineConfiguration &configuration, SimulationWindowMode windows = SimulationWindowMode::Legacy);
         ~InProcessSimulationRuntime();
         InProcessSimulationRuntime(const InProcessSimulationRuntime &) = delete;
         InProcessSimulationRuntime &operator=(const InProcessSimulationRuntime &) = delete;

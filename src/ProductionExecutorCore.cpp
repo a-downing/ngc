@@ -331,7 +331,7 @@ namespace ngc {
 
     PublishResult ProductionExecutorCore::tryPublish(
         const ExecutionItem &item) noexcept {
-        if (m_windows || !execution_item::valid(item)) {
+        if (!legacyPublicationAllowed() || !execution_item::valid(item)) {
             return PublishResult::Invalid;
         }
 
@@ -390,7 +390,7 @@ namespace ngc {
     SubmitResult ProductionExecutorCore::trySubmit(
         const ControlRequest &request) noexcept {
         // Window mode has no service motion or ordered lifecycle requests.
-        if (m_windows && !std::holds_alternative<FaultResetRequest>(request)) {
+        if (!legacyPublicationAllowed() && !std::holds_alternative<FaultResetRequest>(request)) {
             return SubmitResult::Full;
         }
         const auto previous = m_queuedControls.fetch_add(
@@ -451,6 +451,7 @@ namespace ngc {
         convergeDemand();
         serviceIngress();
         convergeDemand();
+        serviceWindowOwnership();
         if (m_windows) {
             serviceWindows();
         }
@@ -474,6 +475,7 @@ namespace ngc {
         convergeDemand();
         serviceIngress();
         convergeDemand();
+        serviceWindowOwnership();
         if (m_windows) {
             serviceWindows();
         }
@@ -778,6 +780,14 @@ namespace ngc {
         const auto reject = [&] {
             m_snapshot.demandAccepted = false;
         };
+        // A different epoch cannot reset a selected route, including its
+        // stationary supply boundary. Disable remains independent of ownership.
+        if (m_sharedWindows && m_windows && m_demand.mode != ExecutorDemandMode::Disabled
+                && m_demand.epoch != m_windows->ownedEpoch) {
+            reject();
+
+            return;
+        }
         const auto establishEpoch = [&] {
             if (m_snapshot.epoch == m_demand.epoch) {
                 return true;

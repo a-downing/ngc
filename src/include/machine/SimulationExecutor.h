@@ -8,6 +8,8 @@
 #include "machine/MockTrajectoryDiagnostics.h"
 
 namespace ngc {
+    enum class SimulationWindowMode { Legacy, Shared };
+
     // Thin simulation policy around ProductionExecutorCore. Motion and control
     // semantics remain owned by the production core; this layer provides only
     // synthetic inputs, fixed-tick advancement, and retained NRT diagnostics.
@@ -21,11 +23,12 @@ namespace ngc {
             const std::vector<JointConfiguration> &joints = {});
         SimulationExecutor(
             double servoPeriod,
-            const MachineConfiguration &configuration);
+            const MachineConfiguration &configuration, SimulationWindowMode windows = SimulationWindowMode::Legacy);
         ~SimulationExecutor() override;
         SimulationExecutor(const SimulationExecutor &) = delete;
         SimulationExecutor &operator=(const SimulationExecutor &) = delete;
 
+        PlanningWindowBackend *planningWindows() noexcept override;
         PublishResult tryPublish(const ExecutionItem &item) noexcept override;
         DemandPublishResult publishDemand(
             const ExecutorDemand &demand) noexcept override;

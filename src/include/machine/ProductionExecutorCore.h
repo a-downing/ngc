@@ -16,7 +16,7 @@
 #include "machine/EmergencyStop.h"
 #include "machine/LatestValueMailbox.h"
 #include "machine/MotionBackend.h"
-#include "machine/PlanningWindowPool.h"
+#include "machine/PlanningWindowBackend.h"
 #include "machine/SpscChannel.h"
 
 namespace ngc {
@@ -115,28 +115,6 @@ namespace ngc {
         TriggeredMoveId completedMove = 0;
     };
 
-    enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld };
-    enum class WindowChoice { Internal, Successor, Alternative, Complete, FaultTail };
-    struct WindowDecision {
-        BranchSequence branch;
-        WindowChoice choice;
-        std::uint64_t successor = 0;
-    };
-    struct WindowRest {
-        MotionState commanded;
-        bool supply;
-    };
-    struct WindowEvent {
-        EpochId epoch;
-        std::uint64_t window;
-        std::variant<ChunkAccepted, ExecutionMarkerReached, WindowDecision, ChunkRetired, WindowRest> effect;
-    };
-    struct WindowSnapshot {
-        ExecutionSnapshot execution;
-        std::uint64_t window;
-        WindowPhase phase;
-    };
-
     class ProductionExecutorCore final : public MotionBackend {
     public:
         static constexpr std::size_t PLAN_CAPACITY = 8;
@@ -156,6 +134,9 @@ namespace ngc {
         // Isolated window mode. The sole publisher uses the pool writer API
         // instead of tryPublish. Lifecycle events retain their own channel.
         ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration, std::uint64_t windowSession);
+        enum class WindowMode { Isolated, Shared };
+        ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration, std::uint64_t windowSession, WindowMode mode);
+        PlanningWindowBackend *planningWindows() noexcept override;
         PlanningWindowPool *windowPool() noexcept;
         bool tryTakeWindowEvent(WindowEvent &event) noexcept;
         bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept;
@@ -197,10 +178,29 @@ namespace ngc {
 
     private:
         using Pool = PlanningWindowPool;
-        struct WindowRuntime {
+        struct WindowRuntime final : PlanningWindowBackend {
             WindowRuntime(std::uint64_t session, double period) : pool(session, period) {}
 
+            ~WindowRuntime() override;
+
+            WindowOwnership ownership() const noexcept override { return owner.load(std::memory_order_acquire); }
+            bool requestWindows(EpochId epoch) noexcept override;
+            bool requestLegacy(EpochId epoch) noexcept override;
+            std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) override;
+            Pool::Status stage(Pool::Handle handle, unsigned index) override { return pool.stage(handle, index); }
+            Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) override { return pool.commit(handle, planner); }
+            Pool::Status cancel(Pool::Handle handle) noexcept override { return pool.cancel(handle); }
+            bool returned(Pool::Handle handle) const noexcept override { return pool.returned(handle); }
+            bool poll(Pool::Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept override {
+                return pool.poll(result, associations);
+            }
+            bool tryTakeWindowEvent(WindowEvent &event) noexcept override { return events.tryPop(event); }
+            bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept override { return snapshots.consumeLatest(snapshot); }
+
             Pool pool;
+            std::atomic<WindowOwnership> owner{WindowOwnership::Legacy};
+            EpochId requestedEpoch = 0;
+            EpochId ownedEpoch = 0;
             SpscChannel<WindowEvent, Pool::ROUTE_EVENTS> events;
             LatestValueMailbox<WindowSnapshot> snapshots;
             const Pool::Descriptor *active = nullptr;
@@ -212,7 +212,13 @@ namespace ngc {
             unsigned index = 0;
             unsigned emitted = 0;
         };
-        std::unique_ptr<WindowRuntime> m_windows;
+        std::unique_ptr<WindowRuntime> m_windowStorage;
+        // Servo-owned selection. The publisher observes only the atomic owner.
+        WindowRuntime *m_windows = nullptr;
+        bool m_sharedWindows = false;
+
+        bool legacyPublicationAllowed() const noexcept;
+        void serviceWindowOwnership() noexcept;
 
         bool hasExecution() const noexcept;
         bool executingPlan() const noexcept;

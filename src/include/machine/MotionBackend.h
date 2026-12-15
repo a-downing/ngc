@@ -512,6 +512,8 @@ namespace ngc {
         bool demandAccepted = true;
     };
 
+    class PlanningWindowBackend;
+
     // NRT-facing endpoint. Calls only access bounded communication storage; they
     // never invoke the servo loop, allocate, wait, or acquire an RT-owned mutex.
     // Exactly one NRT thread at a time owns publication through all three input
@@ -521,6 +523,7 @@ namespace ngc {
     class MotionBackend {
     public:
         virtual ~MotionBackend() = default;
+        virtual PlanningWindowBackend *planningWindows() noexcept { return nullptr; }
         virtual PublishResult tryPublish(const ExecutionItem &item) noexcept = 0;
         virtual DemandPublishResult publishDemand(
             const ExecutorDemand &demand) noexcept = 0;

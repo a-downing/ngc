@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <ranges>
+#include <stdexcept>
 #include <utility>
 
 #include "WindowsServoPacer.h"
@@ -15,6 +16,17 @@
 namespace ngc {
     namespace {
         constexpr std::size_t SYNTHETIC_INPUT_CAPACITY = 16;
+
+        std::uint64_t nextWindowSession() {
+            static std::atomic<std::uint64_t> next{1};
+            auto id = next.load(std::memory_order_relaxed);
+            while (id != 0) {
+                if (next.compare_exchange_weak(id, id + 1, std::memory_order_relaxed)) {
+                    return id;
+                }
+            }
+            throw std::overflow_error("Simulation window session identity exhausted");
+        }
 
         double dot(const position_t &left, const position_t &right) noexcept {
             return left.x * right.x + left.y * right.y
@@ -98,8 +110,10 @@ namespace ngc {
     public:
         Impl(const double servoPeriod,
              ProductionExecutorConfiguration configuration,
-             const std::vector<JointConfiguration> &joints = {})
-            : m_core(servoPeriod, std::move(configuration)) {
+             const std::vector<JointConfiguration> &joints = {}, SimulationWindowMode windows = SimulationWindowMode::Legacy)
+            : m_core(windows == SimulationWindowMode::Shared
+                ? ProductionExecutorCore(servoPeriod, configuration, nextWindowSession(), ProductionExecutorCore::WindowMode::Shared)
+                : ProductionExecutorCore(servoPeriod, configuration)) {
             m_jointSearchDirection.fill(1.0);
             m_jointActiveCondition.fill(InputCondition::Active);
             for (const auto &joint : joints) {
@@ -109,6 +123,10 @@ namespace ngc {
                 m_jointActiveCondition[joint.id] =
                     joint.homing.condition;
             }
+        }
+
+        PlanningWindowBackend *planningWindows() noexcept override {
+            return m_core.planningWindows();
         }
 
         PublishResult tryPublish(const ExecutionItem &item) noexcept override {
@@ -471,13 +489,17 @@ namespace ngc {
 
     SimulationExecutor::SimulationExecutor(
         const double servoPeriod,
-        const MachineConfiguration &configuration)
+        const MachineConfiguration &configuration, SimulationWindowMode windows)
         : m_impl(std::make_unique<Impl>(
               servoPeriod,
               simulationExecutorConfiguration(configuration),
-              configuration.joints)) { }
+              configuration.joints, windows)) { }
 
     SimulationExecutor::~SimulationExecutor() = default;
+
+    PlanningWindowBackend *SimulationExecutor::planningWindows() noexcept {
+        return m_impl->planningWindows();
+    }
 
     PublishResult SimulationExecutor::tryPublish(
         const ExecutionItem &item) noexcept {
@@ -581,9 +603,9 @@ namespace ngc {
           m_servoTicksPerSchedulerPeriod(static_cast<std::uint32_t>(
               std::max(1.0, std::round(timing.schedulerPeriod / timing.servoPeriod)))) { }
 
-    InProcessSimulationRuntime::InProcessSimulationRuntime(const MachineConfiguration &configuration)
+    InProcessSimulationRuntime::InProcessSimulationRuntime(const MachineConfiguration &configuration, SimulationWindowMode windows)
         : m_executor(std::make_unique<SimulationExecutor>(
-              configuration.simulation.servoPeriod, configuration)),
+              configuration.simulation.servoPeriod, configuration, windows)),
           m_joints(configuration.joints),
           m_servoPeriod(configuration.simulation.servoPeriod),
           m_schedulerPeriod(configuration.simulation.schedulerPeriod),

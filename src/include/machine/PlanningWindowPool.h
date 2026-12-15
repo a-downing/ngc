@@ -14,7 +14,7 @@ namespace ngc {
     struct PlannedExecution;
     class TrajectoryPlanner;
 
-    // Provisional isolation budgets. No production backend allocates this pool.
+    // Provisional budgets for a window-enabled backend.
     class PlanningWindowPool {
     public:
         static constexpr unsigned SLOTS = 2;
@@ -119,6 +119,7 @@ namespace ngc {
         Status stage(Handle handle, unsigned index);
         Status commit(Handle handle, const TrajectoryPlanner &planner);
         Status cancel(Handle handle) noexcept;
+        bool hasTickets() const noexcept;
         void closeWriter() noexcept;
         bool returned(Handle handle) const noexcept;
         bool poll(Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept;

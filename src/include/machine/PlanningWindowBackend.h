@@ -1,0 +1,50 @@
+#pragma once
+
+#include "machine/PlanningWindowPool.h"
+
+namespace ngc {
+    enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld };
+    enum class WindowChoice { Internal, Successor, Alternative, Complete, FaultTail };
+    struct WindowDecision {
+        BranchSequence branch;
+        WindowChoice choice;
+        std::uint64_t successor = 0;
+    };
+    struct WindowRest {
+        MotionState commanded;
+        bool supply;
+    };
+    struct WindowEvent {
+        EpochId epoch;
+        std::uint64_t window;
+        std::variant<ChunkAccepted, ExecutionMarkerReached, WindowDecision, ChunkRetired, WindowRest> effect;
+    };
+    struct WindowSnapshot {
+        ExecutionSnapshot execution;
+        std::uint64_t window;
+        WindowPhase phase;
+    };
+
+    enum class WindowOwnership { Legacy, Entering, Windows, Leaving };
+
+    // NRT publisher interface. A request is complete when ownership returns
+    // to a stable state. Rejection restores the previous owner. Only the
+    // executor may access resident packets or decide admission.
+    class PlanningWindowBackend {
+    public:
+        using Pool = PlanningWindowPool;
+
+        virtual ~PlanningWindowBackend() = default;
+        virtual WindowOwnership ownership() const noexcept = 0;
+        virtual bool requestWindows(EpochId epoch) noexcept = 0;
+        virtual bool requestLegacy(EpochId epoch) noexcept = 0;
+        virtual std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) = 0;
+        virtual Pool::Status stage(Pool::Handle handle, unsigned index) = 0;
+        virtual Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) = 0;
+        virtual Pool::Status cancel(Pool::Handle handle) noexcept = 0;
+        virtual bool returned(Pool::Handle handle) const noexcept = 0;
+        virtual bool poll(Pool::Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept = 0;
+        virtual bool tryTakeWindowEvent(WindowEvent &event) noexcept = 0;
+        virtual bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept = 0;
+    };
+}

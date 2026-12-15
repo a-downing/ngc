@@ -1,4 +1,6 @@
 #include "machine/PlanningWindowPool.h"
+#include "machine/SimulationExecutor.h"
+#include "machine/InProcessSimulationRuntime.h"
 #include "machine/ProductionExecutorCore.h"
 #include "machine/TrajectoryPlanner.h"
 
@@ -73,7 +75,8 @@ namespace {
             + (plan->window->alternative ? plan->window->alternative->chunks.size() : 0));
     }
 
-    Pool::Handle submit(Pool &pool, const Plan &plan, const TrajectoryPlanner &planner,
+    template<typename Writer>
+    Pool::Handle submit(Writer &pool, const Plan &plan, const TrajectoryPlanner &planner,
             const Status expected = Status::Ok, const std::optional<Pool::Identity> request = {}) {
         const auto h = pool.reserve(plan, request.value_or(identity(plan))).value();
         for (unsigned i = size(plan); i > 0; --i) {
@@ -88,7 +91,8 @@ namespace {
         return h;
     }
 
-    void reply(Pool &pool, const Pool::Handle h, const Status status, const Plan &plan) {
+    template<typename Writer>
+    void reply(Writer &pool, const Pool::Handle h, const Status status, const Plan &plan) {
         Pool::Disposition result;
         std::shared_ptr<const PlannedExecution> associations;
         check(pool.poll(result, associations) && result.handle == h && result.status == status
@@ -298,6 +302,140 @@ namespace {
         plan->activations.resize(2 * normal);
 
         return plan;
+    }
+
+    void sharedExecution(const Fixture &f) {
+        using Owner = WindowOwnership;
+        const MachineConfiguration config;
+        InProcessSimulationRuntime legacy(config);
+        check(!legacy.endpoint().planningWindows(), "legacy Simulation default");
+        InProcessSimulationRuntime runtime(config, SimulationWindowMode::Shared);
+        check(runtime.endpoint().planningWindows(), "optional Simulation publication interface");
+
+        SimulationExecutor sim(0.001, config, SimulationWindowMode::Shared);
+        auto &writer = *sim.planningWindows();
+        const auto item = timed(f, 1, 0, 0.002);
+        auto &chunk = std::get<PlanChunk>(item->items.front());
+        chunk.stopTail[0].duration = 0.001;
+        chunk.stopTail[0].inverseDuration = 1000;
+        chunk.stopTail[0].inverseDurationSquared = 1e6;
+        chunk.stopTail[0].inverseDurationCubed = 1e9;
+        const auto &legacyItem = item->items.front();
+
+        check(!writer.requestWindows(0) && !writer.reserve(item, identity(item)), "no implicit ownership");
+        check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "shared Run");
+        sim.serviceImmediate();
+        check(writer.requestWindows(2), "request stale epoch");
+        sim.serviceImmediate();
+        check(writer.ownership() == Owner::Legacy, "reject stale epoch");
+        check(sim.tryPublish(legacyItem) == PublishResult::Published, "legacy item before window");
+        check(writer.requestWindows(1) && writer.ownership() == Owner::Entering, "request while queued");
+        check(sim.tryPublish(legacyItem) == PublishResult::Invalid && !writer.requestWindows(1), "pending handoff excludes publication");
+        sim.advanceTick();
+        check(writer.ownership() == Owner::Legacy && sim.currentSnapshot().activeChunk == 1, "legacy work wins");
+        sim.advanceTick();
+        sim.advanceTick();
+        check(sim.currentSnapshot().state == BackendState::Held, "legacy stationary boundary");
+        check(writer.requestWindows(1), "request before event drain");
+        sim.serviceImmediate();
+        check(writer.ownership() == Owner::Legacy, "legacy effects precede window");
+        sim.discardPendingEvents();
+        check(writer.requestWindows(1), "request windows");
+        sim.serviceImmediate();
+        check(writer.ownership() == Owner::Windows, "window ownership acknowledged");
+        check(sim.trySubmit(SetJointPositionRequest{}) == SubmitResult::Full, "service control excluded");
+
+        const auto plan = timed(f, 1, 0, 0.002, 2);
+        plan->window->predecessor.reset();
+        const auto upload = writer.reserve(plan, identity(plan)).value();
+        check(!writer.requestLegacy(1) && writer.cancel(upload) == Status::Ok, "private upload blocks release");
+        const auto handle = submit(writer, plan, f.planner);
+        check(!writer.requestLegacy(1), "commit blocks release");
+        sim.advanceTick();
+        check(sim.tryPublish(legacyItem) == PublishResult::Invalid, "legacy excluded during window");
+        sim.advanceTick();
+        WindowSnapshot snapshot;
+        check(writer.tryTakeWindowSnapshot(snapshot) && snapshot.phase == WindowPhase::Terminal
+            && snapshot.execution.lastBranch == 3, "shared terminal rest");
+        check(writer.returned(handle) && !writer.requestLegacy(1), "return alone insufficient");
+        reply(writer, handle, Status::Ok, plan);
+        reply(writer, handle, Status::Activated, plan);
+        reply(writer, handle, Status::Retired, plan);
+        check(!writer.requestLegacy(1), "undrained route effects");
+        WindowEvent event;
+        unsigned markers = 0;
+        while (writer.tryTakeWindowEvent(event)) {
+            markers += std::holds_alternative<ExecutionMarkerReached>(event.effect);
+        }
+        check(markers == 2 && !writer.requestLegacy(2) && writer.requestLegacy(1), "selected effects precede release");
+        check(writer.ownership() == Owner::Leaving && !writer.reserve(f.first, identity(f.first)), "release pending");
+        sim.serviceImmediate();
+        check(writer.ownership() == Owner::Legacy, "legacy ownership acknowledged");
+        chunk.id = chunk.branch = 4;
+        chunk.predecessorBranch = 3;
+        check(sim.tryPublish(legacyItem) == PublishResult::Published, "legacy after window");
+        sim.runUntilIdle();
+        check(sim.currentSnapshot().lastBranch == 4 && sim.currentSnapshot().state == BackendState::Held, "legacy completes");
+        sim.discardPendingEvents();
+        check(sim.trySubmit(SetJointPositionRequest{.id = 7, .joints = 1}) == SubmitResult::Submitted, "service control restored");
+        sim.serviceImmediate();
+        ExecutionEvent result;
+        check(sim.tryTakeEvent(result) && std::get<RequestCompleted>(result).succeeded, "service control executed");
+    }
+
+    void sharedShutdown(const Fixture &f) {
+        std::weak_ptr<const PlannedExecution> resident;
+        std::weak_ptr<const PlannedExecution> uploading;
+        {
+            SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+            auto &writer = *sim.planningWindows();
+            check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+                && writer.requestWindows(1), "shutdown entry");
+            sim.serviceImmediate();
+            auto active = timed(f, 1, 1, 0.01);
+            resident = active;
+            submit(writer, active, f.planner);
+            sim.advanceTick();
+            auto successor = timed(f, 1, 0, 0.01, 2);
+            uploading = successor;
+            const auto upload = writer.reserve(successor, identity(successor)).value();
+            check(writer.stage(upload, 0) == Status::Ok, "shutdown during upload");
+            active.reset();
+            successor.reset();
+            check(!resident.expired() && !uploading.expired(), "live tickets retain associations");
+        }
+        check(resident.expired() && uploading.expired(), "quiescent shutdown releases both tickets");
+    }
+
+    void sharedSupplyHold(const Fixture &f) {
+        SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+        auto &writer = *sim.planningWindows();
+        check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+            && writer.requestWindows(1), "initial request");
+        sim.serviceImmediate();
+        const auto plan = timed(f, 1, 1, 0.001);
+        const auto h = submit(writer, plan, f.planner);
+        sim.advanceTick();
+        sim.advanceTick();
+        reply(writer, h, Status::Ok, plan);
+        reply(writer, h, Status::Activated, plan);
+        reply(writer, h, Status::Retired, plan);
+        WindowEvent event;
+        while (writer.tryTakeWindowEvent(event)) { }
+        check(writer.requestLegacy(1), "request release at supply rest");
+        sim.serviceImmediate();
+        WindowSnapshot snapshot;
+        check(writer.ownership() == WindowOwnership::Windows && writer.tryTakeWindowSnapshot(snapshot)
+            && snapshot.phase == WindowPhase::SupplyHeld, "supply rest retains ownership");
+        check(sim.publishDemand({2, 2, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "new epoch during supply hold");
+        sim.advanceTick();
+        check(writer.tryTakeWindowSnapshot(snapshot) && snapshot.phase == WindowPhase::SupplyHeld
+            && !snapshot.execution.demandAccepted && snapshot.execution.epoch == 1, "epoch cannot bypass supply hold");
+        check(sim.publishDemand({3, 1, ExecutorDemandMode::Stop}) == DemandPublishResult::Published, "Stop supply hold");
+        sim.advanceTick();
+        check(writer.requestLegacy(1), "release after Stop");
+        sim.serviceImmediate();
+        check(writer.ownership() == WindowOwnership::Legacy, "Stop closes supply hold");
     }
 
     void denseMotion() {
@@ -771,6 +909,9 @@ int main() {
         malformed(fixture);
         restart(fixture);
         reuse(fixture);
+        sharedExecution(fixture);
+        sharedSupplyHold(fixture);
+        sharedShutdown(fixture);
         denseMotion();
         resident(fixture);
         decisionTick(fixture);

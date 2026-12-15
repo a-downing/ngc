@@ -347,6 +347,10 @@ namespace ngc {
         return Status::Ok;
     }
 
+    bool Pool::hasTickets() const noexcept {
+        return std::ranges::any_of(m_tickets, [](const Ticket &ticket) { return ticket.plan != nullptr; });
+    }
+
     void Pool::closeWriter() noexcept {
         if (m_writer) {
             cancel(m_writer->handle);

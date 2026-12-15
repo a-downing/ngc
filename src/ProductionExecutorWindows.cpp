@@ -16,23 +16,113 @@ namespace ngc {
     }
 
     ProductionExecutorCore::ProductionExecutorCore(const double period, ProductionExecutorConfiguration configuration,
-            const std::uint64_t session) : ProductionExecutorCore(period, configuration) {
+            const std::uint64_t session) : ProductionExecutorCore(period, configuration, session, WindowMode::Isolated) { }
+
+    ProductionExecutorCore::ProductionExecutorCore(double period, ProductionExecutorConfiguration configuration,
+            const std::uint64_t session, WindowMode mode) : ProductionExecutorCore(period, configuration) {
         if (!session) {
             throw std::invalid_argument("window execution requires a nonzero session");
         }
-        m_windows = std::make_unique<WindowRuntime>(session, period);
+        m_windowStorage = std::make_unique<WindowRuntime>(session, period);
+        m_sharedWindows = mode == WindowMode::Shared;
+        if (!m_sharedWindows) {
+            m_windows = m_windowStorage.get();
+            m_windows->owner.store(WindowOwnership::Windows, std::memory_order_relaxed);
+        }
+    }
+
+    ProductionExecutorCore::WindowRuntime::~WindowRuntime() {
+        // Both threads have quiesced. Return any interrupted upload or
+        // resident route before releasing its last NRT associations.
+        pool.closeWriter();
+        pool.drainAfterWriterClosed(cursor);
+        Pool::Disposition disposition;
+        std::shared_ptr<const PlannedExecution> associations;
+        while (pool.poll(disposition, associations)) { }
+    }
+
+    PlanningWindowBackend *ProductionExecutorCore::planningWindows() noexcept {
+        return m_sharedWindows ? m_windowStorage.get() : nullptr;
+    }
+
+    bool ProductionExecutorCore::legacyPublicationAllowed() const noexcept {
+        return !m_windowStorage || m_windowStorage->ownership() == WindowOwnership::Legacy;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::requestWindows(const EpochId epoch) noexcept {
+        if (!epoch || ownership() != WindowOwnership::Legacy) {
+            return false;
+        }
+        requestedEpoch = epoch;
+        owner.store(WindowOwnership::Entering, std::memory_order_release);
+
+        return true;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::requestLegacy(const EpochId epoch) noexcept {
+        if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || pool.hasTickets() || !events.empty()) {
+            return false;
+        }
+        owner.store(WindowOwnership::Leaving, std::memory_order_release);
+
+        return true;
+    }
+
+    std::expected<PlanningWindowPool::Handle, PlanningWindowPool::Failure> ProductionExecutorCore::WindowRuntime::reserve(
+            std::shared_ptr<const PlannedExecution> plan, const Pool::Identity id) {
+        if (ownership() != WindowOwnership::Windows || id.epoch != ownedEpoch) {
+            return std::unexpected(Pool::Failure{Pool::Status::Stale});
+        }
+
+        return pool.reserve(std::move(plan), id);
+    }
+
+    void ProductionExecutorCore::serviceWindowOwnership() noexcept {
+        if (!m_sharedWindows) {
+            return;
+        }
+        auto &w = *m_windowStorage;
+        const auto owner = w.ownership();
+        if (owner == WindowOwnership::Entering) {
+            // The writer stopped publishing legacy items before requesting
+            // entry. Include any item still waiting for the next ingress batch.
+            const bool allowed = stationary() && m_snapshot.state == BackendState::Held
+                && !hasExecution() && !m_queuedExecutionItems.load(std::memory_order_acquire)
+                && !m_queuedControls.load(std::memory_order_acquire) && !m_events.occupied()
+                && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation()
+                && m_snapshot.epoch == w.requestedEpoch;
+            if (allowed) {
+                // A completed legacy StopAllowed tail leaves this cursor
+                // selected until the next ordinary activation.
+                m_stopping = false;
+                w.ownedEpoch = w.requestedEpoch;
+                m_windows = &w;
+            }
+            w.owner.store(allowed ? WindowOwnership::Windows : WindowOwnership::Legacy, std::memory_order_release);
+        } else if (owner == WindowOwnership::Leaving) {
+            // The publisher has drained all tickets and route effects. A
+            // supply hold still owns the path even after the slot returned.
+            const bool allowed = (stationary() || m_snapshot.state == BackendState::Faulted)
+                && !hasExecution() && !w.pool.ready()
+                && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal);
+            if (allowed) {
+                discardWindows();
+                m_windows = nullptr;
+            }
+            w.owner.store(allowed ? WindowOwnership::Legacy : WindowOwnership::Windows, std::memory_order_release);
+        }
     }
 
     PlanningWindowPool *ProductionExecutorCore::windowPool() noexcept {
-        return m_windows ? &m_windows->pool : nullptr;
+        return !m_sharedWindows && m_windowStorage ? &m_windowStorage->pool : nullptr;
     }
 
     bool ProductionExecutorCore::tryTakeWindowEvent(WindowEvent &event) noexcept {
-        return m_windows && m_windows->events.tryPop(event);
+        return m_windowStorage && m_windowStorage->tryTakeWindowEvent(event);
     }
 
     bool ProductionExecutorCore::tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept {
-        return m_windows && m_windows->snapshots.consumeLatest(snapshot);
+        return m_windowStorage && m_windowStorage->tryTakeWindowSnapshot(snapshot);
     }
 
     void ProductionExecutorCore::emitWindow(const WindowEvent &event) noexcept {
@@ -46,7 +136,8 @@ namespace ngc {
 
     void ProductionExecutorCore::serviceWindows() noexcept {
         auto &w = *m_windows;
-        const bool running = m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation() && m_snapshot.state != BackendState::Faulted;
+        const bool running = (!m_sharedWindows || w.ownedEpoch == m_snapshot.epoch)
+            && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation() && m_snapshot.state != BackendState::Faulted;
         const bool moving = w.phase == WindowPhase::Normal && !w.active->terminal()
             && !m_planStop && !m_stopTailFaultCode && m_demand.epoch == m_snapshot.epoch
             && (running || m_demand.mode == ExecutorDemandMode::FeedHold);
