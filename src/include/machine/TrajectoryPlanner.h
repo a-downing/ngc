@@ -35,6 +35,7 @@ namespace ngc {
         bool presentationActivation = true;
         double continuousScaleOverride = 0.0;
         std::optional<PreparedPathPiece> preparedPiece;
+        PreparedCommandId commandId = 0;
 
         TrajectoryPlannerInput(MachineCommand commandValue,
                                TrajectoryPlanningMetadata metadataValue = {},
@@ -56,6 +57,7 @@ namespace ngc {
     struct OnPathStop {
         std::vector<PlanChunk> chunks;
         std::vector<TimedCommandActivation> activations;
+        std::vector<PreparedCommandId> completesThrough;
         PreparedContinuousGeometry geometry;
         PreparedContinuousGeometry remainder;
         MotionState rest;
@@ -86,6 +88,7 @@ namespace ngc {
         // items, inputs and activations own the normal route. The legacy
         // driver publishes only those items.
         std::optional<ContinuousWindow> window;
+        std::vector<PreparedCommandId> completesThrough;
 
         template<typename Item>
         PlannedExecution(MachineCommand commandValue, TrajectoryPlanningMetadata metadataValue,
@@ -398,6 +401,7 @@ namespace ngc {
                ||piece.length()-localDistance<=1e-10) return std::nullopt;
             auto prefixPiece=piece;
             auto suffixPiece=piece;
+            prefixPiece.completesThrough = 0;
             prefixPiece.curveTo=piece.curveFrom+localDistance;
             suffixPiece.curveFrom=prefixPiece.curveTo;
             const auto firstSuffixActivation=std::ranges::lower_bound(
@@ -589,9 +593,10 @@ namespace ngc {
                 const PreparedContinuousGeometry &geometry) {
             std::vector<TrajectoryPlannerInput> result;
             result.reserve(geometry.commands.size());
-            for(const auto &record:geometry.commands)
-                result.emplace_back(record.command,record.metadata,record.presentation,
-                    record.presentationActivation,record.continuousScaleOverride);
+            for (const auto &record : geometry.commands) {
+                result.emplace_back(record.command, record.metadata, record.presentation,
+                    record.presentationActivation, record.continuousScaleOverride).commandId = record.id;
+            }
             return result;
         }
 
@@ -1096,6 +1101,7 @@ namespace ngc {
                             record.continuousScaleOverride, *piece}))
                         return reject(std::format(
                             "exact-stop command {} was rejected by the command window", record.id));
+                    m_window.back().commandId = record.id;
                 }
                 return true;
             }
@@ -1307,6 +1313,7 @@ namespace ngc {
                         std::move(representativeCommand), std::move(representativeMetadata),
                         std::move(items), std::move(inputs), std::move(continuous->activations));
                     planned->window = std::move(window);
+                    planned->completesThrough = std::move(continuous->completesThrough);
                     ++m_nextWindow;
 
                     return planned;
@@ -1609,6 +1616,7 @@ namespace ngc {
                         alternative.remainder = winningProof->remainder(*suffix);
                         alternative.geometry = std::move(winningProof->geometry);
                         alternative.chunks = std::move(stop->chunks);
+                        alternative.completesThrough = std::move(stop->completesThrough);
                         alternative.activations = std::move(stop->activations);
                         auto finalized = finalize(std::move(plan), preparedInputs(*prefix), std::move(alternative));
                         m_movingPredecessor = finalized->window->id;

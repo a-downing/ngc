@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <set>
@@ -36,6 +37,8 @@ namespace ngc {
         double endAcceleration = 0.0;
     };
 
+    struct SelectedExecutionEffect;
+
     class PresentationTracker {
         using ChunkKey = std::pair<EpochId, ChunkId>;
         using MarkerKey = std::pair<EpochId, ExecutionMarkerId>;
@@ -62,6 +65,11 @@ namespace ngc {
         std::set<ChunkKey> m_retiredChunks;
         std::vector<BlockExecution> m_interpretedBlocks;
 
+        PreparedCommandId m_completedThrough = 0;
+        std::deque<std::pair<PreparedCommandId, BlockExecution>> m_orderedClosures;
+        std::deque<std::pair<ChunkKey, std::vector<SpanKey>>> m_selectedDiagnostics;
+
+        void indexChunk(const PlanChunk &chunk);
         void completeBlock(const BlockExecution &block);
         void applyPresentation(const ChunkPresentation &presentation);
 
@@ -73,6 +81,8 @@ namespace ngc {
         void setActivePresentation(const TrajectoryCommandPresentation &presentation);
         void setActiveWorkCoordinateSystem(const WorkCoordinateSystem &coordinateSystem);
         void clearActiveTool();
+        void observeOrderedLifecycle(const InterpreterBlockLifecycle &lifecycle, PreparedCommandId through);
+        void observeSelected(const SelectedExecutionEffect &effect);
         void observeLifecycle(const InterpreterBlockLifecycle &lifecycle);
         void observeCommand(const MachineCommand &command, const ExecutionItem &item,
                             const TrajectoryCommandPresentation &captured,

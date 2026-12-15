@@ -637,6 +637,7 @@ namespace ngc {
         // curve-distance stations; continuous emission resolves their timed
         // execution ownership before the plan reaches TrajectoryPlanner.
         std::vector<TimedCommandActivation> activations;
+        std::vector<PreparedCommandId> completesThrough;
         std::size_t executionMarkers = 0;
         std::size_t interiorExecutionMarkers = 0;
         std::size_t maximumExecutionMarkersPerChunk = 0;

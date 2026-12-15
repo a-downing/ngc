@@ -1,4 +1,4 @@
-# Phase 5 implementation through Stage 5.2
+# Phase 5 implementation through Stage 5.3
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Coordinator](../src/WindowPlanningCoordinator.cpp) / [Tests](../src/PlanningWindowPoolTests.cpp)
 
@@ -6,7 +6,17 @@
 
 Stage 5.1 exposes `PlanningWindowBackend` on the opt-in shared Simulation executor. The publisher waits for the core to acknowledge a stationary handoff. It drains the prior owner's effects and tickets before switching paths. Supply hold retains window ownership.
 
-Stage 5.2 adds an NRT `WindowPlanningCoordinator` for one continuous chain. The application driver still uses legacy publication. Tests exercise the coordinator directly with the shared Simulation executor. No restart admission, session recovery, presentation changes or Machine IPC are enabled.
+Stage 5.2 adds an NRT `WindowPlanningCoordinator` for one continuous chain. Stage 5.3 connects the [prepared driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) to that coordinator through [WindowExecution and WindowExecutionAccounting](../src/WindowExecutionAccounting.cpp). Construct Simulation with `SimulationWindowMode::Shared` to opt in. Application defaults, Machine IPC and the legacy executor are unchanged.
+
+## Driver and execution accounting
+
+The driver requests ownership only for executable continuous slices. Exact-stop slices also use the prepared stream and stay on the legacy path. The driver retains the first inspected slice while the servo acknowledges entry. It validates each sequence once and keeps one deferred message under backpressure. A synchronous solve yields to the session before classification. The next service pass processes lifecycle intent, pool replies and route decisions before finishing the solve. Each publisher step reserves, stages one indexed chunk or commits. An initial submission made stale by Feed Hold leaves its slices available for a fresh solve after Resume. The driver leaves accelerated rolling supply waits disabled for shared windows so the servo can acknowledge transitions.
+
+Physical associations borrow both routes from a pinned immutable plan before commit. Pool replies are polled before draining route effects. A final reply releases a pool ticket, while accounting holds its own reference until earlier dependent effects have drained. Only the selected sequence of acceptance, markers, decision and retirement earns execution credit. Rejection, private cancellation and partial abandonment earn none. Window diagnostics retain the most recent 80 entered chunks separately from live tickets.
+
+Prepared command IDs increase in interpreter order within the epoch. Block closures carry the latest issued ID, including when the corresponding geometry has yet to be published. A retained final section completes its source. A junction blend or cluster spline completes the represented sources through the penultimate source at its endpoint, leaving the outgoing anchor open. An interior partition transfers that endpoint to the right piece. The compiler maps completion to the packet containing the last execution span of the owning timing piece. This conservative rule can delay a cluster's block closures until its final packet. The presentation tracker applies activation at the selected marker and drains eligible closures in interpreter return order.
+
+Only a matched terminal rest with completed effects, drained tickets and acknowledged legacy ownership releases the chain. The session still requires the final Idle acknowledgement. Supply rest keeps ownership and blocks synchronization, M0, subsequent commands and program end even for an empty remainder. Stop or fault cleanup can abandon that state. No restart is submitted. Current errors retain existing failure cleanup. Protected planning failure, epoch fencing and Machine transport remain deferred.
 
 ## Using the coordinator
 
@@ -28,3 +38,5 @@ Physical chunk, execution span and marker counters advance independently of posi
 ## Verification
 
 Build the Windows Release tree and run `ctest --test-dir build --output-on-failure`. The focused `ngc_window_pool_tests` target covers handle generations, both observation orders, partial upload cancellation, stale and current capacity failures, invalid prepared input, later slices, exhausted open chains and private recovery at supply hold. The existing planner suite exercises exact line and cluster partitions and activation ownership.
+
+The same target drives shared Simulation through uninterrupted rolling execution, starvation with a pending solve or partial upload, delayed drains, nested closures, initial Feed Hold, moving Stop, supply Stop, cancellation and emergency stop. A MachineSession fixture runs real interpreter input through exact stops, spindle commands, continuous windows, M0, a synthetic probe and final Idle.

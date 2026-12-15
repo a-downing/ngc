@@ -1,4 +1,5 @@
 #include "machine/PresentationTracker.h"
+#include "machine/WindowExecutionAccounting.h"
 
 #include <algorithm>
 #include <concepts>
@@ -23,6 +24,9 @@ namespace ngc {
     }
 
     void PresentationTracker::clearTracking() {
+        m_completedThrough = 0;
+        m_orderedClosures.clear();
+        m_selectedDiagnostics.clear();
         m_chunks.clear();
         m_markerPresentations.clear();
         m_executionSpans.clear();
@@ -107,6 +111,84 @@ namespace ngc {
         }
     }
 
+    void PresentationTracker::observeOrderedLifecycle(const InterpreterBlockLifecycle &lifecycle, PreparedCommandId through) {
+        if (lifecycle.phase != BlockLifecyclePhase::Completed) {
+            return;
+        }
+        // Nested returns can arrive before the producer finalizes their slice.
+        if (through <= m_completedThrough) {
+            completeBlock(lifecycle.block);
+        } else {
+            m_orderedClosures.emplace_back(through, lifecycle.block);
+        }
+    }
+
+    void PresentationTracker::observeSelected(const SelectedExecutionEffect &effect) {
+        if (effect.entered) {
+            const auto &chunk = *effect.entered;
+            const ChunkKey key{chunk.epoch, chunk.id};
+            indexChunk(chunk);
+            m_chunks[key].active = m_snapshot.activePresentation;
+            auto &history = m_selectedDiagnostics.emplace_back();
+            history.first = key;
+            const auto remember = [&](const auto &motion) {
+                for (unsigned i = 0; i < motion.size; ++i) {
+                    history.second.emplace_back(chunk.epoch, motion[i].id);
+                }
+            };
+            remember(chunk.normalMotion);
+            remember(chunk.stopTail);
+            constexpr auto historyLimit = PlanningWindowPool::SLOTS * PlanningWindowPool::CHUNKS;
+            if (m_selectedDiagnostics.size() > historyLimit) {
+                const auto &[old, spans] = m_selectedDiagnostics.front();
+                m_chunks.erase(old);
+                for (const auto &span : spans) {
+                    m_executionSpans.erase(span);
+                }
+                m_selectedDiagnostics.pop_front();
+            }
+        }
+        if (effect.presentation) {
+            setActivePresentation(*effect.presentation);
+            if (!m_selectedDiagnostics.empty()) {
+                m_chunks[m_selectedDiagnostics.back().first].active = *effect.presentation;
+            }
+        }
+        if (effect.completed) {
+            m_completedThrough = effect.completed;
+            while (!m_orderedClosures.empty() && m_orderedClosures.front().first <= m_completedThrough) {
+                completeBlock(m_orderedClosures.front().second);
+                m_orderedClosures.pop_front();
+            }
+        }
+    }
+
+    void PresentationTracker::indexChunk(const PlanChunk &chunk) {
+        const auto retainSpan = [&](const AxisPolynomialSpan &span,
+                                    const std::uint32_t ordinal, const bool stopTail) {
+            const auto start = executionSpanStart(span);
+            const auto end = executionSpanEnd(span);
+            m_executionSpans.try_emplace(SpanKey {chunk.epoch, span.id},
+                PresentationExecutionSpanDiagnostic {
+                    .chunk = chunk.id,
+                    .ordinal = ordinal,
+                    .stopTail = stopTail,
+                    .duration = span.duration,
+                    .distance = (end.position - start.position).length(),
+                    .startVelocity = start.velocity.length(),
+                    .endVelocity = end.velocity.length(),
+                    .startAcceleration = start.acceleration.length(),
+                    .endAcceleration = end.acceleration.length(),
+                });
+        };
+        for (std::uint32_t index = 0; index < chunk.normalMotion.size; ++index) {
+            retainSpan(chunk.normalMotion[index], index, false);
+        }
+        for (std::uint32_t index = 0; index < chunk.stopTail.size; ++index) {
+            retainSpan(chunk.stopTail[index], index, true);
+        }
+    }
+
     void PresentationTracker::observeCommand(const MachineCommand &command, const ExecutionItem &item,
                                              const TrajectoryCommandPresentation &captured,
                                              const ExecutionMarkerId activationMarker) {
@@ -118,29 +200,7 @@ namespace ngc {
 
         if (const auto *chunk = std::get_if<PlanChunk>(&item);
             chunk && m_indexedDiagnosticChunks.insert(key).second) {
-            const auto retainSpan = [&](const AxisPolynomialSpan &span,
-                                        const std::uint32_t ordinal, const bool stopTail) {
-                const auto start = executionSpanStart(span);
-                const auto end = executionSpanEnd(span);
-                m_executionSpans.try_emplace(SpanKey {chunk->epoch, span.id},
-                    PresentationExecutionSpanDiagnostic {
-                        .chunk = chunk->id,
-                        .ordinal = ordinal,
-                        .stopTail = stopTail,
-                        .duration = span.duration,
-                        .distance = (end.position - start.position).length(),
-                        .startVelocity = start.velocity.length(),
-                        .endVelocity = end.velocity.length(),
-                        .startAcceleration = start.acceleration.length(),
-                        .endAcceleration = end.acceleration.length(),
-                    });
-            };
-            for (std::uint32_t index = 0; index < chunk->normalMotion.size; ++index) {
-                retainSpan(chunk->normalMotion[index], index, false);
-            }
-            for (std::uint32_t index = 0; index < chunk->stopTail.size; ++index) {
-                retainSpan(chunk->stopTail[index], index, true);
-            }
+            indexChunk(*chunk);
         }
 
         std::vector<std::uint64_t> completions;

@@ -288,12 +288,15 @@ namespace ngc {
             m_programExecution.service(snapshot, shutdownRequested);
             result.update = programOperationUpdate();
             auto &update = result.update;
-            if (update.state == ProgramOperationState::StopComplete
-                || update.state == ProgramOperationState::Completed
-                || update.state == ProgramOperationState::Error) {
+            const bool terminating = update.state == ProgramOperationState::StopComplete
+                || update.state == ProgramOperationState::Error;
+            if ((terminating && !m_driver.windowOutstanding()) || update.state == ProgramOperationState::Completed) {
                 return result;
             }
             if (!backendWorkAllowed()) {
+                if (terminating) {
+                    update.state = ProgramOperationState::Holding;
+                }
                 update.workDeferred = true;
 
                 return result;
@@ -312,12 +315,19 @@ namespace ngc {
                         m_presentationTracker.observeChunkRetired(*retired);
                     }
                 });
-            });
+            }, [&](const SelectedExecutionEffect &effect) {
+                withPresentationLock([&] { m_presentationTracker.observeSelected(effect); });
+            }, terminating || m_programExecution.stopRequested());
             withPresentationLock([&] {
                 (void)applyProgramPresentationUpdate();
             });
             m_programExecution.observeDriverState();
             update = programOperationUpdate();
+            if (m_driver.windowOutstanding() && (update.state == ProgramOperationState::StopComplete
+                    || update.state == ProgramOperationState::Error)) {
+                update.state = ProgramOperationState::Holding;
+                return result;
+            }
             if (update.state == ProgramOperationState::Paused
                 || update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Completed
@@ -348,9 +358,13 @@ namespace ngc {
                                 command, item, presentation, activationMarker);
                         });
                     },
-                    [&](const InterpreterBlockLifecycle &lifecycle) {
+                    [&](const InterpreterBlockLifecycle &lifecycle, PreparedCommandId through) {
                         withPresentationLock([&] {
-                            m_presentationTracker.observeLifecycle(lifecycle);
+                            if (m_driver.windowEnabled()) {
+                                m_presentationTracker.observeOrderedLifecycle(lifecycle, through);
+                            } else {
+                                m_presentationTracker.observeLifecycle(lifecycle);
+                            }
                         });
                     },
                     [&](const InterpreterStatusMessage &status) {

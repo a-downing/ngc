@@ -243,6 +243,10 @@ namespace ngc {
         // splines the piece-wide programmedFeed remains presentation metadata.
         std::vector<PreparedSplineKnotInterval> splineKnotIntervals;
 
+        // The last source entity fully covered on arrival at this endpoint.
+        // An interior partition transfers this obligation to its right side.
+        PreparedCommandId completesThrough = 0;
+
         double length() const { return std::max(0.0, curveTo - curveFrom); }
 
         std::size_t timingPieceCount() const {
@@ -314,6 +318,7 @@ namespace ngc {
         GeometryEpoch epoch = 0;
         GeometrySequence sequence = 0;
         InterpreterBlockLifecycle lifecycle;
+        PreparedCommandId throughCommand = 0;
     };
 
     struct PreparedSynchronizationFence {

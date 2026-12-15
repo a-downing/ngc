@@ -348,6 +348,12 @@ namespace ngc {
         }
         if (reply.status != Pool::Status::Ok && reply.status != Pool::Status::Activated) {
             m_upload.reset();
+            // Feed Hold may close initial admission before the first tick.
+            // The original slices are still owned. Rebuild with fresh IDs.
+            if (!m_active && reply.status == Pool::Status::Stale) {
+                m_next.reset();
+                m_dirty = true;
+            }
             return true;
         }
         if (!m_next || m_alternative || reply.status != Pool::Status::Activated) {

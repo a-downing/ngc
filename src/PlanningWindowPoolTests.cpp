@@ -1,4 +1,7 @@
 #include "machine/PlanningWindowPool.h"
+#include "machine/PreparedTrajectoryExecutionDriver.h"
+#include "machine/PresentationTracker.h"
+#include "machine/MachineSession.h"
 #include "machine/WindowPlanningCoordinator.h"
 #include "machine/SimulationExecutor.h"
 #include "machine/InProcessSimulationRuntime.h"
@@ -58,6 +61,260 @@ namespace {
         geometry->pieces.front().id = i;
 
         return {.epoch = 1, .sequence = i, .chain = 1, .commands = {line}, .pieces = geometry->pieces, .nominalDuration = 8};
+    }
+
+    struct DriverFixture {
+        SimulationExecutor sim{0.001, MachineConfiguration{}, SimulationWindowMode::Shared};
+        ExecutorDemandController demand{sim};
+        PreparedGeometryForwardChannel forward;
+        GeometryFeedbackChannel feedback;
+        std::atomic<bool> cancelled{false};
+        PreparedTrajectoryExecutionDriver driver{sim, demand, forward, feedback, cancelled, {}, 2};
+        PresentationTracker tracker;
+        std::vector<PreparedCommandId> markers;
+        std::vector<ChunkId> entered;
+        PreparedCommandId completed = 0;
+        GeometrySequence sequence = 0;
+
+        void send(auto message) {
+            message.epoch = 1;
+            message.sequence = ++sequence;
+            check(forward.tryPush(std::make_unique<PreparedStreamMessage>(std::move(message))), "fixture forward channel");
+        }
+
+        void start() {
+            check(driver.begin() && driver.windowEnabled(), "shared driver start");
+            PreparedCommandRecord spindle;
+            spindle.id = 1;
+            send(PreparedStandaloneCommand{.command = spindle, .displayGeometry = {}});
+            for (unsigned i = 1; i <= 8; ++i) {
+                auto slice = lineSlice(i);
+                auto &piece = slice.pieces.front();
+                piece.primaryCommand = piece.sourceCommands.front() = piece.activationStations.front().command = i + 1;
+                piece.completesThrough = i + 1;
+                slice.commands.front().id = i + 1;
+                slice.commands.front().presentation.modalGCodes = {std::to_string(i + 1)};
+                send(PreparedBlockLifecycleMessage{.lifecycle = {{i, "motion", "test", static_cast<int>(i)},
+                    BlockLifecyclePhase::Completed}, .throughCommand = i + 1});
+                send(std::move(slice));
+            }
+            send(PreparedBlockLifecycleMessage{.lifecycle = {{9, "outer", "test", 9}, BlockLifecyclePhase::Completed},
+                .throughCommand = 9});
+            send(PreparedContinuousEnd{.chain = 1});
+            send(PreparedSynchronizationFence{.fence = 1});
+        }
+
+        void service(bool pump = true) {
+            driver.serviceBackend([](const ExecutionEvent &) {}, [&](const SelectedExecutionEffect &effect) {
+                tracker.observeSelected(effect);
+                if (effect.entered) {
+                    check(entered.empty() || entered.back() < effect.entered->id, "monotonic selected chunks");
+                    entered.push_back(effect.entered->id);
+                }
+                if (effect.activated) {
+                    markers.push_back(effect.activated);
+                    check(effect.activated == markers.size() + 1 && tracker.snapshot().activePresentation.modalGCodes.front()
+                        == std::to_string(effect.activated), "ordered selected logical activation");
+                }
+                if (effect.completed) {
+                    completed = effect.completed;
+                }
+            });
+            if (pump) {
+                for (unsigned i = 0; i < 64; ++i) {
+                    if (!driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {},
+                            [&](const InterpreterBlockLifecycle &record, PreparedCommandId through) {
+                                tracker.observeOrderedLifecycle(record, through);
+                            })) {
+                        break;
+                    }
+                }
+            }
+            if (driver.error()) {
+                throw std::runtime_error(*driver.error());
+            }
+        }
+
+        void untilMoving() {
+            start();
+            for (unsigned i = 0; i < 1000 && entered.empty(); ++i) {
+                service();
+                sim.advanceTick();
+            }
+            check(!entered.empty() && markers.size() == 1 && completed == 1, "entered first window");
+        }
+    };
+
+    void sessionWindows() {
+        MachineConfiguration configuration;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
+        check(session.powerOn(), "power shared session");
+        const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{
+            "G20 G90 G64 P0.001\nG0 X0.1\nM3 S500\nG1 X0.2 F6\nX0.3\nM0\nM5\nG38.3 X0.5 F6\nG1 X0.6\nM2\n",
+            "windows.ngc"}}}, {});
+        check(epoch.has_value(), "start shared session");
+        ExecutionSnapshot snapshot{};
+        bool paused = false;
+        bool probe = false;
+        bool window = false;
+        for (unsigned i = 0; i < 10000; ++i) {
+            runtime.advanceImmediate(0.01);
+            runtime.endpoint().tryTakeSnapshot(snapshot);
+            window |= runtime.endpoint().planningWindows()->ownership() == WindowOwnership::Windows;
+            const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                [](auto update) { update(); }, [&](const auto &, const ExecutionItem &item, const auto &, auto) {
+                    if (const auto *move = std::get_if<TriggeredMove>(&item)) {
+                        check(paused && !probe && !session.driver().windowOutstanding(), "probe after legacy handoff");
+                        probe = runtime.configureSyntheticInput(move->moveId, {0.4, 0, 0, 0, 0, 0});
+                    }
+                });
+            if (result.update.error) {
+                throw std::runtime_error(*result.update.error);
+            }
+            if (result.update.state == ProgramOperationState::Paused) {
+                check(window && !paused && session.presentationTracker().snapshot().spindleRunning
+                    && std::abs(snapshot.commanded.position.x - 0.3) < 1e-8, "M0 follows selected rest");
+                paused = true;
+                check(session.coordinator().commands().tryPush(Resume{}), "resume shared M0");
+            }
+            if (result.update.state == ProgramOperationState::Completed) {
+                check(probe && !session.presentationTracker().snapshot().spindleRunning
+                    && snapshot.demandedMode == ExecutorDemandMode::Idle && std::abs(snapshot.commanded.position.x - 0.6) < 1e-8,
+                    "probe reconciliation and final Idle");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+                check(session.powerOff(), "shared session power off");
+                return;
+            }
+        }
+        throw std::runtime_error(session.driver().activity());
+    }
+
+    void driverHoldBeforeAdmission() {
+        DriverFixture f;
+        f.start();
+        for (unsigned i = 0; i < 100; ++i) {
+            f.sim.advanceTick();
+            f.service(false);
+            for (unsigned j = 0; j < 32 && !(f.driver.windowOutstanding() && f.driver.hasPendingPublication()); ++j) {
+                if (!f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {})) {
+                    break;
+                }
+            }
+            if (!f.driver.windowOutstanding()) {
+                continue;
+            }
+            if (f.driver.hasPendingPublication()) {
+                while (f.driver.hasPendingPublication()) {
+                    check(f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {}), "commit before Hold");
+                }
+                break;
+            }
+        }
+        check(f.driver.windowOutstanding() && f.demand.request(1, ExecutorDemandMode::FeedHold), "hold before admission");
+        f.sim.advanceTick();
+        f.service();
+        check(f.entered.empty() && f.demand.request(1, ExecutorDemandMode::Run), "explicit Resume before entry");
+        for (unsigned i = 0; i < 20 && f.entered.empty(); ++i) {
+            f.sim.advanceTick();
+            f.service();
+        }
+        check(!f.entered.empty() && f.entered.front() > 2, "fresh identifiers after initial rejection");
+        check(f.demand.request(1, ExecutorDemandMode::Stop), "stop moving window");
+        for (unsigned i = 0; i < 2000 && f.driver.windowOutstanding(); ++i) {
+            f.sim.advanceTick();
+            f.service(false);
+        }
+        check(!f.driver.windowOutstanding() && f.completed == 1 && f.tracker.snapshot().completedBlocks.empty(),
+            "abandoned moving command earns no completion");
+    }
+
+    void driverCancelled(bool fault) {
+        DriverFixture f;
+        f.untilMoving();
+        if (fault) {
+            f.sim.latchEmergencyStop();
+        } else {
+            f.send(PreparedFailure{.error = "cancelled preparation"});
+            f.cancelled.store(true);
+        }
+        f.sim.advanceTick();
+        f.driver.serviceBackend();
+        check(f.driver.error().has_value(), "active window cancellation visible");
+        if (!fault) {
+            check(*f.driver.error() == "cancelled preparation", "preserve stream failure during solve");
+            check(f.demand.request(1, ExecutorDemandMode::Stop), "failure cleanup Stop");
+        }
+        for (unsigned i = 0; i < 2000 && f.driver.windowOutstanding(); ++i) {
+            f.sim.advanceTick();
+            f.driver.serviceBackend();
+        }
+        check(!f.driver.windowOutstanding() && f.driver.state() == PreparedDriverState::Error
+            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "abandon window effects on cancellation");
+    }
+
+    void driverTerminal() {
+        DriverFixture f;
+        f.untilMoving();
+        PreparedFeedbackMessage result;
+        for (unsigned i = 0; i < 80000 && !f.feedback.tryPop(result); ++i) {
+            f.sim.advanceTick();
+            f.service();
+        }
+        check(result && std::holds_alternative<ReleaseSynchronization>(*result) && !f.driver.windowOutstanding()
+            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "terminal stationary handoff releases fence");
+        check(f.markers.size() == 8 && f.completed == 9 && f.entered.size() >= 3
+            && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8, "uninterrupted execution");
+        const auto &blocks = f.tracker.snapshot().completedBlocks;
+        check(blocks.size() == 9 && blocks[7].id == 8 && blocks[8].id == 9, "nested closure order");
+        f.send(PreparedProgramPause{.pause = 2});
+        f.service();
+        check(f.driver.state() == PreparedDriverState::ProgramPaused && f.driver.resumeProgram()
+            && f.feedback.tryPop(result) && std::holds_alternative<ResumeProgram>(*result), "M0 after selected route");
+        PreparedCommandRecord spindle;
+        spindle.id = 10;
+        f.send(PreparedStandaloneCommand{.command = spindle, .displayGeometry = {}});
+        f.send(PreparedProgramEnd{});
+        for (unsigned i = 0; i < 100 && f.driver.state() != PreparedDriverState::Completed; ++i) {
+            f.service();
+            f.sim.advanceTick();
+        }
+        check(f.driver.state() == PreparedDriverState::Completed && f.completed == 10, "legacy after terminal");
+    }
+
+    void driverStarvation(bool partial) {
+        DriverFixture f;
+        f.untilMoving();
+        if (partial) {
+            f.driver.serviceBackend();
+            for (unsigned i = 0; i < 10 && !f.driver.hasPendingPublication(); ++i) {
+                f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {});
+            }
+            check(f.driver.hasPendingPublication(), "successor reserved");
+            f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {});
+        }
+        for (unsigned i = 0; i < 60000 && f.sim.currentSnapshot().state != BackendState::Held; ++i) {
+            f.sim.advanceTick();
+        }
+        f.service();
+        const auto rest = f.sim.currentSnapshot().commanded.position;
+        check(f.driver.supplyHeld() && f.driver.windowOutstanding() && !f.driver.hasPendingPublication()
+            && f.driver.state() == PreparedDriverState::Running && f.feedback.size() == 0, "supply rest retains obligation");
+        check(f.completed < 9 && f.tracker.snapshot().completedBlocks.size() == f.completed - 1
+            && f.markers.size() < 8, "no speculative or incomplete block credit");
+        check(f.demand.request(1, ExecutorDemandMode::Run), "repeat Run");
+        for (unsigned i = 0; i < 10; ++i) {
+            f.sim.advanceTick();
+            f.service();
+        }
+        check(f.driver.supplyHeld() && f.sim.currentSnapshot().commanded.position.x == rest.x
+            && f.feedback.size() == 0, "Run cannot release supply hold");
+        check(f.demand.request(1, ExecutorDemandMode::Stop), "stop supply hold");
+        for (unsigned i = 0; i < 10 && f.driver.windowOutstanding(); ++i) {
+            f.sim.advanceTick();
+            f.service(false);
+        }
+        check(!f.driver.windowOutstanding() && f.feedback.size() == 0 && f.driver.begin(2), "clean next epoch after Stop");
     }
 
     using Coordinator = WindowPlanningCoordinator;
@@ -1123,6 +1380,13 @@ namespace {
 
 int main() {
     try {
+        sessionWindows();
+        driverHoldBeforeAdmission();
+        driverCancelled(false);
+        driverCancelled(true);
+        driverTerminal();
+        driverStarvation(false);
+        driverStarvation(true);
         physicalIdentifiers();
         historyLimits();
         unenteredCandidate();

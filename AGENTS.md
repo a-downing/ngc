@@ -558,6 +558,16 @@ effects before entering windows and all window tickets and route effects
 before returning to legacy execution. Supply hold retains window ownership.
 Application sessions still default to legacy publication.
 
+The prepared driver uses window publication only with an explicitly shared
+Simulation endpoint and executable continuous slices. One chain owns the
+planner through acknowledged handoff. Keep logical command completion
+separate from marker activation, ticket return and interpreter closure.
+Prepared piece endpoints carry the last fully covered source command.
+Interior splits leave that obligation on the right. The NRT driver settles
+only selected, executed packets and releases protected work only after
+ordered terminal rest, ticket and effect drain, and return to legacy ownership.
+Supply hold keeps the chain outstanding even when no packet remains.
+
 For opt-in continuous planning, `WindowPlanningCoordinator` borrows the
 epoch planner for one chain. Keep the unsplit moving suffix independent
 of the exact stationary remainder and retain later prepared slices until

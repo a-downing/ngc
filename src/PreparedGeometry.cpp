@@ -1206,6 +1206,15 @@ namespace ngc {
                 return std::unexpected(added.error());
         }
         if(result.pieces.empty()) return std::unexpected("continuous path produced no geometry");
+        // A replacement consumes the incoming sources and only the beginning
+        // of its outgoing anchor. A deferred final anchor remains open.
+        for (auto &piece : result.pieces) {
+            if (!piece.replacedSourceIntervals.empty()) {
+                piece.completesThrough = piece.sourceCommands[piece.sourceCommands.size() - 2];
+            } else if (!boundaries.deferFinalRetainedSection && piece.primaryCommand == entities.back().id) {
+                piece.completesThrough = piece.primaryCommand;
+            }
+        }
         return result;
     }
 }

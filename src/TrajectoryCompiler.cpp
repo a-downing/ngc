@@ -1306,6 +1306,7 @@ namespace ngc {
         struct GeometryPiece {
             std::size_t input=0;
             PreparedPieceId preparedPiece=0;
+            PreparedCommandId completesThrough = 0;
             PreparedPieceKind preparedKind=PreparedPieceKind::RetainedLineSection;
             std::size_t knotInterval=std::numeric_limits<std::size_t>::max();
             std::size_t firstSourceInput=0;
@@ -2103,6 +2104,7 @@ namespace ngc {
                     return std::unexpected(std::format(
                         "prepared continuous piece {} has activation stations outside its interval",
                         prepared.id));
+                pieces.back().completesThrough = prepared.completesThrough;
                 continue;
             }
             const auto expectedSampleCount = (PREPARED_CURVE_SAMPLE_INTERVALS + 1)
@@ -2145,6 +2147,7 @@ namespace ngc {
                     return std::unexpected(appended.error());
                 expectedFrom=interval.curveTo;
             }
+            pieces.back().completesThrough = prepared.completesThrough;
             if(std::abs(expectedFrom-prepared.curveTo)>1e-10)
                 return std::unexpected(std::format(
                     "prepared spline {} knot intervals do not cover the curve",
@@ -3696,9 +3699,19 @@ namespace ngc {
         if (!m_ids.fits(packetRanges->size(), 0, 0)) {
             return std::unexpected("continuous chunk identifier exhausted");
         }
+        // Match the end of each prepared piece to the packet that actually
+        // finishes it. This is independent of activation and physical IDs.
         result->chunks.reserve(packetRanges->size());
         auto predecessor=m_previousBranch;
         for (const auto &range : *packetRanges) {
+            PreparedCommandId completed = 0;
+            for (auto index = range.firstSpan; index < range.pastLastSpan; ++index) {
+                const auto piece = quintic.shadowSpans[index].timingPiece;
+                if (index + 1 == normalSpans.size() || quintic.shadowSpans[index + 1].timingPiece != piece) {
+                    completed = std::max(completed, pieces[piece].completesThrough);
+                }
+            }
+            result->completesThrough.push_back(completed);
             auto &chunk=result->chunks.emplace_back();
             chunk.epoch=m_ids.epoch;
             chunk.id=nextChunk++;

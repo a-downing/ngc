@@ -10,6 +10,7 @@
 #include <utility>
 
 #include "machine/TrajectoryPlanner.h"
+#include "machine/WindowExecutionAccounting.h"
 #include "machine/GeometryStreamProducer.h"
 #include "machine/MotionBackend.h"
 #include "machine/ExecutorDemandController.h"
@@ -26,6 +27,10 @@ namespace ngc {
         GeometryFeedbackChannel &m_feedback;
         std::atomic<bool> &m_cancelled;
         TrajectoryPlanner m_planner;
+        PlanningWindowBackend *m_windows;
+        std::unique_ptr<WindowExecution> m_chain;
+        bool m_entering = false;
+        std::deque<std::pair<ChunkId, PreparedCommandId>> m_legacyCommands;
         std::unique_ptr<PlannedExecution> m_pending;
         std::size_t m_pendingItem = 0;
         std::optional<PreparedStreamMessage> m_deferredMessage;
@@ -75,8 +80,11 @@ namespace ngc {
         }
 
         static TrajectoryPlannerInput inputFrom(const PreparedCommandRecord &record) {
-            return { record.command, record.metadata, record.presentation,
-                     record.presentationActivation, record.continuousScaleOverride };
+            TrajectoryPlannerInput input{record.command, record.metadata, record.presentation,
+                record.presentationActivation, record.continuousScaleOverride};
+            input.commandId = record.id;
+
+            return input;
         }
 
         bool validateSequence(const PreparedStreamMessage &message) {
@@ -127,9 +135,42 @@ namespace ngc {
                             auto &&observeLifecycle, auto &&observeStatus,
                             const bool sequenceAlreadyValidated = false) {
             if(!sequenceAlreadyValidated && !validateSequence(message)) return false;
+            if (m_chain && !std::holds_alternative<PreparedGeometrySlice>(message)
+                    && !std::holds_alternative<PreparedContinuousEnd>(message)
+                    && !std::holds_alternative<PreparedBlockLifecycleMessage>(message)
+                    && !std::holds_alternative<PreparedStatusMessage>(message)
+                    && !std::holds_alternative<PreparedFailure>(message)) {
+                fail("protected input before continuous chain end");
+                return false;
+            }
             return std::visit([&](auto &&value) -> bool {
                 using T = std::decay_t<decltype(value)>;
                 if constexpr(std::same_as<T, PreparedGeometrySlice>) {
+                    if (m_windows && !value.commands.empty() && value.commands.front().metadata.pathMode == ExecutablePathMode::Continuous) {
+                        if (!m_chain) {
+                            m_deferredMessage = std::move(message);
+                            if (m_planner.windowSize()) {
+                                return planWindow();
+                            }
+                            if (!m_outstandingChunks && !m_probePending && m_demand.mode() == ExecutorDemandMode::Run) {
+                                m_entering = m_windows->requestWindows(m_epoch);
+                            }
+                            return false;
+                        }
+                        const auto accepted = m_chain->append(std::move(value));
+                        if (!accepted) {
+                            fail(accepted.error());
+                            return false;
+                        }
+                        if (!*accepted) {
+                            m_deferredMessage = std::move(message);
+                        }
+                        return *accepted;
+                    }
+                    if (m_chain) {
+                        fail("non-continuous slice in active planning window");
+                        return false;
+                    }
                     if(m_planner.windowSize()!=0&&m_planner.preparedChainEnded()) {
                         m_deferredMessage=std::move(message);
                         return planWindow();
@@ -151,15 +192,24 @@ namespace ngc {
                     }
                     return planWindow();
                 } else if constexpr(std::same_as<T, PreparedContinuousEnd>) {
+                    if (m_chain) {
+                        if (auto result = m_chain->end(value); !result) {
+                            fail(result.error());
+                            return false;
+                        }
+                        return true;
+                    }
                     if(!m_planner.endPreparedChain(value.chain)) {
                         fail("prepared trajectory planner received an end for the wrong geometry chain");
                         return false;
                     }
                     return planWindow();
                 } else if constexpr(std::same_as<T, PreparedBlockLifecycleMessage>) {
-                    if constexpr(!std::same_as<std::remove_cvref_t<decltype(observeLifecycle)>,
-                                               std::nullptr_t>)
+                    if constexpr (std::invocable<decltype(observeLifecycle), const InterpreterBlockLifecycle &, PreparedCommandId>) {
+                        observeLifecycle(value.lifecycle, value.throughCommand);
+                    } else if constexpr (!std::same_as<std::remove_cvref_t<decltype(observeLifecycle)>, std::nullptr_t>) {
                         observeLifecycle(value.lifecycle);
+                    }
                     return true;
                 } else if constexpr(std::same_as<T, PreparedSynchronizationFence>) {
                     if(m_planner.windowSize() != 0 && !planWindow()) return false;
@@ -203,7 +253,7 @@ namespace ngc {
         }
 
         bool releaseSynchronizationIfHeld() {
-            if(!m_synchronizationFence || m_pending || m_outstandingChunks != 0
+            if(!m_synchronizationFence || windowOutstanding() || m_pending || m_outstandingChunks != 0
                || m_planner.windowSize() != 0) return true;
             if(!m_feedback.tryPush(std::make_unique<const GeometryFeedback>(
                     ReleaseSynchronization{m_epoch, *m_synchronizationFence}))) {
@@ -220,11 +270,15 @@ namespace ngc {
                                           PreparedGeometryForwardChannel &forward,
                                           GeometryFeedbackChannel &feedback,
                                           std::atomic<bool> &cancelled,
-                                          TrajectoryLimits limits = {})
+                                          TrajectoryLimits limits = {}, std::size_t rollingTarget = 350)
             : m_backend(backend), m_demand(demand), m_forward(forward), m_feedback(feedback),
-              m_cancelled(cancelled), m_planner(limits) { }
+              m_cancelled(cancelled), m_planner(limits, rollingTarget), m_windows(backend.planningWindows()) { }
 
         bool begin(const GeometryEpoch epoch = 1, const position_t &position = {}) {
+            if (windowOutstanding() || (m_windows && m_windows->ownership() != WindowOwnership::Legacy)) {
+                return false;
+            }
+            m_legacyCommands.clear();
             m_backend.discardPendingOutput();
             m_pending.reset();
             m_pendingItem = 0;
@@ -264,7 +318,7 @@ namespace ngc {
         }
 
         std::optional<TrajectoryCommandPresentation> takePresentationUpdate() {
-            if (m_outstandingChunks != 0 || m_pending
+            if (windowOutstanding() || m_outstandingChunks != 0 || m_pending
                 || m_planner.windowSize() != 0 || m_synchronizationFence
                 || m_probePending) {
                 return std::nullopt;
@@ -293,6 +347,20 @@ namespace ngc {
                 || m_presentationUpdate) {
                 return false;
             }
+            if (m_entering || (m_windows && (m_cancelled.load(std::memory_order_acquire)
+                    || m_demand.mode() != ExecutorDemandMode::Run))) {
+                return false;
+            }
+            if (m_chain) {
+                const auto progress = m_chain->pump();
+                if (!progress) {
+                    fail(progress.error());
+                    return false;
+                }
+                if (*progress || !m_chain->canRead()) {
+                    return *progress;
+                }
+            }
             if(m_pending) {
                 if(m_pendingItem >= m_pending->items.size()) {
                     fail("prepared trajectory driver retained an invalid packet index");
@@ -312,6 +380,10 @@ namespace ngc {
                     if(std::holds_alternative<ProbeMove>(
                             m_pending->inputs[activation->input].command))
                         m_probePending = true;
+                if (m_windows) {
+                    const auto id = std::visit([](const auto &item) { return item.id; }, m_pending->items[m_pendingItem]);
+                    m_legacyCommands.emplace_back(id, m_pending->inputs.front().commandId);
+                }
                 ++m_outstandingChunks;
                 ++m_pendingItem;
                 if(m_pendingItem == m_pending->items.size()) {
@@ -350,7 +422,7 @@ namespace ngc {
         void serviceBackend() { serviceBackend([](const ExecutionEvent &) { }); }
 
         template<typename Observe>
-        void serviceBackend(Observe &&observe) {
+        void serviceBackend(Observe &&observe, const WindowExecutionAccounting::Observer &selected = {}, bool abandon = false) {
             ExecutionEvent event;
             while(m_backend.tryTakeEvent(event)) {
                 observe(event);
@@ -378,6 +450,15 @@ namespace ngc {
                     }
                 } else if(const auto *retired = std::get_if<ChunkRetired>(&event)) {
                     if(retired->epoch == m_epoch && m_outstandingChunks > 0) --m_outstandingChunks;
+                    if (m_windows && retired->epoch == m_epoch && !m_legacyCommands.empty()) {
+                        const auto [chunk, command] = m_legacyCommands.front();
+                        m_legacyCommands.pop_front();
+                        if (chunk != retired->chunk) {
+                            fail("unexpected legacy command retirement");
+                        } else if (selected && !abandon && m_demand.mode() != ExecutorDemandMode::Stop) {
+                            selected({.completed = command});
+                        }
+                    }
                     (void)releaseSynchronizationIfHeld();
                 } else if(const auto *fault = std::get_if<BackendFault>(&event)) {
                     fail("motion backend fault " + std::to_string(fault->code));
@@ -403,13 +484,52 @@ namespace ngc {
                     }
                 }
             }
+            if (m_windows && !abandon && !m_error && m_demand.mode() != ExecutorDemandMode::Stop
+                    && m_cancelled.load(std::memory_order_acquire)) {
+                // Preparation failure publishes its cause before signalling
+                // cancellation. Never resume publication to reach that record.
+                PreparedForwardMessage pending;
+                while (m_forward.tryPop(pending)) {
+                    if (pending && validateSequence(*pending)) {
+                        if (const auto *failure = std::get_if<PreparedFailure>(pending.get())) {
+                            fail(failure->error);
+                            break;
+                        }
+                    }
+                }
+                fail("prepared geometry production cancelled");
+            }
+            if (m_entering) {
+                const auto owner = m_windows->ownership();
+                if (owner == WindowOwnership::Windows) {
+                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch);
+                    m_entering = false;
+                } else if (owner == WindowOwnership::Legacy) {
+                    m_entering = false;
+                }
+            }
+            if (m_chain) {
+                m_chain->service(abandon || m_error || m_cancelled.load(std::memory_order_acquire)
+                    || m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled,
+                    m_demand.mode() == ExecutorDemandMode::FeedHold, selected);
+                if (m_chain->error()) {
+                    fail(*m_chain->error());
+                }
+                if (m_chain->finished()) {
+                    m_chain.reset();
+                }
+            }
         }
+
+        bool windowEnabled() const { return m_windows != nullptr; }
+        bool windowOutstanding() const { return m_entering || m_chain != nullptr; }
+        bool supplyHeld() const { return m_chain && m_chain->supplyHeld(); }
 
         PreparedDriverState state() const {
             if (m_error) {
                 return PreparedDriverState::Error;
             }
-            if (m_pending || m_deferredMessage || m_planner.windowSize() != 0 || m_outstandingChunks != 0
+            if (windowOutstanding() || m_pending || m_deferredMessage || m_planner.windowSize() != 0 || m_outstandingChunks != 0
                 || m_probePending || m_synchronizationFence || m_presentationUpdate) {
                 return PreparedDriverState::Running;
             }
@@ -430,12 +550,19 @@ namespace ngc {
         const std::string &lastContinuousCorrectionHistory() const {
             return m_planner.lastContinuousCorrectionHistory();
         }
-        bool hasPendingPublication() const { return m_pending!=nullptr; }
+        bool hasPendingPublication() const { return m_pending != nullptr || (m_chain && m_chain->uploading()); }
         bool hasUnpublishedRollingContinuation() const {
-            return m_planner.hasRollingContinuation();
+            // Window progress can depend on an executor tick at every handoff.
+            return !m_windows && m_planner.hasRollingContinuation();
         }
         std::string activity() const {
             if(m_error) return "error: "+*m_error;
+            if (m_entering) {
+                return "waiting for window ownership";
+            }
+            if (m_chain) {
+                return m_chain->activity();
+            }
             if(!m_backendReady) return "waiting for backend start acknowledgement";
             if (state() == PreparedDriverState::ProgramPaused) {
                 return "waiting for operator Resume after M0";

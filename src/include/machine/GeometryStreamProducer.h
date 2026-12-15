@@ -468,7 +468,7 @@ namespace ngc {
                         else if(const auto found = std::ranges::find_if(m_activeBlocks,
                                 [&](const auto &block) { return block.id == lifecycle->block.id; });
                                 found != m_activeBlocks.end()) m_activeBlocks.erase(found);
-                        if(!publish(PreparedBlockLifecycleMessage{m_epoch, m_sequence++, *lifecycle})) return false;
+                        if(!publish(PreparedBlockLifecycleMessage{m_epoch, m_sequence++, *lifecycle, m_nextCommand - 1})) return false;
                     } else if(const auto *command = std::get_if<MachineCommand>(&event)) {
                         if(const auto *probe = std::get_if<ProbeMove>(command)) {
                             if(!flushContinuous()) return false;
