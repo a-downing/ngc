@@ -232,6 +232,7 @@ namespace ngc {
         // involves both adjacent source entities while presentation activates
         // only at the owning command boundary.
         std::vector<PreparedCommandId> sourceCommands;
+        bool shortEdgeCluster = false;
         // Exact portions of source entities replaced by a junction blend or
         // cluster spline. Preview uses these immutable prepared curves to show
         // the replaced geometry without reconstructing it independently.
@@ -265,7 +266,7 @@ namespace ngc {
 
     // Selects the open boundaries of an incremental continuous-geometry
     // preparation. An incoming replacement means the first source entity's
-    // first 3P has already been replaced. Deferring the final retained
+    // first min(3P, length / 2) has been replaced. Deferring the final retained
     // primitive section permits construction of the replacement entering that
     // source without constructing or sampling that not-yet-final section.
     struct ContinuousGeometryBoundaries {

@@ -1072,6 +1072,8 @@ namespace ngc {
                     controls.insert(controls.begin() + 3,
                                     interior.begin(), interior.end());
                 }
+                const auto shortEdge = entities[index].length <= 6.0 * blendScale
+                    || entities[right].length <= 6.0 * blendScale;
                 std::size_t splineDegree = 3;
                 if(controls.size() > 6
                    && effort.splineFitSolver != spline_detail::SplineFitSolver::None) {
@@ -1081,20 +1083,21 @@ namespace ngc {
                     // and Simulation; no consumer reconstructs the controls.
                     spline_detail::SplineReconstructionSource source;
                     source.length = sourceLength;
-                    source.positionAt = [&](double distance) {
-                        const auto leftLength = 3.0 * leftScale;
-                        if(distance <= leftLength)
-                            return sourcePosition(entities[index], entities[index].length - leftLength + distance,
-                                workspace);
-                        distance -= leftLength;
-                        for(std::size_t entity = index + 1; entity < right; ++entity) {
-                            if(distance <= entities[entity].length)
-                                return sourcePosition(entities[entity], distance, workspace);
-                            distance -= entities[entity].length;
-                        }
-                        return sourcePosition(entities[right], std::min(distance, 3.0 * rightScale), workspace);
+                    const auto locate = [&](const double distance) {
+                        const auto found = std::ranges::lower_bound(sourceFeeds, distance, {}, &ClusterSourceFeedRange::to);
+                        const auto offset = std::min(static_cast<std::size_t>(found - sourceFeeds.begin()), sourceFeeds.size() - 1);
+                        const auto start = offset == 0 ? entities[index].length - 3.0 * leftScale : 0.0;
+                        return std::pair{index + offset, start + (distance - sourceFeeds[offset].from)};
                     };
-                    source.chordErrorBound = [](double, double) { return 0.0; };
+                    source.positionAt = [&](const double distance) {
+                        const auto [entity, local] = locate(distance);
+                        return sourcePosition(entities[entity], local, workspace);
+                    };
+                    source.chordErrorBound = [&](const double from, const double to) {
+                        // The proof subdivides within a single source interval.
+                        const auto [entity, end] = locate(to);
+                        return chordErrorBound(*entities[entity].curve, end - (to - from), end, workspace);
+                    };
                     source.boundaries.reserve(sourceFeeds.size() + 1);
                     source.programmedFeeds.reserve(sourceFeeds.size());
                     source.boundaries.push_back(0.0);
@@ -1117,10 +1120,24 @@ namespace ngc {
                         *entities[right].curve, endDistance, workspace);
                     source.endCurvatureDerivative = curvatureDerivativeAtDistance(
                         *entities[right].curve, endDistance, workspace);
-                    auto fitted = spline_detail::reconstructSpline(
-                        controls, source, blendScale, effort.certifySourceTube,
-                        effort.splineFitSolver);
-                    if(!fitted) return std::unexpected(fitted.error());
+                    const auto fullDensity = controls.size() - 3;
+                    if (shortEdge) {
+                        // Try a sparse fit first. The ordered source-tube proof
+                        // covers every source boundary even at reduced density.
+                        source.knotIntervals = std::max<std::size_t>(4, (fullDensity + 7) / 8);
+                    }
+                    const auto fit = [&] {
+                        return spline_detail::reconstructSpline(controls, source, blendScale,
+                            shortEdge || effort.certifySourceTube, effort.splineFitSolver);
+                    };
+                    auto fitted = fit();
+                    while (!fitted && shortEdge && source.knotIntervals < 4 * fullDensity) {
+                        source.knotIntervals = std::min(2 * source.knotIntervals, 4 * fullDensity);
+                        fitted = fit();
+                    }
+                    if (!fitted) {
+                        return std::unexpected(fitted.error());
+                    }
                     splineDegree = fitted->degree;
                     controls = std::move(fitted->controls);
                 }
@@ -1165,6 +1182,7 @@ namespace ngc {
                                          std::move(replacedSourceIntervals),
                                          sourceFeeds); !added)
                     return std::unexpected(added.error());
+                result.pieces.back().shortEdgeCluster = shortEdge;
                 index = right - 1;
                 continue;
             }

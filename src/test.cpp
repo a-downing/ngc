@@ -3731,15 +3731,42 @@ G1 F60 X2
                 "multi-packet immediate preview failed: "+error->text);
         require(worker.lock([&] {
             const auto &scene=worker.preparedPreview();
-            auto commands=std::size_t{};
-            for(const auto &slice:scene.continuousSlices) {
-                commands+=slice.commands.size();
-                for(const auto &record:slice.commands)
-                    if(record.metadata.pathMode!=ngc::ExecutablePathMode::Continuous
-                       ||record.metadata.pathTolerance!=0.001) return false;
+            auto commands = std::size_t{};
+            auto clusters = std::size_t{};
+            auto stations = std::size_t{};
+            for (const auto &slice : scene.continuousSlices) {
+                for (const auto &record : slice.commands) {
+                    if (record.metadata.pathMode != ngc::ExecutablePathMode::Continuous
+                        || record.metadata.pathTolerance != 0.001) {
+                        return false;
+                    }
+                    // A shared anchor is referenced in both slices but activated once.
+                    if (record.presentationActivation) {
+                        ++commands;
+                        require(record.id == commands, "short sequence lost command order");
+                    }
+                }
+                for (const auto &piece : slice.pieces) {
+                    if (piece.kind == ngc::PreparedPieceKind::ClusterSpline) {
+                        ++clusters;
+                        require(piece.sourceCommands.size() <= 192, "short reconstruction exceeded its source window");
+                        require(piece.splineKnotIntervals.size() < piece.sourceCommands.size(),
+                            "straight reconstruction should reduce knot density");
+                    }
+                    for (const auto &station : piece.activationStations) {
+                        if (piece.kind == ngc::PreparedPieceKind::RetainedLineSection && station.command == stations) {
+                            // The last retained half still belongs to the last cluster command.
+                            continue;
+                        }
+                        ++stations;
+                        require(station.command == stations, "short sequence lost or replayed a station");
+                    }
+                }
             }
-            commands+=scene.standaloneCommands.size();
-            return commands==COMMANDS;
+            require(scene.continuousSlices.size() >= 4 && clusters >= 4,
+                "uninterrupted short motion should publish multiple cluster splines");
+
+            return commands == COMMANDS && stations == COMMANDS && scene.standaloneCommands.empty();
         }),"geometry-only preview should retain G64/P metadata for display blending");
         const auto preparedRevision=worker.lock([&] {
             require(!worker.preparedPreview().continuousSlices.empty(),
@@ -5498,6 +5525,52 @@ G1 F60 X2
         waitingConsumer.join();
         require(cancellationResult && cancellationValue && *cancellationValue == 42,
                 "owning SPSC cancellation must not discard an already-published terminal value");
+    }
+
+    void testShortClusterSharedBoundary() {
+        std::vector<ngc::PreparedCommandRecord> records;
+        ngc::position_t previous{};
+        for (std::size_t i = 1; i <= 129; ++i) {
+            const auto x = static_cast<double>(i) * 0.004;
+            const ngc::position_t next{x, 0.02 * std::sin(13 * x), 0.01 * std::sin(25 * x), 0, 0, 0};
+            auto &record = records.emplace_back();
+            record.id = i;
+            record.command = ngc::MoveLine{previous, next, i == 32 ? 30.0 : 60.0};
+            previous = next;
+        }
+
+        const auto left = ngc::prepareContinuousGeometry(std::span{records}.first(65), 0.005, {}, {},
+            {.deferFinalRetainedSection = true});
+        const auto start = *ngc::motionStart(records[64].command);
+        const auto right = ngc::prepareContinuousGeometry(std::span{records}.subspan(64), 0.005, start, {},
+            {.incomingReplacement = true});
+        require(left.has_value(), left ? "" : left.error());
+        require(right.has_value(), right ? "" : right.error());
+        require(left->pieces.size() == 2 && right->pieces.size() == 2,
+            "open short clusters should leave only the outer retained halves");
+        const auto &a = left->pieces.back();
+        const auto &b = right->pieces.front();
+        require(a.shortEdgeCluster && b.shortEdgeCluster, "expected adjoining short-edge fits");
+        require(a.replacedSourceIntervals.back().command == 65 && b.replacedSourceIntervals.front().command == 65,
+            "the seam must reuse the same source entity");
+        requireNear(a.replacedSourceIntervals.back().curveTo, b.replacedSourceIntervals.front().curveFrom,
+            "the two halves must partition their shared source");
+        require(a.activationStations.back().command == 65 && b.activationStations.front().command == 66,
+            "shared source must activate only on its incoming side");
+        require(std::ranges::any_of(a.splineKnotIntervals, [](const auto &interval) {
+            return interval.programmedFeed == 0.5;
+        }), "a sparse fit must retain an isolated slower feed");
+
+        ngc::CurveEvaluationWorkspace workspace;
+        const auto end = ngc::positionAtDistance(*a.curve, a.curveTo, workspace);
+        const auto begin = ngc::positionAtDistance(*b.curve, b.curveFrom, workspace);
+        require((end - begin).length() < 1e-11, "shared midpoint position mismatch");
+        const auto leftTangent = ngc::tangentAtDistance(*a.curve, a.curveTo, workspace);
+        const auto rightTangent = ngc::tangentAtDistance(*b.curve, b.curveFrom, workspace);
+        require((leftTangent - rightTangent).length() < 1e-10, "shared midpoint tangent mismatch");
+        const auto leftCurvature = ngc::curvatureAtDistance(*a.curve, a.curveTo, workspace);
+        const auto rightCurvature = ngc::curvatureAtDistance(*b.curve, b.curveFrom, workspace);
+        require((leftCurvature - rightCurvature).length() < 1e-9, "shared midpoint curvature mismatch");
     }
 
     void testIncrementalGeometryDefersAndDoesNotRebuildAnchorSection() {
@@ -9454,6 +9527,7 @@ int main() {
         testZeroLengthFeedBetweenPreparedMotionChains();
         testGeometryPreviewResolvesProbeAtCanonicalTarget();
         testAdaptivePocketsGeometryPreviewAvoidsTrajectoryExecution();
+        testShortClusterSharedBoundary();
         testIncrementalGeometryDefersAndDoesNotRebuildAnchorSection();
         testSimulationDriverFailureAppearsInGuiStatusStream();
         testMockBackendFeedHoldBrakesAlongActiveTrajectory();

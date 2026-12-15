@@ -35,18 +35,18 @@ namespace ngc::spline_detail {
         std::vector<ShortEntitySplineCluster> result;
         if(!std::isfinite(programmedScale)||programmedScale<=0.0||lengths.size()<3)
             return result;
-        const auto threshold=6.0*programmedScale;
-        for(std::size_t left=0;left+2<lengths.size();) {
-            if(lengths[left]<=threshold) {
-                ++left;
+        // Edge primitives can also anchor reconstruction. A short edge
+        // contributes half its length, leaving the other half to its neighbor.
+        const auto threshold = 6.0 * programmedScale;
+        std::size_t left = 0;
+        for (std::size_t right = 1; right < lengths.size(); ++right) {
+            if (right + 1 < lengths.size() && lengths[right] <= threshold) {
                 continue;
             }
-            auto right=left+1;
-            while(right<lengths.size()&&lengths[right]<=threshold) ++right;
-            if(right>left+1&&right<lengths.size()&&lengths[right]>threshold) {
-                result.push_back({left,right});
-                left=right;
-            } else ++left;
+            if (right > left + 1) {
+                result.push_back({left, right});
+            }
+            left = right;
         }
         return result;
     }

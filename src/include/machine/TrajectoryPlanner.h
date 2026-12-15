@@ -391,6 +391,12 @@ namespace ngc {
                     prefixTimingInterval.geometricVelocityLimit,
                     suffixTimingInterval.geometricVelocityLimit,
                 });
+                if (piece.shortEdgeCluster) {
+                    // The short stop proof and a later extended horizon can
+                    // receive different sampled cap corrections. Leave speed
+                    // headroom at a dense reconstruction cut and prove both sides.
+                    velocityLimit *= 0.5;
+                }
             }
 
             std::vector<PreparedPathPiece> prefixPieces;
@@ -911,7 +917,13 @@ namespace ngc {
             std::unordered_set<PreparedCommandId> knownCommands;
             knownCommands.reserve(geometry.commands.size()+slice.commands.size());
             for(const auto &record:geometry.commands) knownCommands.insert(record.id);
-            for(const auto &record:slice.commands) knownCommands.insert(record.id);
+            std::vector<const PreparedCommandRecord *> additions;
+            additions.reserve(slice.commands.size());
+            for (const auto &record : slice.commands) {
+                if (knownCommands.insert(record.id).second) {
+                    additions.push_back(&record);
+                }
+            }
             const auto knownCommand=[&](const PreparedCommandId id) {
                 return knownCommands.contains(id);
             };
@@ -948,9 +960,8 @@ namespace ngc {
                     "geometry boundary distance {:.17g} exceeds continuity tolerance",
                     (previous-next).length()));
             }
-            for(const auto &record:slice.commands) {
-                if(std::ranges::any_of(geometry.commands,
-                    [&](const auto &retained) { return retained.id==record.id; })) continue;
+            for (const auto *addition : additions) {
+                const auto &record = *addition;
                 geometry.commands.push_back(record);
                 if(!enqueue(TrajectoryPlannerInput{record.command,record.metadata,
                         record.presentation,record.presentationActivation,

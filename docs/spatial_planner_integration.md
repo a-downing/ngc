@@ -2,6 +2,13 @@
 
 ## Start here
 
+**Next session**
+
+Start with [window latency and feed override](#window-latency-and-feed-override)
+and the [adaptive and Rosette measurements](program_benchmark.md#rolling-spatial-window-benchmarks).
+The next experiment is to change when rolling planning starts while keeping
+the programmed feed and the motion proofs unchanged.
+
 **Reporting times.** For every comparison, name the input and any edits,
 planner, feed rate or override, and lookahead mode. Label G64 motion,
 rapids and fixed commands, and total planned program time separately.
@@ -234,6 +241,77 @@ On the same shortened program, three Release runs took 0.988?1.010 s of planning
 Some G-code boundary accelerations were roundoff-sized. Separate library tests cover explicitly nonzero acceleration at either or both ends, both signs, 16 and 256 line subdivisions, and single and paired arcs. The curved case can retain the validated baseline after Newton iterations. Five test suites passed. This is simulation evidence only.
 
 ### 3. Rolling planning
+
+#### Window latency and feed override
+
+**Working hypothesis.** Predicting work from programmed motion time alone
+underestimates the cost of dense, dynamically limited paths. In the
+[30k Rosette comparison](program_benchmark.md#rosette-feed-comparison),
+reducing the programmed feed from 141.73 to 72 in/min doubled the window
+count and reduced the average from 50.83 to 26.47 ms. Total planned
+motion differed by only 0.26 s. Try to achieve similar latency at the
+original feed while measuring the effect on total program duration.
+
+**Current behavior.** In [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h),
+`shouldPlanRollingPrefix()` normally waits for twice the configured
+lookahead in nominal duration. The checked-in five-second setting gives
+a ten-second trigger. Ended chains are handled separately.
+`enqueuePrepared()` and `geometryForPieces()` accumulate nominal duration
+as length divided by programmed feed. Candidate selection already uses
+`preparedPredictedDuration()`, which divides each spline knot interval's
+length by the smaller of programmed feed and its static geometric velocity
+limit. Other pieces use nominal duration. This estimate omits dynamic
+coupling and can differ from final motion time. The geometry producer's
+192-source reconstruction window is independent of trajectory lookahead.
+
+**First experiment.** Keep the current policy as a baseline. Compare it
+against using accumulated predicted duration for the initial rolling
+trigger, retaining the same lookahead and candidate rules. Preserve nominal
+duration for diagnostics and existing proof logic. Update the estimate
+after both enqueue and rolling splits. Check the retained suffix for
+double counting. Start with both 30k feeds, then both adaptive programs,
+shortened pockets, Rosette 100k and the full 1.2M at the original feed.
+Use the [benchmark settings](program_benchmark.md#rolling-spatial-window-benchmarks).
+Alternate runs, hold geometry settings fixed and record the build revision.
+
+**Second experiment.** If long windows persist, compare a work budget
+based on timing pieces and source commands or markers. Measure how
+correction passes, materialization, subdivisions and failed cut attempts
+affect the estimate. A trigger by itself cannot limit work when no cut is
+eligible, the latest eligible cut is expensive or the chain is ending.
+Track those cases separately. Preserve a feasible nonzero handoff,
+position, velocity and acceleration continuity, sufficient lookahead,
+a proved stop from the exact boundary and ordered activation. Never force
+an unproved cut to satisfy a time target.
+
+**Measurements.** Add per-call elapsed timing at the NRT planner boundary.
+The current summary reports min, mean and max for completed continuous
+windows. A search returning no plan contributes to `rollingSearchSeconds`
+and total planning time but can escape the window maximum. Capture those
+attempts and elapsed time to the next publishable plan. Record timing
+piece count, source count, markers, predicted and actual seconds, retries,
+corrections, suffix proofs, compilation and materialization cost. Report
+sample counts, median, mean, p95, p99 and maximum alongside total planning
+and motion time, minimum remaining executable motion and missed budgets.
+Separate terminal windows and measure cold startup. Keep instrumentation
+off the servo thread. Existing summary logs cannot recover percentiles.
+
+**Proposed targets for discussion.** Aim for 10 to 20 ms typical planning
+time, p99 at or below 30 ms, a 50 ms window budget and under 100 ms from
+an override request to the first commanded rate change. These are
+experimental goals. No hard deadline or live override response has been
+demonstrated. Define and test overrun behavior before relying on them.
+
+**Later override work.** Measure planning horizon, irrevocably committed
+execution time and replacement latency independently. Even a fast solve
+can leave a long wait behind committed motion. Explore an immediate
+constrained executor rate adjustment while the NRT planner prepares a
+replacement for uncommitted motion. Existing feed hold and resume are
+only a starting point. Validate coupled and per-axis limits including
+jerk, arbitrary moving handoffs, queue replacement, marker and output
+ownership, repeated requests, slowdowns, speedups and late replans.
+Measure response onset and settling separately. Preserve the existing
+proved stop and fault behavior when no valid continuation is available.
 
 #### Shorter suffix proofs (implemented for Spatial)
 

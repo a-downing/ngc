@@ -54,7 +54,11 @@ namespace ngc {
         std::set<ChunkKey> m_chunksWithMarkers;
         std::set<ChunkKey> m_indexedDiagnosticChunks;
         std::map<std::uint64_t, ChunkKey> m_blockChunks;
-        std::vector<BlockExecution> m_deferredCompletedBlocks;
+        // Lookup by block ID during publication, preserving completion
+        // order independently of nesting and source order.
+        std::map<std::uint64_t, BlockExecution> m_deferredCompletedBlocks;
+        std::unordered_map<std::uint64_t, std::uint64_t> m_completionOrder;
+        std::uint64_t m_nextCompletion = 0;
         std::set<ChunkKey> m_retiredChunks;
         std::vector<BlockExecution> m_interpretedBlocks;
 

@@ -38,6 +38,8 @@ namespace ngc::spline_detail {
     };
 
     struct SplineReconstructionSource {
+        // Zero keeps the established density for interior clusters.
+        std::size_t knotIntervals = 0;
         double length=0.0;
         std::function<position_t(double)> positionAt;
         std::function<double(double,double)> chordErrorBound;

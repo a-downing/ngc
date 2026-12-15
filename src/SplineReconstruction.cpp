@@ -640,9 +640,10 @@ namespace ngc {
                 .degree=3,
                 .controls={cubicControls.begin(),cubicControls.end()},
             };
-        auto fitted=fitQuinticSpline(
-            initialQuinticSpline(cubicControls.size()-3,source),source,programmedScale,
-            solver);
+        // Four fixed controls at either end must not overlap.
+        const auto intervals = source.knotIntervals == 0 ? cubicControls.size() - 3
+            : std::max<std::size_t>(4, source.knotIntervals);
+        auto fitted = fitQuinticSpline(initialQuinticSpline(intervals, source), source, programmedScale, solver);
         if(!fitted) return std::unexpected(fitted.error());
         if(certifyTube) {
             if(auto certified=certifySplineFitTube(

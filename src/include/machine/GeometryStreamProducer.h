@@ -6,11 +6,13 @@
 #include <cmath>
 #include <concepts>
 #include <format>
-#include <memory>
+#include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <ranges>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -78,8 +80,10 @@ namespace ngc {
         std::vector<PreparedPathPiece> m_pendingPieces;
         double m_pendingDuration = 0.0;
         std::set<PreparedCommandId> m_activatedCommands;
-        bool m_haveLongAnchor = false;
-        bool m_processedLongAnchor = false;
+        // A short anchor is shared at its midpoint. Keep a suffix for the next fit.
+        static constexpr std::size_t reconstructionWindow = 192;
+        static constexpr std::size_t overlapCandidates = 32;
+        bool m_incomingReplacement = false;
         std::optional<double> m_continuousScale;
         std::optional<TrajectoryCommandPresentation> m_continuousPresentation;
         std::optional<ExecutablePathMode> m_geometryPathMode;
@@ -150,7 +154,11 @@ namespace ngc {
                 retained.insert(piece.sourceCommands.begin(), piece.sourceCommands.end());
             }
             std::erase_if(m_commandRecords, [&](const auto &entry) {
-                return !retained.contains(entry.first);
+                if (retained.contains(entry.first)) {
+                    return false;
+                }
+                m_activatedCommands.erase(entry.first);
+                return true;
             });
         }
 
@@ -194,7 +202,7 @@ namespace ngc {
         }
 
         std::expected<PreparedContinuousGeometry, std::string> prepareWindow(
-                const bool deferFinalRetainedSection = false) {
+                const bool deferFinalRetainedSection = false, const std::size_t count = std::dynamic_extent) {
             const auto started = std::chrono::steady_clock::now();
             position_t start{};
             if(const auto value = motionStart(m_continuous.front().command)) start = *value;
@@ -204,12 +212,13 @@ namespace ngc {
                 .lengthTableIntervalsPerKnotSpan = 32,
                 .splineFitSolver = m_policy.splineFitSolver,
                 .splineVelocityLimits = m_policy.splineVelocityLimits };
+            const auto records = std::span{m_continuous};
             auto prepared = m_geometryPathMode == ExecutablePathMode::ExactStop
                 ? prepareExactStopGeometry(m_continuous, start, effort)
-                : prepareContinuousGeometry(m_continuous,
+                : prepareContinuousGeometry(count == std::dynamic_extent ? records : records.first(count),
                     m_continuousScale.value_or(0.001), start, effort,
                     ContinuousGeometryBoundaries{
-                        .incomingReplacement = m_processedLongAnchor,
+                        .incomingReplacement = m_incomingReplacement,
                         .deferFinalRetainedSection = deferFinalRetainedSection });
             m_diagnostics.retainedSourceHighWater = std::max(
                 m_diagnostics.retainedSourceHighWater, m_continuous.size());
@@ -218,31 +227,58 @@ namespace ngc {
             return prepared;
         }
 
-        bool prepareThroughLongAnchor(const PreparedCommandId nextAnchor) {
-            auto prepared = prepareWindow(true);
-            if(!prepared) return failPreparation(prepared.error());
+        std::size_t selectShortAnchor() const {
+            // Prefer a straight neighborhood so the fixed endpoint derivatives
+            // impose little additional curvature on the two reconstructions.
+            const auto direction = [&](const std::size_t index) {
+                const auto &command = m_continuous[index].command;
+                const auto delta = *motionEnd(command) - *motionStart(command);
+                const auto length = delta.length();
+                return length > 0.0 ? position_t{delta.x / length, delta.y / length, delta.z / length,
+                    delta.a / length, delta.b / length, delta.c / length} : position_t{};
+            };
+            auto best = reconstructionWindow - overlapCandidates;
+            auto bestTurn = std::numeric_limits<double>::infinity();
+            for (auto i = best; i + 1 < reconstructionWindow; ++i) {
+                const auto tangent = direction(i);
+                const auto turn = (direction(i - 1) - tangent).length() + (direction(i + 1) - tangent).length();
+                if (turn < bestTurn) {
+                    best = i;
+                    bestTurn = turn;
+                }
+            }
 
-            if(prepared->pieces.empty())
+            return best;
+        }
+
+        bool prepareThroughAnchor(const std::size_t anchor, const bool boundedCut) {
+            auto prepared = prepareWindow(true, anchor + 1);
+            if (!prepared) {
+                return failPreparation(prepared.error());
+            }
+
+            if (prepared->pieces.empty()) {
                 throw std::runtime_error("incremental geometry window produced no finalized pieces");
+            }
             const auto outgoing = prepared->pieces.size() - 1;
-            if(prepared->pieces.back().kind != PreparedPieceKind::JunctionBlend
-               && prepared->pieces.back().kind != PreparedPieceKind::ClusterSpline)
+            if (prepared->pieces.back().kind != PreparedPieceKind::JunctionBlend
+                && prepared->pieces.back().kind != PreparedPieceKind::ClusterSpline) {
                 throw std::runtime_error("incremental geometry window has no outgoing replacement before its anchor");
+            }
 
-            for(std::size_t index = 0; index < outgoing; ++index)
+            for (std::size_t index = 0; index < outgoing; ++index) {
                 appendPending(std::move(prepared->pieces[index]));
-
-            if(m_pendingDuration >= m_policy.publishNominalDuration && !publishPending())
+            }
+            if (m_pendingDuration >= m_policy.publishNominalDuration && !publishPending()) {
                 return false;
+            }
             appendPending(std::move(prepared->pieces[outgoing]));
 
-            const auto retainedAnchor = std::ranges::find(m_continuous,
-                nextAnchor, &PreparedCommandRecord::id);
-            if(retainedAnchor == m_continuous.end())
-                throw std::runtime_error("incremental geometry source window lost its next anchor command");
-            m_continuous.erase(m_continuous.begin(), retainedAnchor);
-            m_haveLongAnchor = true;
-            m_processedLongAnchor = true;
+            m_continuous.erase(m_continuous.begin(), m_continuous.begin() + anchor);
+            if (boundedCut && !publishPending()) {
+                return false;
+            }
+            m_incomingReplacement = true;
             pruneCommandRecords();
             return true;
         }
@@ -257,8 +293,7 @@ namespace ngc {
                 m_continuous.clear();
                 m_commandRecords.clear();
                 m_activatedCommands.clear();
-                m_haveLongAnchor = false;
-                m_processedLongAnchor = false;
+                m_incomingReplacement = false;
                 m_unpreparedExactStopDuration = 0.0;
             }
             if(m_chain == 0) return true;
@@ -384,14 +419,15 @@ namespace ngc {
                     m_continuousPresentation = record.presentation;
                 }
                 m_commandRecords.insert_or_assign(record.id, record);
-                const auto commandId = record.id;
                 const auto longSource = isLongSource(record);
                 m_continuous.push_back(std::move(record));
                 m_diagnostics.retainedSourceHighWater = std::max(
                     m_diagnostics.retainedSourceHighWater, m_continuous.size());
-                if(longSource) {
-                    if(!m_haveLongAnchor) m_haveLongAnchor = true;
-                    else if(!prepareThroughLongAnchor(commandId)) return false;
+                if (longSource && m_continuous.size() > 1) {
+                    return prepareThroughAnchor(m_continuous.size() - 1, false);
+                }
+                if (m_continuous.size() == reconstructionWindow) {
+                    return prepareThroughAnchor(selectShortAnchor(), true);
                 }
                 return true;
             }

@@ -197,3 +197,150 @@ gain for each mode over its own successful regions. Free coupled solved
 469 of 496 and selected 286 disjoint candidates saving 0.940587 s relative
 to Spatial. Do not add those savings to the matched or blend-only totals.
 The candidates still require production compilation and verification.
+
+## Rosette short-entity streaming benchmark
+
+On December 14, 2026, a Windows Clang Release build with bounded short-entity
+reconstruction, PathTempo `55547dd` and Ruckig `1be60cc` completed the
+1,200,000 relief moves in the local simulation fixture `Rosette-1200k.nc`.
+The original file SHA-256 is
+`d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464`.
+
+For reproduction, copy the repository's machine.toml, tool_table.txt and
+autoload directory into an isolated Simulation directory. In a copy of the
+absolute metric input insert `G64 P0.127` after `G21 G17 G90 G94` for a
+0.005-inch tolerance. Translate explicit Y words by +75 mm and Z words by
+-10 mm to fit the configured travel, keeping the initial machine position
+at zero. Leave the plunge at F300 and the relief at F3600 mm/min. Use
+100% feed, five seconds of rolling lookahead and the default machine limits.
+Run the following from that directory with the Release executable on PATH.
+
+```text
+ngc_simulation_diagnostic run.nc 86400 50 --smoother=velocity-targeted --mode=spatial
+```
+
+Each row is a single simulation. Prefixes keep the plunge and the indicated
+number of relief moves, then retract to Z-5 mm and end with M30. Planned
+time includes the three rapids. Geometry and planner columns are elapsed
+processing times. Window columns measure continuous planning calls.
+
+| Relief moves | Planned (s) | Geometry (s) | Planner (s) | Average window (ms) | Worst window (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 10.229277 | 0.047 | 0.018 | 9.080 | 17.555 |
+| 10,000 | 77.598923 | 0.414 | 0.148 | 49.207 | 76.695 |
+| 100,000 | 583.824635 | 4.339 | 1.447 | 57.863 | 79.733 |
+| 1,200,000 | 4720.528251 | 33.071 | 13.750 | 59.524 | 83.918 |
+
+For the full file, G64 motion including the plunge accounted for approximately
+4718.602534 s. A separate exact-stop simulation of the three rapid distances
+(5 mm Z, 75 mm Y and 8.4198 mm Z) measured 1.925717 s. Fixed commands
+added zero time. Planned time excludes processing and diagnostic overhead.
+Spatial accepted all 231 published windows, with 2,257 iterations and 3,255
+repairs. All 230 rolling candidates passed both probes. The best window
+took 0.442 ms. End-to-end wall time was 1083.19 s including interpretation,
+presentation, accelerated playback and diagnostic output. The observed
+process working set reached 5.23 GiB. Only the reconstruction window is
+bounded by the source count. The interpreter and presentation history still
+retain program-sized data. Other builds and tests ran during part of this
+measurement, so these times are descriptive and do not establish a bound.
+
+## Rolling Spatial window benchmarks
+
+The December 14, 2026 runs used the Windows Clang Release working tree
+based on NGC `9cf9034` **with the local short-entity streaming changes**.
+Checking out that commit alone will omit the changes. The [Rosette setup](#rosette-short-entity-streaming-benchmark)
+above gives the dependency pins and diagnostic command. Use the same
+isolated Simulation setup, rolling Spatial, velocity-targeted smoothing,
+five-second lookahead, 0.005-inch tolerance and no CSV export throughout.
+The positional argument `50` accelerates simulation playback. All feeds
+were programmed directly at 100% override.
+
+Planning and geometry figures are elapsed processing times. The window
+timer covers the successful continuous planning call, including candidate
+search, suffix proofs, compilation and finalization. Total planner time
+also includes other planning work, including unsuccessful searches that
+return without publishing. Geometry preparation is timed separately.
+Planned program seconds exclude planning, triggered probes, operator waits
+and physical spindle delays.
+
+### Adaptive programs
+
+Run three repetitions of each input, substituting its filename for
+`run.nc`. Both unmodified files encountered simulated Z travel limits.
+Use offline copies and preserve the original inch feeds and `G64 P0.005`.
+
+- **Adaptive** uses `adaptive.ngc` with `G10 L2 P1 Z-5` after N15 and
+  `G49` before N8265. Its programmed feeds are 20 and 80 in/min.
+- **Pockets** uses `adaptive_pockets.ngc` with `G49` before N25880.
+  Its programmed feeds are 40, 72 and 80 in/min.
+- **Shortened pockets** starts from the original `adaptive_pockets.ngc`
+  and removes N25870 and N25880 only, preserving M5 and M30. This matches
+  the [historical input](#shortened-adaptive-pockets-results).
+
+| Input | Windows/run | Median planner (ms) | Mean window (ms) | Max window (ms) | Median geometry (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Adaptive | 26 | 396.214 | 15.124 | 21.160 | 333.532 |
+| Pockets | 21 | 400.781 | 18.842 | 26.495 | 938.857 |
+| Shortened pockets | 21 | 399.086 | 18.953 | 25.168 | 938.440 |
+
+All nine simulations completed. Spatial accepted every published window.
+Means use all windows across repeats, including terminal windows. Maxima
+are the slowest observed across all repeats. The [earlier 100% run](spatial_planner_integration.md#directional-speed-headroom-in-spatial)
+on shortened pockets reported 462 ms median and 52.8 ms maximum. Different
+builds and run conditions prevent attribution to a single change.
+
+### Rosette feed comparison
+
+Use the first 30,000 relief moves from the translated Rosette copy.
+Keep the initial rapids and F300 plunge, then append `G0 Z-5` and `M30`
+after relief move 30,000. Change only the relief F word. Run in the order
+3600, 1828.8, 1828.8, 3600 mm/min. This tests programmed feed selection
+before planning. No live override occurred.
+
+| Relief feed | Windows/run | Timing pieces/window | Mean planner (ms) | Mean window (ms) | Max window (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 3600 mm/min (141.73 in/min) | 8 | 988.25 | 406.853 | 50.828 | 76.315 |
+| 1828.8 mm/min (72 in/min) | 16 | 494.13 | 423.809 | 26.473 | 40.294 |
+
+Each run published 7,906 timing pieces. Lowering feed nearly halved
+window cost while total planning time rose about 4%. Average planning
+cost per timing piece was about 51 and 54 microseconds respectively.
+The higher feed saved no motion time on this prefix. Feed can also affect
+velocity-targeted fitting and rolling boundaries, so equal piece counts
+alone do not prove identical prepared curves or a universal cost law.
+
+| Input | G64 (s) | Rapids and fixed commands combined (s) | Total planned (s) |
+| --- | ---: | ---: | ---: |
+| Adaptive | 193.555 | 14.495 | 208.050160 |
+| Pockets | 160.411 | 13.734 | 174.144633 |
+| Shortened pockets | 159.474 | 12.990 | 172.463981 |
+| Rosette 30k at 3600 mm/min | 213.480 | 1.929 | 215.408704 |
+| Rosette 30k at 1828.8 mm/min | 213.222 | 1.929 | 215.151005 |
+
+G64 seconds sum the verified durations in the published `PLAN` lines.
+The remaining planned time combines rapids and fixed commands, which
+these logs did not time individually. Rosette has no fixed command holds.
+
+### Work per published window
+
+These means use the first full adaptive runs and the single **full**
+Rosette run. The logged plan count matched the published count in each.
+Timing pieces are planner inputs after spline knot subdivision. Execution
+markers track command activation.
+
+| Input | Timing pieces | Execution markers | Correction passes | Planned G64 seconds |
+| --- | ---: | ---: | ---: | ---: |
+| Adaptive | 185.85 | 63.12 | 6.35 | 7.44 |
+| Pockets | 369.57 | 245.90 | 6.67 | 7.64 |
+| Rosette 1.2M | 924.88 | 5194.81 | 8.33 | 20.43 |
+
+The full Rosette run averaged 59.524 ms and peaked at 83.918 ms.
+For similar source density, path distance can help predict work. Across
+programs, measure timing pieces, markers and correction passes directly.
+The [next experiment](spatial_planner_integration.md#window-latency-and-feed-override)
+compares window selection policies at unchanged programmed feeds.
+
+Local artifacts, if still present, are in `build/adaptive-spatial-check/`
+(`adaptiveFull-*`, `pocketsFull-*`, `pocketsShort-*`) and
+`build/rosette-spatial-005/` (`prefix1200000.log` and `compare0.log`
+through `compare3.log`). The original Rosette input is untracked.
