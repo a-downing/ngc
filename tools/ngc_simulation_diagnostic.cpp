@@ -852,12 +852,13 @@ int main(const int argc, char **argv) {
         finalSnapshot.trajectoryPlanning.maximumContinuousHorizonSeconds,
         geometrySeconds+plannerSeconds,finalSnapshot.servoTicks,finalSnapshot.error);
     std::println("rolling candidates={} suffix_failures={} prefix_failures={} "
-        "max_suffix_pieces={} rolling_search={:.6f}s automatic_resumes={}",
+        "max_suffix_pieces={} rolling_search={:.6f}s automatic_resumes={} prefix_cache_hits={}",
         finalSnapshot.trajectoryPlanning.rollingBoundaryCandidates,
         finalSnapshot.trajectoryPlanning.rollingSuffixProbeFailures,
         finalSnapshot.trajectoryPlanning.rollingPrefixProbeFailures,
         finalSnapshot.trajectoryPlanning.maximumRollingSuffixProbePieces,
-        finalSnapshot.trajectoryPlanning.rollingSearchSeconds, automaticResumes);
+        finalSnapshot.trajectoryPlanning.rollingSearchSeconds, automaticResumes,
+        finalSnapshot.trajectoryPlanning.rollingPrefixCacheHits);
     if (quinticFailureExporter) {
         std::println("quintic_failure_export {}", quinticFailureExporter->summary());
     }

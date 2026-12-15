@@ -108,6 +108,7 @@ namespace ngc {
         double maximumContinuousHorizonSeconds = 0.0;
         double totalContinuousHorizonSeconds = 0.0;
         std::uint64_t rollingBoundaryCandidates = 0;
+        std::uint64_t rollingPrefixCacheHits = 0;
         std::uint64_t rollingSuffixProbeFailures = 0;
         std::uint64_t rollingPrefixProbeFailures = 0;
         std::size_t maximumRollingSuffixProbePieces = 0;
@@ -140,6 +141,18 @@ namespace ngc {
         std::string m_lastContinuousCorrectionHistory;
         std::string m_lastPreparedEnqueueError;
         std::string m_lastRollingFailure;
+
+        // Within one append-only window the cut fixes the immutable prefix and
+        // unit PVA. Exact speed completes the boundary, even at repeated XYZ.
+        struct FailedPrefix {
+            std::size_t piece;
+            double distance;
+            double velocity;
+
+            bool operator==(const FailedPrefix &) const = default;
+        };
+        std::vector<FailedPrefix> m_failedPrefixes;
+
         std::chrono::steady_clock::time_point m_planningActivityStarted{};
         std::function<void(const ContinuousTrajectoryPlan &,
             std::span<const TrajectoryPlannerInput>)> m_continuousDiagnosticCallback;
@@ -311,10 +324,32 @@ namespace ngc {
         }
 
         struct PreparedRollingSplit {
-            PreparedContinuousGeometry prefix;
-            PreparedContinuousGeometry suffix;
+            const PreparedContinuousGeometry &source;
+            std::size_t index;
+            PreparedPathPiece left;
+            PreparedPathPiece right;
             MotionState unitBoundary{};
             double velocityLimit = 0.0;
+
+            // Construct only the side being proved. Rejected cuts need not
+            // copy the entire growing window or collect its command records.
+            PreparedContinuousGeometry prefix() const {
+                std::vector<PreparedPathPiece> pieces;
+                pieces.reserve(index + 1);
+                pieces.insert(pieces.end(), source.pieces.begin(), source.pieces.begin() + index);
+                pieces.push_back(left);
+
+                return geometryForPieces(source, std::move(pieces));
+            }
+
+            PreparedContinuousGeometry suffix() const {
+                std::vector<PreparedPathPiece> pieces;
+                pieces.reserve(source.pieces.size() - index);
+                pieces.push_back(right);
+                pieces.insert(pieces.end(), source.pieces.begin() + index + 1, source.pieces.end());
+
+                return geometryForPieces(source, std::move(pieces));
+            }
         };
 
         std::optional<PreparedRollingSplit> splitPreparedGeometry(
@@ -401,18 +436,6 @@ namespace ngc {
                 }
             }
 
-            std::vector<PreparedPathPiece> prefixPieces;
-            prefixPieces.reserve(pieceIndex+1);
-            prefixPieces.insert(prefixPieces.end(),source.pieces.begin(),
-                source.pieces.begin()+static_cast<std::ptrdiff_t>(pieceIndex));
-            prefixPieces.push_back(std::move(prefixPiece));
-            std::vector<PreparedPathPiece> suffixPieces;
-            suffixPieces.reserve(source.pieces.size()-pieceIndex);
-            suffixPieces.push_back(std::move(suffixPiece));
-            suffixPieces.insert(suffixPieces.end(),
-                source.pieces.begin()+static_cast<std::ptrdiff_t>(pieceIndex+1),
-                source.pieces.end());
-
             const auto boundary=preparedBoundary(piece,localDistance);
             for(const auto component:AXIS_COMPONENTS) {
                 const auto tangent=std::abs(boundary.tangent.*component);
@@ -421,8 +444,10 @@ namespace ngc {
             }
             if(!std::isfinite(velocityLimit)||velocityLimit<=0.0) return std::nullopt;
             return PreparedRollingSplit{
-                .prefix=geometryForPieces(source,std::move(prefixPieces)),
-                .suffix=geometryForPieces(source,std::move(suffixPieces)),
+                .source = source,
+                .index = pieceIndex,
+                .left = std::move(prefixPiece),
+                .right = std::move(suffixPiece),
                 .unitBoundary={boundary.position,boundary.tangent,boundary.curvature},
                 .velocityLimit=velocityLimit,
             };
@@ -478,8 +503,9 @@ namespace ngc {
                    &&precedingDuration+duration>target) {
                     const auto localDistance=(target-precedingDuration)
                         *piece.programmedFeed;
-                    if(auto split=splitPreparedGeometry(source,index,localDistance))
-                        return std::move(split->prefix);
+                    if (auto split = splitPreparedGeometry(source, index, localDistance)) {
+                        return split->prefix();
+                    }
                 } else if(piece.kind==PreparedPieceKind::ClusterSpline) {
                     auto intervalDuration=0.0;
                     for(std::size_t interval=0;
@@ -488,9 +514,9 @@ namespace ngc {
                         if(knot.programmedFeed<=0.0) break;
                         intervalDuration+=preparedPredictedDuration(knot);
                         if(precedingDuration+intervalDuration<target) continue;
-                        if(auto split=splitPreparedGeometry(source,index,
-                                knot.curveTo-piece.curveFrom))
-                            return std::move(split->prefix);
+                        if (auto split = splitPreparedGeometry(source, index, knot.curveTo - piece.curveFrom)) {
+                            return split->prefix();
+                        }
                         break;
                     }
                 }
@@ -778,6 +804,7 @@ namespace ngc {
             m_windowTimingPieces = 0;
             m_preparedChain.reset();
             m_preparedChainEnded=false;
+            m_failedPrefixes.clear();
             m_compiler.reset(epoch, position);
             m_continuousBoundary={position,{},{}};
             m_lastRollingVelocityFraction.reset();
@@ -794,6 +821,7 @@ namespace ngc {
                 return false;
             }
 
+            m_failedPrefixes.clear();
             m_compiler.reconcileHeldPosition(position);
             m_continuousBoundary = {position, {}, {}};
 
@@ -802,10 +830,12 @@ namespace ngc {
 
         void clearDiagnostics() { m_diagnostics = {}; }
         void setLimits(const TrajectoryLimits &limits) {
+            m_failedPrefixes.clear();
             m_compiler.setLimits(limits);
             m_lastRollingVelocityFraction.reset();
         }
         void setContinuousPlanningEffort(const ContinuousPlanningEffort &effort) {
+            m_failedPrefixes.clear();
             m_compiler.setContinuousPlanningEffort(effort);
         }
         void setContinuousDiagnosticCallback(std::function<void(
@@ -1020,6 +1050,7 @@ namespace ngc {
             // position. Keep the independently retained rolling PVA boundary at
             // that same held endpoint so a later G64 window does not inherit a
             // stale probe/rebase position.
+            m_failedPrefixes.clear();
             m_continuousBoundary={m_compiler.plannedPosition(),{}, {}};
             const auto planningSeconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
@@ -1180,9 +1211,13 @@ namespace ngc {
                     "selecting prepared G64 boundary: commands={} pieces={} nominal={:.3f}s terminal={}",
                     m_preparedWindow->commands.size(),m_preparedWindow->pieces.size(),
                     m_preparedWindow->diagnostics.nominalDuration,allowTerminalStop));
+                // Keep at most one search worth of failures (eight cuts,
+                // six speeds each). Only prefix failures survive an append.
+                const auto previousFailures = std::exchange(m_failedPrefixes, {});
                 struct Candidate {
                     std::size_t piece = 0;
                     double distance = 0.0;
+                    std::size_t prefixPieces = 0;
                 };
                 std::vector<Candidate> candidates;
                 constexpr auto MAXIMUM_ROLLING_CANDIDATES = std::size_t{8};
@@ -1210,7 +1245,7 @@ namespace ngc {
                         if (candidates.size() == MAXIMUM_ROLLING_CANDIDATES) {
                             candidates.erase(candidates.begin() + MAXIMUM_ROLLING_CANDIDATES / 2);
                         }
-                        candidates.push_back({index, distance});
+                        candidates.push_back({index, distance, count});
                     };
 
                     if (piece.kind == PreparedPieceKind::RetainedLineSection && piece.curve->geometricallyLinear) {
@@ -1229,27 +1264,36 @@ namespace ngc {
                     preceding += piece.timingPieceCount();
                 }
 
-                for(const auto &candidate:candidates) {
-                    auto split=splitPreparedGeometry(
-                        *m_preparedWindow,candidate.piece,candidate.distance);
-                    if(!split) continue;
-                    const auto target = initialProofDuration(split->velocityLimit);
-                    const auto suffixProof = suffixStopFeasibilityPrefix(split->suffix, target);
+                for (const auto &candidate : candidates) {
+                    const auto split = splitPreparedGeometry(*m_preparedWindow, candidate.piece, candidate.distance);
+                    if (!split) {
+                        continue;
+                    }
+
+                    std::optional<PreparedContinuousGeometry> prefix;
+                    std::optional<PreparedContinuousGeometry> suffix;
                     std::optional<PreparedContinuousGeometry> longerProof;
+                    bool prefixFirst = false;
                     auto initialVelocityFraction = m_lastRollingVelocityFraction
                         ? std::min(1.0, 2.0 * *m_lastRollingVelocityFraction) : 1.0;
                     // With very short line windows, estimate the distance needed
                     // to reach the cut speed and stop afterwards. This only seeds
                     // the search. Every cut still needs both compilation proofs.
-                    if (m_preparedWindow->pieces[candidate.piece].kind == PreparedPieceKind::RetainedLineSection
+                    const auto &pieces = m_preparedWindow->pieces;
+                    const auto cut = pieces.begin() + candidate.piece;
+                    const auto suffixDuration = [&] {
+                        return std::accumulate(cut + 1, pieces.end(), preparedNominalDuration(split->right),
+                            [](double time, const auto &piece) { return time + preparedNominalDuration(piece); });
+                    };
+                    if (cut->kind == PreparedPieceKind::RetainedLineSection
                         && m_compiler.continuousPlanningEffort().boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Spatial
-                        && split->suffix.diagnostics.nominalDuration < target) {
-                        const auto length = [](const PreparedContinuousGeometry &geometry) {
-                            return std::accumulate(geometry.pieces.begin(), geometry.pieces.end(), 0.0,
-                                [](const double total, const auto &piece) { return total + piece.length(); });
-                        };
-                        const auto prefixLength = length(split->prefix);
-                        const auto suffixLength = length(split->suffix);
+                        && suffixDuration() < initialProofDuration(split->velocityLimit)) {
+                        // A short nominal horizon can contain thousands of timing
+                        // pieces. Try the smaller side first, including late cuts.
+                        prefixFirst = candidate.prefixPieces < m_windowTimingPieces + 1 - candidate.prefixPieces;
+                        const auto addLength = [](double length, const auto &piece) { return length + piece.length(); };
+                        const auto prefixLength = std::accumulate(pieces.begin(), cut, 0.0, addLength) + split->left.length();
+                        const auto suffixLength = std::accumulate(cut + 1, pieces.end(), split->right.length(), addLength);
                         const auto entry = m_continuousBoundary.velocity.length();
 
                         while (initialVelocityFraction >= 0.02) {
@@ -1262,65 +1306,97 @@ namespace ngc {
                             initialVelocityFraction *= 0.5;
                         }
                     }
-                    for(unsigned attempt=0;attempt<6;++attempt) {
-                        const auto velocityFraction=initialVelocityFraction*std::pow(0.5,attempt);
-                        const auto velocity=split->velocityLimit*velocityFraction;
-                        if(velocity<split->velocityLimit*0.01) break;
-                        ++m_diagnostics.rollingBoundaryCandidates;
-                        MotionState boundary{
-                            split->unitBoundary.position,
-                            scalePosition(split->unitBoundary.velocity,velocity),
-                            scalePosition(split->unitBoundary.acceleration,velocity*velocity),
-                        };
-                        setPlanningActivity(std::format(
-                            "proving prepared G64 suffix: candidate_piece={} attempt={} "
-                            "commands={} pieces={} nominal={:.3f}s retained_nominal={:.3f}s",
-                            candidate.piece,attempt,suffixProof.commands.size(),
-                            suffixProof.pieces.size(),suffixProof.diagnostics.nominalDuration,
-                            split->suffix.diagnostics.nominalDuration));
-                        if (!proveSuffixStop(suffixProof, boundary, blendScale)) {
-                            // Try the original horizon before reducing the cut speed.
-                            const auto horizon = m_compiler.limits().lookaheadDuration;
-                            if (target >= horizon || suffixProof.diagnostics.nominalDuration
-                                    >= split->suffix.diagnostics.nominalDuration) {
-                                continue;
-                            }
-                            if (!longerProof) {
-                                longerProof = suffixStopFeasibilityPrefix(split->suffix, horizon);
-                            }
-                            if (!proveSuffixStop(*longerProof, boundary, blendScale)) {
-                                continue;
-                            }
+
+                    for (unsigned attempt = 0; attempt < 6; ++attempt) {
+                        const auto velocityFraction = initialVelocityFraction * std::pow(0.5, attempt);
+                        const auto velocity = split->velocityLimit * velocityFraction;
+                        if (velocity < split->velocityLimit * 0.01) {
+                            break;
                         }
-                        auto prefixPlanner=m_compiler;
-                        setPlanningActivity(std::format(
-                            "compiling prepared G64 prefix: candidate_piece={} attempt={} "
-                            "commands={} pieces={} nominal={:.3f}s",
-                            candidate.piece,attempt,split->prefix.commands.size(),
-                            split->prefix.pieces.size(),
-                            split->prefix.diagnostics.nominalDuration));
-                        auto prefix=prefixPlanner.compileContinuous(
-                            split->prefix,blendScale,m_continuousBoundary,boundary);
-                        m_diagnostics.timeLaw+=prefixPlanner.lastTimeLawDiagnostics();
-                        m_diagnostics.rollingPrefixProbeTimeLaw+=
-                            prefixPlanner.lastTimeLawDiagnostics();
-                        if(!prefix) {
-                            ++m_diagnostics.rollingPrefixProbeFailures;
-                            m_diagnostics.failedRollingProbes += prefixPlanner.lastTimeLawDiagnostics().compilation;
-                            m_lastRollingFailure = "prefix: " + prefix.error();
+
+                        ++m_diagnostics.rollingBoundaryCandidates;
+                        const FailedPrefix key{candidate.piece, candidate.distance, velocity};
+                        if (std::ranges::find(previousFailures, key) != previousFailures.end()) {
+                            ++m_diagnostics.rollingPrefixCacheHits;
+                            m_failedPrefixes.push_back(key);
                             continue;
                         }
 
-                        auto inputs=preparedInputs(split->prefix);
-                        m_compiler=std::move(prefixPlanner);
-                        m_continuousBoundary=boundary;
-                        m_lastRollingVelocityFraction=velocityFraction;
-                        m_preparedWindow=std::move(split->suffix);
+                        const MotionState boundary{
+                            split->unitBoundary.position,
+                            scalePosition(split->unitBoundary.velocity, velocity),
+                            scalePosition(split->unitBoundary.acceleration, velocity * velocity),
+                        };
+                        auto prefixPlanner = m_compiler;
+                        std::unique_ptr<ContinuousTrajectoryPlan> plan;
+                        const auto compilePrefix = [&] {
+                            if (!prefix) {
+                                prefix = split->prefix();
+                            }
+                            setPlanningActivity(std::format(
+                                "compiling prepared G64 prefix: candidate_piece={} attempt={} commands={} pieces={} nominal={:.3f}s",
+                                candidate.piece, attempt, prefix->commands.size(), prefix->pieces.size(), prefix->diagnostics.nominalDuration));
+                            auto result = prefixPlanner.compileContinuous(*prefix, blendScale, m_continuousBoundary, boundary);
+                            const auto &stats = prefixPlanner.lastTimeLawDiagnostics();
+                            m_diagnostics.timeLaw += stats;
+                            m_diagnostics.rollingPrefixProbeTimeLaw += stats;
+                            if (!result) {
+                                ++m_diagnostics.rollingPrefixProbeFailures;
+                                m_diagnostics.failedRollingProbes += stats.compilation;
+                                m_lastRollingFailure = "prefix: " + result.error();
+                                m_failedPrefixes.push_back(key);
+
+                                return false;
+                            }
+                            plan = std::move(*result);
+
+                            return true;
+                        };
+                        const auto proveStop = [&] {
+                            if (!suffix) {
+                                suffix = split->suffix();
+                            }
+                            const auto target = initialProofDuration(velocity);
+                            const auto proof = suffixStopFeasibilityPrefix(*suffix, target);
+                            setPlanningActivity(std::format(
+                                "proving prepared G64 suffix: candidate_piece={} attempt={} commands={} pieces={} nominal={:.3f}s retained_nominal={:.3f}s",
+                                candidate.piece, attempt, proof.commands.size(), proof.pieces.size(),
+                                proof.diagnostics.nominalDuration, suffix->diagnostics.nominalDuration));
+                            if (proveSuffixStop(proof, boundary, blendScale)) {
+                                return true;
+                            }
+
+                            // Retry the original horizon before reducing the cut speed.
+                            const auto horizon = m_compiler.limits().lookaheadDuration;
+                            if (target >= horizon || proof.diagnostics.nominalDuration >= suffix->diagnostics.nominalDuration) {
+                                return false;
+                            }
+                            if (!longerProof) {
+                                longerProof = suffixStopFeasibilityPrefix(*suffix, horizon);
+                            }
+
+                            return proveSuffixStop(*longerProof, boundary, blendScale);
+                        };
+
+                        const bool feasible = prefixFirst ? compilePrefix() && proveStop() : proveStop() && compilePrefix();
+                        if (!feasible) {
+                            continue;
+                        }
+
+                        m_failedPrefixes.clear();
+                        auto inputs = preparedInputs(*prefix);
+                        m_compiler = std::move(prefixPlanner);
+                        m_continuousBoundary = boundary;
+                        m_lastRollingVelocityFraction = velocityFraction;
+                        m_preparedWindow = std::move(suffix);
                         m_windowTimingPieces = preparedTimingPieceCount(*m_preparedWindow);
                         m_lastRollingFailure.clear();
                         retainPreparedInputs(*m_preparedWindow);
-                        auto finalized=finalize(std::move(*prefix),std::move(inputs));
-                        if(finalized) m_planningActivity.clear();
+                        auto finalized = finalize(std::move(plan), std::move(inputs));
+                        if (finalized) {
+                            m_planningActivity.clear();
+                        }
+
                         return finalized;
                     }
                 }
@@ -1346,6 +1422,7 @@ namespace ngc {
                     "fatal prepared continuous-motion compilation failure: {}; cause: {}",
                     context,continuous.error()));
                 m_window.clear();
+                m_failedPrefixes.clear();
                 m_preparedWindow.reset();
                 m_windowTimingPieces = 0;
                 m_preparedChain.reset();

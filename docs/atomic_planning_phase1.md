@@ -2,7 +2,7 @@
 
 [Accepted design](atomic_planning_windows.md) ? [Measurements](atomic_planning_phase1.csv) ? [Protocol and test budgets](atomic_planning_protocol.md)
 
-This report characterizes NGC 27ab648. No slot, restart, branch protocol or new planning behavior is implemented. The legacy executor still requires individual continuations. Review the measurements before starting Phase 2.
+The [Phase 1.5 search results](rolling_proof_search.md) cover the subsequent planner optimization. This report characterizes NGC 27ab648. No slot, restart, branch protocol or new planning behavior is implemented. The legacy executor still requires individual continuations. Review the measurements before starting Phase 2.
 
 ## Findings
 

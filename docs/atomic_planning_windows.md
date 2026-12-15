@@ -1,6 +1,7 @@
 # Atomic planning windows and on-path stops on planner starvation
 
-**Status — architecture accepted.** See the [Phase 1 findings](atomic_planning_phase1.md).
+**Status — architecture accepted.** See the [Phase 1 findings](atomic_planning_phase1.md)
+and [rolling proof search experiments](rolling_proof_search.md).
 The [protocol specification](atomic_planning_protocol.md) and budgets are provisional.
 Production still executes individual chunks. Phase 2 requires separate authorization.
 

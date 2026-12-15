@@ -58,25 +58,25 @@
                  auto representativeCommand=inputs.front().command;
                  auto representativeMetadata=inputs.front().metadata;
                  std::vector<ExecutionItem> items;
-@@ -1278,6 +1303,10 @@
-                             candidate.piece,attempt,suffixProof.commands.size(),
-                             suffixProof.pieces.size(),suffixProof.diagnostics.nominalDuration,
-                             split->suffix.diagnostics.nominalDuration));
+@@ -1305,6 +1330,10 @@
+                         }
+
+                         ++m_diagnostics.rollingBoundaryCandidates;
 +                        std::fprintf(stderr, "TRACE cut %zu %u %.9g %zu %zu %zu\n", candidate.piece, attempt,
 +                            velocityFraction, m_windowTimingPieces, m_preparedWindow->commands.size(),
 +                            m_preparedWindow->commands.capacity() * sizeof(PreparedCommandRecord)
 +                                + m_preparedWindow->pieces.capacity() * sizeof(PreparedPathPiece));
-                         if (!proveSuffixStop(suffixProof, boundary, blendScale)) {
-                             // Try the original horizon before reducing the cut speed.
-                             const auto horizon = m_compiler.limits().lookaheadDuration;
-@@ -1311,6 +1340,7 @@
-                             continue;
+                         const FailedPrefix key{candidate.piece, candidate.distance, velocity};
+                         if (std::ranges::find(previousFailures, key) != previousFailures.end()) {
+                             ++m_diagnostics.rollingPrefixCacheHits;
+@@ -1374,6 +1403,7 @@
                          }
 
+                         m_failedPrefixes.clear();
 +                        std::fprintf(stderr, "TRACE moving\n");
-                         auto inputs=preparedInputs(split->prefix);
-                         m_compiler=std::move(prefixPlanner);
-                         m_continuousBoundary=boundary;
+                         auto inputs = preparedInputs(*prefix);
+                         m_compiler = std::move(prefixPlanner);
+                         m_continuousBoundary = boundary;
 --- a/src/include/machine/SpscChannel.h
 +++ b/src/include/machine/SpscChannel.h
 @@ -41,6 +41,10 @@

@@ -8387,6 +8387,126 @@ G1 F60 X2
                 "continuous timing must reject missing producer samples without a fallback");
     }
 
+    void testRollingPrefixFailureReuse() {
+        ngc::TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        const ngc::ContinuousPlanningEffort effort{.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial};
+        ngc::TrajectoryPlanner planner(limits);
+        planner.setContinuousPlanningEffort(effort);
+        planner.reset(1, {});
+
+        // A tessellated gentle curve with many tiny junction blends. Neither
+        // end of the search has a feasible moving cut at the attempted speeds.
+        std::vector<ngc::PreparedCommandRecord> commands;
+        ngc::position_t from{};
+        for (std::size_t i = 1; i <= 225; ++i) {
+            const auto t = i * 0.0001;
+            const auto roundCoordinate = [](double x) { return std::round(x * 1e12) / 1e12; };
+            const ngc::position_t to{roundCoordinate(std::sin(t)), roundCoordinate(1 - std::cos(t)), 0, 0, 0, 0};
+            ngc::PreparedCommandRecord line;
+            line.id = i;
+            line.command = ngc::MoveLine{from, to, 180.0};
+            line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.00001;
+            commands.push_back(line);
+            from = to;
+        }
+        const auto geometry = ngc::prepareContinuousGeometry(commands, 0.00001, {});
+        require(geometry.has_value(), geometry ? "" : geometry.error());
+        const auto &pieces = geometry->pieces;
+        require(pieces.size() > 385, "expected a dense prepared curve");
+        const auto middle = pieces.begin() + 385;
+        const ngc::PreparedGeometrySlice first{
+            .epoch = 1, .sequence = 1, .chain = 1, .commands = commands, .pieces = {pieces.begin(), middle},
+        };
+        const ngc::PreparedGeometrySlice second{
+            .epoch = 1, .sequence = 2, .chain = 1, .commands = commands, .pieces = {middle, pieces.end()},
+        };
+        const auto search = [&] {
+            planner.clearDiagnostics();
+            const auto result = planner.planWindow(false);
+            require(result && !*result, result ? "unexpected rolling cut" : result.error());
+
+            return planner.diagnostics();
+        };
+
+        require(planner.enqueuePrepared(first), planner.lastPreparedEnqueueError());
+        const auto initial = search();
+        require(initial.rollingPrefixProbeFailures > 0 && initial.rollingSuffixProbeFailures > 0
+                    && initial.rollingPrefixCacheHits == 0, "first search must actually test both ends");
+        require(planner.enqueuePrepared(second), planner.lastPreparedEnqueueError());
+        const auto extended = search();
+        require(extended.rollingPrefixCacheHits == initial.rollingPrefixProbeFailures
+                    && extended.rollingPrefixProbeFailures == 0 && extended.rollingSuffixProbeFailures > 0,
+                "appending must reuse failed prefixes but retry the changing suffix");
+        require(extended.maximumRollingSuffixProbePieces < 400, "early failed cuts compiled the growing suffix");
+
+        planner.setLimits(limits);
+        require(search().rollingPrefixCacheHits == 0, "limit replacement retained stale prefix failures");
+        planner.setContinuousPlanningEffort(effort);
+        require(search().rollingPrefixCacheHits == 0, "effort replacement retained stale prefix failures");
+        planner.reset(1, {});
+        require(planner.enqueuePrepared(first), planner.lastPreparedEnqueueError());
+        require(search().rollingPrefixCacheHits == 0, "reset retained failures across windows");
+        require(planner.enqueuePrepared(second), planner.lastPreparedEnqueueError());
+        require(planner.endPreparedChain(1), "dense chain end was rejected");
+        std::uint64_t fingerprint = 0;
+        planner.setContinuousDiagnosticCallback([&](const ngc::ContinuousTrajectoryPlan &plan, const auto) {
+            fingerprint = plan.materialization.quintic.shadowFingerprint;
+        });
+        const auto terminal = planner.planWindow();
+        require(terminal && *terminal, terminal ? "dense terminal plan missing" : terminal.error());
+        const auto &last = std::get<ngc::PlanChunk>((*terminal)->items.back());
+        requireNear((last.branchState.position - from).length(), 0.0, "terminal curve missed its endpoint");
+        require(last.stopTailPolicy == ngc::StopTailPolicy::StopAllowed && planner.windowSize() == 0,
+                "cached failures must still allow the terminal solve");
+
+        const auto cached = fingerprint;
+        planner.reset(1, {});
+        require(planner.enqueuePrepared(first) && planner.enqueuePrepared(second) && planner.endPreparedChain(1),
+                "fresh curve setup failed");
+        fingerprint = 0;
+        const auto fresh = planner.planWindow();
+        require(fresh && *fresh && fingerprint != 0 && cached == fingerprint,
+                "retained failures changed the selected polynomials or command activations");
+    }
+
+    void testReducedSpeedStopProofSize() {
+        ngc::TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        ngc::TrajectoryPlanner planner(limits, 2);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+        planner.reset(1, {});
+        ngc::position_t from{};
+        std::size_t id = 0;
+        for (const double x : {0.02, 0.04, 0.29, 0.54}) {
+            const ngc::position_t to{x, 0, 0, 0, 0, 0};
+            ngc::PreparedCommandRecord line;
+            line.id = ++id;
+            line.command = ngc::MoveLine{from, to, 180.0};
+            line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.00001;
+            auto geometry = ngc::prepareContinuousGeometry(std::array{line}, 0.00001, from);
+            require(geometry.has_value(), geometry ? "" : geometry.error());
+            geometry->pieces.front().id = id;
+            const ngc::PreparedGeometrySlice slice{
+                .epoch = 1, .sequence = id, .chain = 1, .commands = {line}, .pieces = geometry->pieces,
+            };
+            require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
+            from = to;
+        }
+
+        // The full-feed stopping estimate would take all three remaining
+        // pieces. The reduced speed needs only the split line and its neighbor.
+        const auto plan = planner.planWindow(false);
+        require(plan && *plan, plan ? "missing reduced-speed cut" : plan.error());
+        const auto &stats = planner.diagnostics();
+        require(stats.maximumRollingSuffixProbePieces == 2 && stats.rollingSuffixProbeFailures == 0
+                    && planner.preparedPieceCount() == 3 && planner.hasRollingContinuation(),
+                "short proof must use candidate speed and preserve the complete suffix");
+    }
+
     void testSpatialSuffixStopProof() {
         constexpr std::size_t TARGET = 2;
         const auto enqueueLines = [](ngc::TrajectoryPlanner &planner, const double feed, const bool rolling = true) {
@@ -9710,6 +9830,8 @@ int main() {
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Spatial);
         testExecutionPolynomialEvaluation();
         testSpatialSuffixStopProof();
+        testRollingPrefixFailureReuse();
+        testReducedSpeedStopProofSize();
         testCollinearJunctionBlendUsesLinearTiming();
         testShortLineMidpointCurvatureInference();
         testVerifiedCubicArcSpanCounts();
