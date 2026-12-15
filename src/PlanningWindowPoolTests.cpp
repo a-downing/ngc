@@ -1,4 +1,5 @@
 #include "machine/PlanningWindowPool.h"
+#include "machine/WindowPlanningCoordinator.h"
 #include "machine/SimulationExecutor.h"
 #include "machine/InProcessSimulationRuntime.h"
 #include "machine/ProductionExecutorCore.h"
@@ -23,6 +24,238 @@ namespace {
         }
     }
 
+    void physicalIdentifiers() {
+        constexpr auto last = std::numeric_limits<std::uint64_t>::max();
+        const PhysicalIds ids{7, last - 1, last - 3, last - 2};
+        check(ids.fits(1, 3, 2), "final representable allocation");
+        check(!ids.fits(2, 3, 2) && !ids.fits(1, 4, 2) && !ids.fits(1, 3, 3), "reject wrapping allocations");
+
+        TrajectoryCompiler compiler;
+        compiler.reset(7);
+        const auto first = compiler.compile(SpindleStop{}).value();
+        const auto abandoned = compiler.compile(MoveLine{{}, {1, 0, 0, 0, 0, 0}, 60}).value();
+        const auto next = compiler.nextRouteIds();
+        compiler.selectBoundary(first.branchState.position, first.branch);
+        const auto selected = compiler.compile(SpindleStop{}).value();
+        check(selected.epoch == 7 && selected.predecessorBranch == first.branch && selected.branch == selected.id
+            && selected.id == next.chunk && selected.id > abandoned.id, "selection restores branch without recycling chunks");
+        check(selected.normalMotion[0].id == next.span && next.span > abandoned.stopTail[0].id
+            && selected.markers[0].id == next.marker && next.marker > abandoned.markers[0].id,
+            "selection preserves execution span and marker allocation");
+        check(selected.branchState.position.length() == 0, "selected physical origin");
+    }
+
+    PreparedGeometrySlice lineSlice(unsigned i) {
+        const double x = 8.0 * i;
+        const position_t from{x - 8.0, 0, 0, 0, 0, 0};
+        PreparedCommandRecord line;
+        line.id = i;
+        line.command = MoveLine{from, {x, 0, 0, 0, 0, 0}, 60};
+        line.metadata.pathMode = ExecutablePathMode::Continuous;
+        line.metadata.pathTolerance = 0.01;
+        auto geometry = prepareContinuousGeometry(std::array{line}, 0.01, from);
+        check(geometry.has_value(), "prepare line");
+        geometry->pieces.front().id = i;
+
+        return {.epoch = 1, .sequence = i, .chain = 1, .commands = {line}, .pieces = geometry->pieces, .nominalDuration = 8};
+    }
+
+    using Coordinator = WindowPlanningCoordinator;
+    using Outcome = Coordinator::Outcome;
+
+    Coordinator::Plan initial(Coordinator &owner) {
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(owner.append(lineSlice(i)).value(), "retain input");
+        }
+        check(owner.solve() == Outcome::Pending && !owner.candidate() && owner.finish().value() == Outcome::Candidate,
+            "private initial solve");
+        check(owner.solve() == Outcome::Waiting, "no descendant before activation");
+
+        return owner.candidate();
+    }
+
+    Pool::Disposition activated(const Coordinator::Plan &plan) {
+        const auto &w = *plan->window;
+
+        return {{1, 0, 1}, {w.epoch, w.id, w.predecessor ? Entry::Moving : Entry::Initial, w.predecessor.value_or(0), 0},
+            Status::Activated, {}};
+    }
+
+    WindowEvent fork(const Coordinator::Plan &plan, WindowId successor = 0) {
+        const auto branch = std::get<PlanChunk>(plan->items.back()).branch;
+
+        return {1, plan->window->id, WindowDecision{branch, successor ? WindowChoice::Successor : WindowChoice::Alternative, successor}};
+    }
+
+    void cursorSelection(bool activationFirst) {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {});
+        const auto a = initial(owner);
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)), "initial activation");
+        for (unsigned i = 5; i <= 8; ++i) {
+            check(owner.append(lineSlice(i)).value(), "later input");
+        }
+        check(owner.end({1, 9, 1}).has_value(), "end after later input");
+        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "successor");
+        const auto n = owner.candidate();
+        check(n->window->predecessor == a->window->id && n->window->alternative, "moving predecessor");
+        check(owner.bindUpload(activated(n).handle) && !owner.candidate(), "bind successor once");
+        auto stale = activated(n);
+        ++stale.handle.generation;
+        check(!owner.observe(stale), "wrong upload generation");
+        if (activationFirst) {
+            check(owner.observe(activated(n)) && owner.solve() == Outcome::Waiting, "activation awaiting decision");
+        }
+        check(owner.observe(fork(a, n->window->id)), "successor selected");
+        check(owner.observe(fork(n)), "second fork in one tick");
+        if (!activationFirst) {
+            check(owner.solve() == Outcome::Waiting && owner.observe(activated(n)), "decision awaiting activation");
+        }
+        check(owner.selectedAlternative() && !owner.observe(fork(n)), "irreversible selection");
+        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "private solve from second stop");
+        const auto recovery = owner.recovery();
+        check(recovery && !owner.candidate() && recovery->window->chainEnded && !recovery->window->predecessor
+            && std::get<PlanChunk>(recovery->items.front()).predecessorBranch == n->window->alternative->chunks.back().branch,
+            "stationary recovery branch");
+        owner.close();
+        check(!owner.recovery() && owner.solve() == Outcome::Closed, "close revokes planning");
+    }
+
+    void cursorStarvation(bool pending) {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {});
+        const auto a = initial(owner);
+        SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+        auto &writer = *sim.planningWindows();
+        check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+            && writer.requestWindows(1), "cursor ownership");
+        sim.serviceImmediate();
+        const auto h = writer.reserve(a, activated(a).id).value();
+        check(owner.bindUpload(h), "bind initial handle");
+        const auto &stop = *a->window->alternative;
+        for (unsigned i = 0; i < a->items.size() + stop.chunks.size(); ++i) {
+            check(writer.stage(h, i) == Status::Ok, "cursor upload");
+        }
+        check(writer.commit(h, planner) == Status::Ok, "cursor commit");
+        sim.advanceTick();
+        Pool::Disposition reply;
+        Coordinator::Plan associations;
+        check(writer.poll(reply, associations) && reply.status == Status::Ok && !owner.observe(reply), "admission insufficient");
+        check(writer.poll(reply, associations) && owner.observe(reply), "activated");
+        check(owner.append(lineSlice(5)).value() && owner.append(lineSlice(6)).value()
+            && owner.end({1, 7, 1}).has_value(), "later slices and end retained");
+        check(owner.solve() == Outcome::Pending, "speculate from B");
+        std::optional<Pool::Handle> late;
+        if (!pending) {
+            check(owner.finish().value() == Outcome::Candidate && owner.candidate()->window->id == 2,
+                "unpublished successor");
+            late = writer.reserve(owner.candidate(), activated(owner.candidate()).id).value();
+            check(owner.bindUpload(*late) && writer.stage(*late, 0) == Status::Ok, "private successor upload");
+        }
+        for (unsigned i = 0; i < 60000 && !owner.selectedAlternative(); ++i) {
+            sim.advanceTick();
+            WindowEvent event;
+            while (writer.tryTakeWindowEvent(event)) {
+                owner.observe(event);
+            }
+        }
+        check(owner.selectedAlternative() && !owner.candidate(), "executor selected alternative");
+        if (pending) {
+            check(owner.finish().value() == Outcome::Obsolete, "discard late solve");
+        } else {
+            check(owner.solve() == Outcome::Waiting && writer.cancel(*late) == Status::Ok && owner.cancelled(*late),
+                "obsolete writer must quiesce before recovery");
+        }
+        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "solve from predicted rest");
+        const auto recovery = owner.recovery();
+        check(recovery && !owner.candidate() && recovery->window->id == 3 && recovery->window->throughSlice == 6
+            && recovery->window->chainEnded && (recovery->window->entry.position - stop.rest.position).length() < 1e-8
+            && recovery->window->entry.velocity.length() <= 1e-10 && recovery->window->entry.acceleration.length() <= 1e-10,
+            "fresh ID and exact stationary cursor with later input");
+        check(std::get<PlanChunk>(recovery->items.front()).predecessorBranch == stop.chunks.back().branch,
+            "selected physical predecessor");
+        for (unsigned i = 0; i < 60000 && !writer.returned(h); ++i) {
+            sim.advanceTick();
+        }
+        check(writer.returned(h) && sim.currentSnapshot().state == BackendState::Held, "private solve cannot restart");
+    }
+
+    void unenteredCandidate() {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {});
+        const auto a = initial(owner);
+        const auto &stop = *a->window->alternative;
+        owner.close();
+        check(planner.enqueue(TrajectoryPlannerInput{SpindleStop{}}), "legacy item after discarded private plan");
+        const auto plan = planner.planOne().value();
+        const auto &chunk = std::get<PlanChunk>(plan->items.front());
+        check(chunk.predecessorBranch == 0 && chunk.branchState.position.length() == 0
+            && chunk.id > stop.chunks.back().id && chunk.normalMotion[0].id > stop.chunks.back().stopTail[0].id,
+            "abandoned initial candidate cannot advance the legacy pose or recycle physical IDs");
+    }
+
+    void exhaustedCursor(bool more) {
+        TrajectoryLimits limits;
+        limits.lookaheadDuration = 100;
+        TrajectoryPlanner planner(limits, 2);
+        Coordinator owner(planner, {.messages = 4});
+        const auto a = initial(owner);
+        check(a->window->alternative->remainder.pieces.empty(), "stop consumes open input");
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)) && owner.observe(fork(a)),
+            "empty alternative selected");
+        check(owner.solve() == Outcome::Waiting, "empty open chain waits");
+        check(!owner.end({1, 5, 2}), "wrong chain end rejected");
+        if (more) {
+            check(owner.append(lineSlice(5)).value(), "later slice at exhausted cursor");
+        }
+        check(owner.end({1, 6, 1}).has_value() && !owner.end({1, 7, 1}), "end owned once");
+        if (more) {
+            check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate
+                && owner.recovery()->window->normalExit.position.x == 40, "later slice extends selected route");
+        } else {
+            check(owner.solve() == Outcome::Exhausted && !owner.recovery(), "no empty restart");
+        }
+    }
+
+    void failureOwnership(bool obsolete, bool invalidInput) {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {.commands = 18});
+        const auto a = initial(owner);
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)), "failure fixture activation");
+        for (unsigned i = 5; i <= 8; ++i) {
+            auto slice = lineSlice(i);
+            if (invalidInput && i == 5) {
+                slice.pieces.front().curve.reset();
+            }
+            check(owner.append(std::move(slice)).value(), "failure fixture append");
+        }
+        check(owner.solve() == Outcome::Pending, "pending failure");
+        if (obsolete) {
+            check(owner.observe(fork(a)), "alternative while result pending");
+        }
+        const auto result = owner.finish();
+        if (invalidInput) {
+            check(!result && result.error().contains("no curve"), "invalid input survives moving entry closure");
+        } else if (obsolete) {
+            check(result && *result == Outcome::Obsolete, "discard obsolete capacity failure");
+        } else {
+            check(!result && result.error().contains("command capacity"), "current capacity failure");
+        }
+        check(!owner.candidate(), "failed candidate stays private");
+    }
+
+    void historyLimits() {
+        for (const auto limits : {Coordinator::Limits{.timingPieces = 0}, Coordinator::Limits{.commands = 0},
+                Coordinator::Limits{.bytes = 1}, Coordinator::Limits{.messages = 0}}) {
+            TrajectoryPlanner planner;
+            Coordinator owner(planner, limits);
+            auto slice = lineSlice(1);
+            const auto result = owner.append(std::move(slice));
+            check(!result && result.error().contains("required=") && result.error().contains("allowed=")
+                && !slice.pieces.empty(), "explicit history capacity and preserved inspection");
+        }
+    }
+
     struct Fixture {
         TrajectoryPlanner planner{{}, 2};
         Plan first;
@@ -32,18 +265,7 @@ namespace {
         Fixture() {
             planner.reset(1);
             for (unsigned i = 1; i <= 4; ++i) {
-                const double x = 8.0 * i;
-                const position_t from{x - 8.0, 0, 0, 0, 0, 0};
-                PreparedCommandRecord line;
-                line.id = i;
-                line.command = MoveLine{from, {x, 0, 0, 0, 0, 0}, 60};
-                line.metadata.pathMode = ExecutablePathMode::Continuous;
-                line.metadata.pathTolerance = 0.01;
-                auto geometry = prepareContinuousGeometry(std::array{line}, 0.01, from);
-                check(geometry.has_value(), "prepare line");
-                geometry->pieces.front().id = i;
-                check(planner.enqueuePrepared({.epoch = 1, .sequence = i, .chain = 1,
-                    .commands = {line}, .pieces = geometry->pieces, .nominalDuration = 8}), "enqueue line");
+                check(planner.enqueuePrepared(lineSlice(i)), "enqueue line");
             }
             first = std::move(planner.planWindow(false).value());
             check(first && first->window->alternative, "moving window");
@@ -901,6 +1123,18 @@ namespace {
 
 int main() {
     try {
+        physicalIdentifiers();
+        historyLimits();
+        unenteredCandidate();
+        failureOwnership(false, false);
+        failureOwnership(true, false);
+        failureOwnership(true, true);
+        exhaustedCursor(false);
+        exhaustedCursor(true);
+        cursorSelection(true);
+        cursorSelection(false);
+        cursorStarvation(true);
+        cursorStarvation(false);
         const Fixture fixture;
         ownership(fixture);
         rejection(fixture);

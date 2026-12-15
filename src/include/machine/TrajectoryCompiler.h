@@ -677,13 +677,23 @@ namespace ngc {
         double lookaheadDuration = 2.0;
     };
 
+    struct PhysicalIds {
+        EpochId epoch = 1;
+        ChunkId chunk = 1;
+        SpanId span = 1;
+        ExecutionMarkerId marker = 1;
+
+        bool fits(std::size_t chunks, std::size_t spans, std::size_t markers) const {
+            return chunks <= std::numeric_limits<ChunkId>::max() - chunk
+                && spans <= std::numeric_limits<SpanId>::max() - span
+                && markers <= std::numeric_limits<ExecutionMarkerId>::max() - marker;
+        }
+    };
+
     class TrajectoryCompiler {
         TrajectoryLimits m_limits;
         ContinuousPlanningEffort m_continuousPlanningEffort;
-        EpochId m_epoch = 1;
-        ChunkId m_nextChunk = 1;
-        SpanId m_nextSpan = 1;
-        ExecutionMarkerId m_nextExecutionMarker = 1;
+        PhysicalIds m_ids;
         BranchSequence m_previousBranch = 0;
         position_t m_position{};
         std::function<void()> m_progressCallback;
@@ -713,7 +723,7 @@ namespace ngc {
         }
         // Reserve identifiers for a verified stop compiled in a fresh local
         // namespace. Keep the normal exit pose and predecessor for the next cut.
-        void assignAlternativeIds(ContinuousTrajectoryPlan &stop);
+        [[nodiscard]] bool assignAlternativeIds(ContinuousTrajectoryPlan &stop);
 
         struct RouteIds {
             EpochId epoch;
@@ -724,7 +734,13 @@ namespace ngc {
         };
 
         RouteIds nextRouteIds() const {
-            return {m_epoch, m_previousBranch, m_nextChunk, m_nextSpan, m_nextExecutionMarker};
+            return {m_ids.epoch, m_previousBranch, m_ids.chunk, m_ids.span, m_ids.marker};
+        }
+
+        // Selecting an earlier route never restores a previous ID namespace.
+        void selectBoundary(const position_t &position, BranchSequence predecessor) {
+            m_position = position;
+            m_previousBranch = predecessor;
         }
 
         const position_t &plannedPosition() const { return m_position; }

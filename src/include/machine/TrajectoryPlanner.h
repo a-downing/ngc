@@ -164,6 +164,7 @@ namespace ngc {
         bool m_preparedChainEnded = false;
         GeometrySequence m_lastPreparedSlice = 0;
         WindowId m_nextWindow = 1;
+        std::optional<WindowId> m_movingPredecessor;
         // Keep the emitted seam separate from the analytic PVA used by the solver.
         std::optional<MotionState> m_emittedExit;
         TrajectoryPlanningDiagnostics m_diagnostics;
@@ -964,6 +965,7 @@ namespace ngc {
             m_preparedChainEnded=false;
             m_failedPrefixes.clear();
             m_nextWindow = 1;
+            m_movingPredecessor.reset();
             m_emittedExit.reset();
             m_compiler.reset(epoch, position);
             m_continuousBoundary={position,{},{}};
@@ -1177,7 +1179,9 @@ namespace ngc {
         }
 
         bool endPreparedChain(const ContinuousChainId chain) {
-            if(!m_preparedWindow) return true;
+            if (!m_preparedChain && !m_preparedWindow) {
+                return true;
+            }
             if(!m_preparedChain||*m_preparedChain!=chain) return false;
             m_preparedChainEnded=true;
             return true;
@@ -1241,6 +1245,17 @@ namespace ngc {
 
         std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindow(
                 const bool allowTerminalStop=true) {
+            return planWindowImpl(allowTerminalStop, false);
+        }
+
+    private:
+        friend class WindowPlanningCoordinator;
+
+        std::expected<std::unique_ptr<PlannedExecution>, std::string> planPreparedCandidate(bool ended) {
+            return planWindowImpl(ended, true);
+        }
+
+        std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindowImpl(bool allowTerminalStop, bool speculative) {
             if(!m_preparedWindow&&m_window.empty())
                 return std::unique_ptr<PlannedExecution>{};
             if(m_preparedWindow&&(m_preparedWindow->commands.empty()
@@ -1273,7 +1288,7 @@ namespace ngc {
                 ContinuousWindow window{
                     .epoch = normalIds.epoch,
                     .id = m_nextWindow,
-                    .predecessor = m_emittedExit ? std::optional{m_nextWindow - 1} : std::nullopt,
+                    .predecessor = m_movingPredecessor,
                     .chain = *m_preparedChain,
                     .throughSlice = m_lastPreparedSlice,
                     .chainEnded = m_preparedChainEnded,
@@ -1287,6 +1302,18 @@ namespace ngc {
                 items.reserve(continuous->chunks.size());
                 for(auto &chunk:continuous->chunks) items.emplace_back(std::move(chunk));
                 const auto activeInputs=continuous->activations.size();
+                const auto assemble = [&] {
+                    auto planned = std::make_unique<PlannedExecution>(
+                        std::move(representativeCommand), std::move(representativeMetadata),
+                        std::move(items), std::move(inputs), std::move(continuous->activations));
+                    planned->window = std::move(window);
+                    ++m_nextWindow;
+
+                    return planned;
+                };
+                if (speculative) {
+                    return assemble();
+                }
                 m_diagnostics.publishedTimeLaw+=continuous->timeLaw;
                 m_diagnostics.spatial += continuous->spatial;
                 if(m_continuousDiagnosticCallback)
@@ -1356,11 +1383,7 @@ namespace ngc {
                     continuous->interiorExecutionMarkers,
                     continuous->maximumExecutionMarkersPerChunk);
                 m_lastContinuousCorrectionHistory=continuous->correctionHistory;
-                auto planned=std::make_unique<PlannedExecution>(
-                    std::move(representativeCommand),std::move(representativeMetadata),
-                    std::move(items),std::move(inputs),std::move(continuous->activations));
-                planned->window = std::move(window);
-                ++m_nextWindow;
+                auto planned = assemble();
                 for(std::size_t item=0;item<planned->items.size();++item)
                     record(planned->items[item],item==0?activeInputs:0);
                 const auto planningSeconds=std::chrono::duration<double>(
@@ -1572,7 +1595,9 @@ namespace ngc {
                             continue;
                         }
                         const auto stopIds = prefixPlanner.nextRouteIds();
-                        prefixPlanner.assignAlternativeIds(*stop);
+                        if (!prefixPlanner.assignAlternativeIds(*stop)) {
+                            return std::unexpected("alternative trajectory identifier exhausted");
+                        }
                         if (!validReferences(*plan, *prefix, normalIds, false)
                                 || !validReferences(*stop, winningProof->geometry, stopIds, true)) {
                             m_lastRollingFailure = "invalid rolling window references";
@@ -1586,6 +1611,7 @@ namespace ngc {
                         alternative.chunks = std::move(stop->chunks);
                         alternative.activations = std::move(stop->activations);
                         auto finalized = finalize(std::move(plan), preparedInputs(*prefix), std::move(alternative));
+                        m_movingPredecessor = finalized->window->id;
                         m_emittedExit = exit;
                         m_failedPrefixes.clear();
                         m_compiler = std::move(prefixPlanner);
@@ -1638,6 +1664,7 @@ namespace ngc {
                 m_preparedChain.reset();
                 m_preparedChainEnded = false;
                 m_continuousBoundary = terminal;
+                m_movingPredecessor.reset();
                 m_emittedExit.reset();
                 m_planningActivity.clear();
 
@@ -1648,6 +1675,7 @@ namespace ngc {
                 "continuous motion requires prepared geometry");
        }
 
+    public:
         bool shouldPlanImmediately() const {
             return m_preparedChainEnded || (!m_window.empty()
                 && !isContinuousMotion(m_window.front().command, m_window.front().metadata.pathMode));

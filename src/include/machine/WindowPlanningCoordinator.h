@@ -1,0 +1,90 @@
+#pragma once
+
+#include "machine/PlanningWindowBackend.h"
+#include "machine/TrajectoryPlanner.h"
+
+namespace ngc {
+    // NRT owner for one continuous chain. The driver retains stream sequencing,
+    // protected messages and publication. The planner is exclusively borrowed
+    // through the chain so legacy items share its epoch and ID allocator.
+    class WindowPlanningCoordinator {
+    public:
+        using Pool = PlanningWindowPool;
+        using Plan = std::shared_ptr<const PlannedExecution>;
+        enum class Outcome { Waiting, Pending, Candidate, Obsolete, Exhausted, Closed };
+        struct Limits {
+            std::size_t timingPieces = 16384;
+            std::size_t commands = 16384;
+            std::size_t bytes = 64 * 1024 * 1024;
+            std::size_t messages = 64;
+        };
+
+        explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits);
+        ~WindowPlanningCoordinator();
+        WindowPlanningCoordinator(const WindowPlanningCoordinator &) = delete;
+        WindowPlanningCoordinator &operator=(const WindowPlanningCoordinator &) = delete;
+
+        // Only already sequence-validated continuous messages enter here.
+        // On backpressure the caller keeps its single inspected message.
+        std::expected<bool, std::string> append(PreparedGeometrySlice &&slice);
+        std::expected<void, std::string> end(const PreparedContinuousEnd &end);
+
+        // Solve synchronously, then drain decisions and controls before finish.
+        // No result (including an error) can be acted on before finish.
+        Outcome solve();
+        std::expected<Outcome, std::string> finish();
+        // The publisher binds its private reservation before staging. Keep
+        // that ticket until activation, final rejection or quiescent cancel.
+        bool bindUpload(Pool::Handle handle);
+        bool cancelled(Pool::Handle handle);
+        Plan candidate() const;
+        Plan recovery() const;
+        bool selectedAlternative() const { return m_alternative; }
+        bool observe(const WindowEvent &event);
+        bool observe(const Pool::Disposition &reply);
+        void close();
+
+    private:
+        struct Cursor {
+            std::shared_ptr<const PreparedContinuousGeometry> geometry;
+            MotionState solver;
+            MotionState emitted;
+            BranchSequence branch;
+            std::optional<double> velocityFraction;
+        };
+
+        struct Window {
+            Plan plan;
+            std::optional<Cursor> moving;
+            std::optional<Cursor> stopped;
+            bool activated = false;
+            bool selected = false;
+            bool alternative = false;
+        };
+
+        TrajectoryPlanner &m_planner;
+        Limits m_limits;
+        EpochId m_epoch;
+        std::optional<ContinuousChainId> m_chain;
+        GeometrySequence m_sequence = 0;
+        bool m_ended = false;
+        bool m_closed = false;
+        bool m_alternative = false;
+        bool m_dirty = false;
+        bool m_solving = false;
+        bool m_obsolete = false;
+        std::deque<PreparedGeometrySlice> m_later;
+        std::optional<Pool::Handle> m_upload;
+        std::optional<Window> m_active;
+        std::optional<Window> m_next;
+        std::optional<std::string> m_streamFailure;
+        std::optional<std::string> m_failure;
+
+        void clearWorkingGeometry();
+        void selectBoundary(const Cursor &cursor);
+        void load();
+        void promote();
+        void selectAlternative();
+        std::optional<std::string> capacity(const PreparedGeometrySlice *extra) const;
+    };
+}

@@ -1,0 +1,418 @@
+#include "machine/WindowPlanningCoordinator.h"
+
+#include <stdexcept>
+
+namespace ngc {
+    namespace {
+        struct Retention {
+            std::size_t bytes = 0;
+            std::size_t commands = 0;
+            std::size_t pieces = 0;
+            std::unordered_set<const PreparedCurve *> curves;
+
+            template<typename T>
+            void charge(const std::vector<T> &v) {
+                bytes += v.capacity() * sizeof(T);
+            }
+
+            void curve(const std::shared_ptr<const PreparedCurve> &value) {
+                if (!value || !curves.insert(value.get()).second) {
+                    return;
+                }
+                bytes += sizeof(PreparedCurve);
+                if (const auto *spline = std::get_if<PreparedSplineCurve>(&value->value)) {
+                    charge(spline->controls);
+                    charge(spline->knots);
+                    charge(spline->parameters);
+                    charge(spline->distances);
+                    for (const auto &net : spline->derivatives) {
+                        charge(net.controls);
+                        charge(net.knots);
+                    }
+                }
+            }
+
+            void presentation(const TrajectoryCommandPresentation &p) {
+                charge(p.activeBlocks);
+                charge(p.modalGCodes);
+                for (const auto &block : p.activeBlocks) {
+                    bytes += block.source.capacity() + block.text.capacity() + 2;
+                }
+                for (const auto &code : p.modalGCodes) {
+                    bytes += code.capacity() + 1;
+                }
+                if (p.workCoordinateSystem) {
+                    bytes += p.workCoordinateSystem->name.capacity() + 1;
+                }
+            }
+
+            void geometry(const auto &g) {
+                bytes += sizeof(g);
+                charge(g.commands);
+                charge(g.pieces);
+                commands += g.commands.size();
+                for (const auto &record : g.commands) {
+                    presentation(record.presentation);
+                }
+                for (const auto &piece : g.pieces) {
+                    pieces += piece.timingPieceCount();
+                    curve(piece.curve);
+                    charge(piece.activationStations);
+                    charge(piece.sourceCommands);
+                    charge(piece.geometricSamples);
+                    charge(piece.splineKnotIntervals);
+                    charge(piece.replacedSourceIntervals);
+                    for (const auto &source : piece.replacedSourceIntervals) {
+                        curve(source.curve);
+                    }
+                }
+            }
+        };
+    }
+
+    WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits)
+        : m_planner(planner), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch) {
+        if (planner.m_preparedChain || planner.m_preparedWindow || !planner.m_window.empty()) {
+            throw std::logic_error("window planning requires an empty planner");
+        }
+    }
+
+    WindowPlanningCoordinator::~WindowPlanningCoordinator() {
+        close();
+    }
+
+    std::optional<std::string> WindowPlanningCoordinator::capacity(const PreparedGeometrySlice *extra) const {
+        Retention used;
+        for (const auto &slice : m_later) {
+            used.geometry(slice);
+        }
+        if (extra) {
+            used.geometry(*extra);
+        }
+        for (const auto *window : {&m_active, &m_next}) {
+            if (!*window) {
+                continue;
+            }
+            const auto &plan = *(*window)->plan;
+            used.charge(plan.inputs);
+            used.commands += plan.inputs.size();
+            for (const auto &input : plan.inputs) {
+                used.presentation(input.presentation);
+            }
+            if ((*window)->moving) {
+                used.geometry(*(*window)->moving->geometry);
+            }
+            if (const auto &stop = plan.window->alternative) {
+                used.geometry(stop->geometry);
+                used.geometry(stop->remainder);
+            }
+        }
+        const auto excess = [](const char *resource, std::size_t required, std::size_t allowed) {
+            return std::format("prepared history {} capacity exceeded: required={} allowed={}", resource, required, allowed);
+        };
+        const auto messages = m_later.size() + (extra ? 1 : 0);
+        if (messages > m_limits.messages) {
+            return excess("message", messages, m_limits.messages);
+        }
+        if (used.pieces > m_limits.timingPieces) {
+            return excess("timing piece", used.pieces, m_limits.timingPieces);
+        }
+        if (used.commands > m_limits.commands) {
+            return excess("command", used.commands, m_limits.commands);
+        }
+        if (used.bytes > m_limits.bytes) {
+            return excess("byte", used.bytes, m_limits.bytes);
+        }
+
+        return {};
+    }
+
+    std::expected<bool, std::string> WindowPlanningCoordinator::append(PreparedGeometrySlice &&slice) {
+        if (m_closed || m_ended || slice.epoch != m_epoch || slice.sequence <= m_sequence
+                || (m_chain && slice.chain != *m_chain) || slice.commands.empty() || slice.pieces.empty()
+                || !std::ranges::all_of(slice.commands, [](const auto &command) {
+                    return command.metadata.pathMode == ExecutablePathMode::Continuous;
+                })) {
+            return std::unexpected("invalid continuous planning input");
+        }
+        if (m_next || m_solving || (m_active && !m_active->stopped)) {
+            return false;
+        }
+        if (auto failure = capacity(&slice)) {
+            return std::unexpected(*failure);
+        }
+        m_dirty = true;
+        m_chain = slice.chain;
+        m_sequence = slice.sequence;
+        m_later.push_back(std::move(slice));
+
+        return true;
+    }
+
+    std::expected<void, std::string> WindowPlanningCoordinator::end(const PreparedContinuousEnd &end) {
+        if (m_closed || m_ended || end.epoch != m_epoch || end.sequence <= m_sequence || end.chain != m_chain) {
+            return std::unexpected("invalid prepared chain end");
+        }
+        m_sequence = end.sequence;
+        m_dirty = true;
+        m_ended = true;
+
+        return {};
+    }
+
+    void WindowPlanningCoordinator::clearWorkingGeometry() {
+        m_planner.m_window.clear();
+        m_planner.m_preparedWindow.reset();
+        m_planner.m_windowTimingPieces = 0;
+        m_planner.m_preparedChain.reset();
+        m_planner.m_preparedChainEnded = false;
+    }
+
+    void WindowPlanningCoordinator::selectBoundary(const Cursor &cursor) {
+        m_planner.m_compiler.selectBoundary(cursor.solver.position, cursor.branch);
+        m_planner.m_continuousBoundary = cursor.solver;
+        m_planner.m_lastRollingVelocityFraction = cursor.velocityFraction;
+        m_planner.m_movingPredecessor = m_alternative ? std::nullopt : std::optional{m_active->plan->window->id};
+        m_planner.m_emittedExit = cursor.emitted;
+    }
+
+    void WindowPlanningCoordinator::load() {
+        m_planner.m_preparedChain = m_chain;
+        m_planner.m_lastPreparedSlice = 0;
+        if (m_active) {
+            const auto &cursor = m_alternative ? *m_active->stopped : *m_active->moving;
+            selectBoundary(cursor);
+            m_planner.m_lastPreparedSlice = m_active->plan->window->throughSlice;
+            m_planner.m_preparedWindow = *cursor.geometry;
+            m_planner.m_windowTimingPieces = TrajectoryPlanner::preparedTimingPieceCount(*cursor.geometry);
+            m_planner.retainPreparedInputs(*cursor.geometry);
+        }
+        for (const auto &slice : m_later) {
+            if (slice.sequence > m_planner.m_lastPreparedSlice && !m_planner.enqueuePrepared(slice)) {
+                m_streamFailure = m_planner.lastPreparedEnqueueError();
+                return;
+            }
+        }
+        m_planner.m_preparedChainEnded = m_ended;
+    }
+
+    WindowPlanningCoordinator::Outcome WindowPlanningCoordinator::solve() {
+        if (m_closed) {
+            return Outcome::Closed;
+        }
+        if (m_solving || m_next || m_upload || !m_chain || !m_dirty || m_failure || m_streamFailure
+                || (m_active && !m_active->stopped)) {
+            return Outcome::Waiting;
+        }
+        m_dirty = false;
+        load();
+        if (m_streamFailure) {
+            clearWorkingGeometry();
+            m_solving = true;
+            return Outcome::Pending;
+        }
+        if (!m_planner.windowSize()) {
+            clearWorkingGeometry();
+            return m_ended ? Outcome::Exhausted : Outcome::Waiting;
+        }
+        if (!m_planner.shouldPlanRollingPrefix()) {
+            clearWorkingGeometry();
+            return Outcome::Waiting;
+        }
+
+        m_solving = true;
+        const auto entry = m_planner.m_continuousBoundary;
+        const auto position = m_planner.m_compiler.plannedPosition();
+        const auto previous = m_planner.m_compiler.nextRouteIds().predecessor;
+        const auto emitted = m_planner.m_emittedExit;
+        const auto predecessor = m_planner.m_movingPredecessor;
+        const auto fraction = m_planner.m_lastRollingVelocityFraction;
+        auto result = m_planner.planPreparedCandidate(m_ended);
+        if (!result) {
+            m_failure = result.error();
+        } else if (*result) {
+            auto &next = m_next.emplace();
+            next.plan = std::move(*result);
+            const auto &window = *next.plan->window;
+            if (const auto &stop = window.alternative) {
+                next.moving = Cursor{
+                    std::make_shared<const PreparedContinuousGeometry>(std::move(*m_planner.m_preparedWindow)),
+                    m_planner.m_continuousBoundary, *m_planner.m_emittedExit,
+                    std::get<PlanChunk>(next.plan->items.back()).branch, m_planner.m_lastRollingVelocityFraction};
+                // Alias the winning split. The owning plan pins the exact right
+                // piece even after the executor has returned its slot.
+                next.stopped = Cursor{{next.plan, &stop->remainder}, stop->rest, stop->rest,
+                    stop->chunks.back().branch, std::nullopt};
+            }
+            m_failure = capacity(nullptr);
+            if (m_alternative && (!(window.entry.velocity.length() <= 1e-10)
+                    || !(window.entry.acceleration.length() <= 1e-10))) {
+                m_failure = "uncertified stationary recovery entry";
+            }
+        }
+        // A private solve advances only the epoch allocation. The selected
+        // entry stays in force until the matching executor observations.
+        m_planner.m_compiler.selectBoundary(position, previous);
+        m_planner.m_continuousBoundary = entry;
+        m_planner.m_emittedExit = emitted;
+        m_planner.m_movingPredecessor = predecessor;
+        m_planner.m_lastRollingVelocityFraction = fraction;
+        clearWorkingGeometry();
+
+        return Outcome::Pending;
+    }
+
+    std::expected<WindowPlanningCoordinator::Outcome, std::string> WindowPlanningCoordinator::finish() {
+        if (m_closed) {
+            return Outcome::Closed;
+        }
+        if (!std::exchange(m_solving, false)) {
+            return std::unexpected("no pending planning result");
+        }
+        if (m_streamFailure) {
+            return std::unexpected(*m_streamFailure);
+        }
+        if (std::exchange(m_obsolete, false)) {
+            m_failure.reset();
+            return Outcome::Obsolete;
+        }
+        if (m_failure) {
+            m_next.reset();
+            return std::unexpected(*m_failure);
+        }
+
+        return m_next ? Outcome::Candidate : Outcome::Waiting;
+    }
+
+    bool WindowPlanningCoordinator::bindUpload(Pool::Handle handle) {
+        if (m_upload || !candidate() || !handle.session || !handle.generation || handle.slot >= Pool::SLOTS) {
+            return false;
+        }
+        m_upload = handle;
+
+        return true;
+    }
+
+    bool WindowPlanningCoordinator::cancelled(Pool::Handle handle) {
+        if (m_upload != handle) {
+            return false;
+        }
+        m_upload.reset();
+
+        return true;
+    }
+
+    WindowPlanningCoordinator::Plan WindowPlanningCoordinator::candidate() const {
+        return m_next && !m_solving && !m_alternative && !m_upload && !m_next->activated && !m_next->selected
+            ? m_next->plan : nullptr;
+    }
+
+    WindowPlanningCoordinator::Plan WindowPlanningCoordinator::recovery() const {
+        return m_next && !m_solving && m_alternative ? m_next->plan : nullptr;
+    }
+
+    void WindowPlanningCoordinator::promote() {
+        if (!m_next->activated || (m_active && !m_next->selected)) {
+            return;
+        }
+        m_active = std::exchange(m_next, std::nullopt);
+        m_later.clear();
+        m_dirty = true;
+        if (m_active->alternative) {
+            selectAlternative();
+        } else if (m_active->moving) {
+            selectBoundary(*m_active->moving);
+        } else {
+            const auto &last = std::get<PlanChunk>(m_active->plan->items.back());
+            m_planner.m_compiler.selectBoundary(last.branchState.position, last.branch);
+            m_planner.m_continuousBoundary = last.branchState;
+            m_planner.m_emittedExit.reset();
+            m_planner.m_movingPredecessor.reset();
+        }
+    }
+
+    void WindowPlanningCoordinator::selectAlternative() {
+        m_alternative = true;
+        m_obsolete = m_solving;
+        m_next.reset();
+        m_active->moving.reset();
+        m_planner.m_failedPrefixes.clear();
+        selectBoundary(*m_active->stopped);
+        m_dirty = true;
+        clearWorkingGeometry();
+    }
+
+    bool WindowPlanningCoordinator::observe(const Pool::Disposition &reply) {
+        if (m_closed || m_solving || reply.id.epoch != m_epoch || m_upload != reply.handle) {
+            return false;
+        }
+        if (reply.status != Pool::Status::Ok && reply.status != Pool::Status::Activated) {
+            m_upload.reset();
+            return true;
+        }
+        if (!m_next || m_alternative || reply.status != Pool::Status::Activated) {
+            return false;
+        }
+        const auto &window = *m_next->plan->window;
+        if (reply.id.window != window.id || m_next->activated || reply.id.run
+                || reply.id.predecessor != window.predecessor.value_or(0)
+                || reply.id.entry != (m_active ? Pool::Entry::Moving : Pool::Entry::Initial)) {
+            return false;
+        }
+        m_upload.reset();
+        m_next->activated = true;
+        promote();
+
+        return true;
+    }
+
+    bool WindowPlanningCoordinator::observe(const WindowEvent &event) {
+        const auto *decision = std::get_if<WindowDecision>(&event.effect);
+        if (m_closed || m_alternative || event.epoch != m_epoch || !decision) {
+            return false;
+        }
+        // The route ring can be drained ahead of the activation replies,
+        // even through two moving exits in the same tick.
+        if (m_next && m_upload && !m_solving && event.window == m_next->plan->window->id) {
+            if (decision->choice != WindowChoice::Alternative || !m_next->stopped || m_next->alternative
+                    || (m_active && !m_next->selected)
+                    || decision->branch != m_next->moving->branch || decision->successor) {
+                return false;
+            }
+            m_next->alternative = true;
+            return true;
+        }
+        if (!m_active || event.window != m_active->plan->window->id || !m_active->moving
+                || decision->branch != m_active->moving->branch || (m_next && m_next->selected)) {
+            return false;
+        }
+        if (decision->choice == WindowChoice::Alternative && !decision->successor && (!m_next || !m_next->activated)) {
+            selectAlternative();
+            return true;
+        }
+        if (decision->choice == WindowChoice::Successor && m_next && (m_upload || m_next->activated) && !m_solving
+                && decision->successor == m_next->plan->window->id) {
+            m_next->selected = true;
+            promote();
+            return true;
+        }
+
+        return false;
+    }
+
+    void WindowPlanningCoordinator::close() {
+        if (m_closed) {
+            return;
+        }
+        m_closed = true;
+        m_planner.m_failedPrefixes.clear();
+        if (m_alternative) {
+            selectBoundary(*m_active->stopped);
+            m_planner.m_emittedExit.reset();
+        }
+        m_active.reset();
+        m_next.reset();
+        m_later.clear();
+        clearWorkingGeometry();
+    }
+}

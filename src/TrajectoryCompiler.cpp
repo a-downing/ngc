@@ -687,6 +687,9 @@ namespace ngc {
                 trajectory.at_time(std::midpoint(start,end),ignoredPosition,ignoredVelocity,
                     ignoredAcceleration,jerkAtMiddle,section);
                 MotionState terminal{axisPosition(position),axisPosition(velocity),axisPosition(acceleration)};
+                if (nextSpan == std::numeric_limits<SpanId>::max()) {
+                    return std::unexpected("stop tail identifier exhausted");
+                }
                 result.push_back(constantJerkSpan(nextSpan++,previous,axisPosition(jerkAtMiddle),
                     terminal,duration));
                 previous=terminal;
@@ -1523,13 +1526,24 @@ namespace ngc {
 
     TrajectoryCompiler::TrajectoryCompiler(TrajectoryLimits limits) : m_limits(limits) { }
 
-    void TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {
-        const auto spanOffset = m_nextSpan - 1;
-        const auto markerOffset = m_nextExecutionMarker - 1;
+    bool TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {
+        auto after = m_ids;
+        for (const auto &chunk : stop.chunks) {
+            const auto spans = chunk.normalMotion.size + chunk.stopTail.size;
+            if (!after.fits(1, spans, chunk.markers.size)) {
+                return false;
+            }
+            ++after.chunk;
+            after.span += spans;
+            after.marker += chunk.markers.size;
+        }
+
+        const auto spanOffset = m_ids.span - 1;
+        const auto markerOffset = m_ids.marker - 1;
         auto predecessor = m_previousBranch;
         for (auto &chunk : stop.chunks) {
-            chunk.epoch = m_epoch;
-            chunk.id = m_nextChunk++;
+            chunk.epoch = m_ids.epoch;
+            chunk.id = m_ids.chunk++;
             chunk.branch = chunk.id;
             chunk.predecessorBranch = predecessor;
             predecessor = chunk.branch;
@@ -1539,23 +1553,22 @@ namespace ngc {
             for (auto &span : chunk.stopTail) {
                 span.id += spanOffset;
             }
-            m_nextSpan += chunk.normalMotion.size + chunk.stopTail.size;
+            m_ids.span += chunk.normalMotion.size + chunk.stopTail.size;
             for (auto &marker : chunk.markers) {
                 marker.id += markerOffset;
             }
-            m_nextExecutionMarker += chunk.markers.size;
+            m_ids.marker += chunk.markers.size;
         }
         for (auto &activation : stop.activations) {
             activation.span += spanOffset;
             activation.marker += markerOffset;
         }
+
+        return true;
     }
 
     void TrajectoryCompiler::reset(const EpochId epoch, const position_t &position) {
-        m_epoch = epoch;
-        m_nextChunk = 1;
-        m_nextSpan = 1;
-        m_nextExecutionMarker = 1;
+        m_ids = {.epoch = epoch};
         m_previousBranch = 0;
         m_position = position;
     }
@@ -1572,9 +1585,13 @@ namespace ngc {
         if(std::holds_alternative<ProbeMove>(command))
             return std::unexpected("probe moves must be compiled as executor-owned triggered moves");
 
+        if (!m_ids.fits(1, MAX_NORMAL_SPANS_PER_CHUNK + MAX_STOP_SPANS_PER_CHUNK, 1)) {
+            return std::unexpected("trajectory identifier exhausted");
+        }
+
         PlanChunk chunk;
-        chunk.epoch = m_epoch;
-        chunk.id = m_nextChunk++;
+        chunk.epoch = m_ids.epoch;
+        chunk.id = m_ids.chunk++;
         chunk.predecessorBranch = m_previousBranch;
         chunk.branch = chunk.id;
         TimeLawWorkspace timeLawWorkspace;
@@ -1617,7 +1634,7 @@ namespace ngc {
                                 const bool curved,
                                 const auto &verify) -> std::optional<std::string> {
             if(length <= 1e-12) {
-                auto hold = hermite(m_nextSpan++, sample(0.0), sample(length), 0.0, 0.0, 1e-6);
+                auto hold = hermite(m_ids.span++, sample(0.0), sample(length), 0.0, 0.0, 1e-6);
                 if(!chunk.normalMotion.push(hold)) return "trajectory chunk span capacity exceeded";
                 return std::nullopt;
             }
@@ -1656,10 +1673,10 @@ namespace ngc {
                             };
                         };
                         const auto chain = c2CubicChain(
-                            m_nextSpan, state(from), state(to), duration);
+                            m_ids.span, state(from), state(to), duration);
                         spans.assign(chain.begin(), chain.end());
                     } else {
-                        spans.push_back(hermite(m_nextSpan, sample(from.distance),
+                        spans.push_back(hermite(m_ids.span, sample(from.distance),
                             sample(to.distance), from.velocity, to.velocity, duration));
                     }
                     auto accepted = true;
@@ -1683,7 +1700,7 @@ namespace ngc {
                     for(auto &span : spans) {
                         if(!chunk.normalMotion.push(span))
                             return "trajectory chunk span capacity exceeded";
-                        ++m_nextSpan;
+                        ++m_ids.span;
                     }
                     return std::nullopt;
                 };
@@ -1859,7 +1876,7 @@ namespace ngc {
                 m_position = value.to();
             } else if constexpr(std::same_as<T, SpindleStart> || std::same_as<T, SpindleStop>) {
                 const PathSample held { m_position, {} };
-                if(!chunk.normalMotion.push(hermite(m_nextSpan++, held, held, 0.0, 0.0, 1e-6)))
+                if(!chunk.normalMotion.push(hermite(m_ids.span++, held, held, 0.0, 0.0, 1e-6)))
                     return "trajectory chunk span capacity exceeded";
                 SpindleEvent spindle;
                 if constexpr(std::same_as<T, SpindleStart>) {
@@ -1876,13 +1893,13 @@ namespace ngc {
         chunk.branchState.velocity = {};
         chunk.branchState.acceleration = {};
         const PathSample held { chunk.branchState.position, {} };
-        auto stop = hermite(m_nextSpan++, held, held, 0.0, 0.0, 1e-6);
+        auto stop = hermite(m_ids.span++, held, held, 0.0, 0.0, 1e-6);
         if(!chunk.stopTail.push(stop))
             return std::unexpected("trajectory chunk stop-tail capacity exceeded");
         chunk.stopState = chunk.branchState;
         chunk.stopTailPolicy = StopTailPolicy::StopAllowed;
         if (!chunk.markers.push({
-                .id = m_nextExecutionMarker++,
+                .id = m_ids.marker++,
                 .span = 0,
                 .parameter = 0.0,
             })) {
@@ -2200,8 +2217,8 @@ namespace ngc {
         const auto planningAxisAcceleration=m_limits.axisAcceleration;
         const auto planningAxisJerk=m_limits.axisJerk;
         std::vector<AxisPolynomialSpan> normalSpans;
-        auto nextChunk=m_nextChunk;
-        auto nextSpan=m_nextSpan;
+        auto nextChunk=m_ids.chunk;
+        auto nextSpan=m_ids.span;
         struct ResolvedActivation {
             SpanId span = 0;
             double parameter = 0.0;
@@ -3576,7 +3593,10 @@ namespace ngc {
         }
         normalSpans.clear();
         normalSpans.reserve(quintic.shadowSpans.size());
-        nextSpan = m_nextSpan;
+        if (!m_ids.fits(0, quintic.shadowSpans.size(), 0)) {
+            return std::unexpected("continuous execution span identifier exhausted");
+        }
+        nextSpan = m_ids.span;
         for (const auto &shadow : quintic.shadowSpans) {
             if (shadow.degree != 5
                || shadow.coefficients[0].length() > 1e-18) {
@@ -3673,11 +3693,14 @@ namespace ngc {
                 MAX_EXECUTION_MARKERS_PER_CHUNK));
         }
 
+        if (!m_ids.fits(packetRanges->size(), 0, 0)) {
+            return std::unexpected("continuous chunk identifier exhausted");
+        }
         result->chunks.reserve(packetRanges->size());
         auto predecessor=m_previousBranch;
         for (const auto &range : *packetRanges) {
             auto &chunk=result->chunks.emplace_back();
-            chunk.epoch=m_epoch;
+            chunk.epoch=m_ids.epoch;
             chunk.id=nextChunk++;
             chunk.predecessorBranch=predecessor;
             chunk.branch=chunk.id;
@@ -3687,6 +3710,9 @@ namespace ngc {
             }
             chunk.branchState =
                 executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
+            if (nextSpan == std::numeric_limits<SpanId>::max()) {
+                return std::unexpected("continuous stop tail identifier exhausted");
+            }
             const StageTimer stopTimer{timing.stopTailSeconds};
             if(chunk.branchState.velocity.length()<=1e-10
                &&chunk.branchState.acceleration.length()<=1e-10) {
@@ -3728,10 +3754,6 @@ namespace ngc {
             }
         }
 
-        m_nextChunk=nextChunk;
-        m_nextSpan=nextSpan;
-        m_previousBranch=result->chunks.back().branch;
-        m_position=expectedEnd;
         struct ActivationSpanOwner {
             std::size_t chunk = 0;
             std::uint32_t span = 0;
@@ -3748,7 +3770,7 @@ namespace ngc {
         }
         std::vector<std::vector<ExecutionMarker>> chunkMarkers(
             result->chunks.size());
-        auto nextExecutionMarker = m_nextExecutionMarker;
+        auto nextExecutionMarker = m_ids.marker;
         for (std::size_t input = 0;
                 input < resolvedActivations.size(); ++input) {
             if (!geometry.commands[input].presentationActivation) {
@@ -3762,6 +3784,9 @@ namespace ngc {
                 return std::unexpected(std::format(
                     "prepared command {} has no emitted activation owner",
                     geometry.commands[input].id));
+            }
+            if (nextExecutionMarker == std::numeric_limits<ExecutionMarkerId>::max()) {
+                return std::unexpected("continuous marker identifier exhausted");
             }
             const auto marker = nextExecutionMarker++;
             chunkMarkers[owner->second.chunk].push_back({
@@ -3818,7 +3843,8 @@ namespace ngc {
                 activation.parameter, activation.input,
             };
         });
-        m_nextExecutionMarker = nextExecutionMarker;
+        m_ids = {m_ids.epoch, nextChunk, nextSpan, nextExecutionMarker};
+        selectBoundary(expectedEnd, result->chunks.back().branch);
         auto &record = timeLawRecorder.instrumentation.diagnostics;
         auto completed = timing;
         completed.totalSeconds = compilationTimer.elapsed();
@@ -3859,9 +3885,13 @@ namespace ngc {
                 std::abs(direction.z)*limit, std::abs(direction.a)*limit,
                 std::abs(direction.b)*limit, std::abs(direction.c)*limit };
         };
+        if (!m_ids.fits(1, 0, 0)) {
+            return std::unexpected("triggered move identifier exhausted");
+        }
+
         TriggeredMove move;
-        move.epoch = m_epoch;
-        move.id = m_nextChunk++;
+        move.epoch = m_ids.epoch;
+        move.id = m_ids.chunk++;
         move.predecessorBranch = m_previousBranch;
         move.branch = move.id;
         move.moveId = command.id();
