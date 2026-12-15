@@ -1,8 +1,8 @@
 # Atomic planning windows and on-path stops on planner starvation
 
-**Status — reviewed design, awaiting implementation authorization.**
-The protocol below is proposed. The current checkout still executes
-individual chunks. Wait for a separate instruction before phase 1.
+**Status — architecture accepted.** See the [Phase 1 findings](atomic_planning_phase1.md).
+The [protocol specification](atomic_planning_protocol.md) and budgets are provisional.
+Production still executes individual chunks. Phase 2 requires separate authorization.
 
 ## Goal and scope
 

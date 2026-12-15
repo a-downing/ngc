@@ -1,0 +1,177 @@
+--- a/src/include/machine/TrajectoryPlanner.h
++++ b/src/include/machine/TrajectoryPlanner.h
+@@ -6,6 +6,7 @@
+ #include <cmath>
+ #include <cstddef>
+ #include <deque>
++#include <cstdio>
+ #include <expected>
+ #include <format>
+ #include <limits>
+@@ -444,6 +445,21 @@
+             return std::min(stopTime, limits.lookaheadDuration);
+         }
+
++        static void tracePlan(const char *kind, const ContinuousTrajectoryPlan &plan) {
++            std::size_t spans = 0, tails = 0, outputs = 0;
++            for (const auto &chunk : plan.chunks) {
++                spans += chunk.normalMotion.size;
++                tails += chunk.stopTail.size;
++                outputs += chunk.events.size;
++            }
++
++            const auto &last = plan.chunks.back().branchState;
++            std::fprintf(stderr, "TRACE %s %zu %zu %zu %zu %zu %zu %zu %.12g %.12g %.12g %.12g %.12g\n",
++                kind, plan.pieceTiming.size(), plan.chunks.size(), plan.executionMarkers, spans, tails,
++                outputs, plan.chunks.capacity(), last.position.x, last.position.y, last.position.z,
++                last.velocity.length(), last.acceleration.length());
++        }
++
+         bool proveSuffixStop(const PreparedContinuousGeometry &proof, const MotionState &boundary,
+                              double blendScale) {
+             m_diagnostics.maximumRollingSuffixProbePieces = std::max(
+@@ -452,11 +468,19 @@
+             probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
+             probe.setProgressCallback(m_compiler.progressCallback());
+             probe.reset(1, boundary.position);
++            const auto beginProof = std::chrono::steady_clock::now();
+             const auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
++            std::fprintf(stderr, "TRACE proof %zu %.12g %.12g %.12g %.12g %.12g %.9g %s\n",
++                preparedTimingPieceCount(proof), boundary.position.x, boundary.position.y, boundary.position.z,
++                boundary.velocity.length(), boundary.acceleration.length(),
++                std::chrono::duration<double>(std::chrono::steady_clock::now() - beginProof).count(),
++                plan && *plan ? "ok" : plan ? "empty" : plan.error().c_str());
+             const auto &stats = probe.lastTimeLawDiagnostics();
+             m_diagnostics.timeLaw += stats;
+             m_diagnostics.rollingSuffixProbeTimeLaw += stats;
+             if (plan && *plan) {
++                tracePlan("suffix", **plan);
++
+                 return true;
+             }
+
+@@ -1087,6 +1111,7 @@
+                             continuous->chunks[chunk].normalMotion.size,
+                             continuous->chunks[chunk].stopTail.size,verified.error()));
+
++                tracePlan("normal", *continuous);
+                 auto representativeCommand=inputs.front().command;
+                 auto representativeMetadata=inputs.front().metadata;
+                 std::vector<ExecutionItem> items;
+@@ -1278,6 +1303,10 @@
+                             candidate.piece,attempt,suffixProof.commands.size(),
+                             suffixProof.pieces.size(),suffixProof.diagnostics.nominalDuration,
+                             split->suffix.diagnostics.nominalDuration));
++                        std::fprintf(stderr, "TRACE cut %zu %u %.9g %zu %zu %zu\n", candidate.piece, attempt,
++                            velocityFraction, m_windowTimingPieces, m_preparedWindow->commands.size(),
++                            m_preparedWindow->commands.capacity() * sizeof(PreparedCommandRecord)
++                                + m_preparedWindow->pieces.capacity() * sizeof(PreparedPathPiece));
+                         if (!proveSuffixStop(suffixProof, boundary, blendScale)) {
+                             // Try the original horizon before reducing the cut speed.
+                             const auto horizon = m_compiler.limits().lookaheadDuration;
+@@ -1311,6 +1340,7 @@
+                             continue;
+                         }
+
++                        std::fprintf(stderr, "TRACE moving\n");
+                         auto inputs=preparedInputs(split->prefix);
+                         m_compiler=std::move(prefixPlanner);
+                         m_continuousBoundary=boundary;
+--- a/src/include/machine/SpscChannel.h
++++ b/src/include/machine/SpscChannel.h
+@@ -41,6 +41,10 @@
+             return true;
+         }
+
++        std::size_t occupancy() const noexcept {
++            return (m_head.load() + STORAGE_SIZE - m_tail.load()) % STORAGE_SIZE;
++        }
++
+         bool empty() const noexcept {
+             return m_tail.load(std::memory_order_relaxed) == m_head.load(std::memory_order_acquire);
+         }
+--- a/src/ProductionExecutorCore.cpp
++++ b/src/ProductionExecutorCore.cpp
+@@ -2,6 +2,25 @@
+
+ #include <algorithm>
+ #include <cmath>
++#include <chrono>
++#include <cstdio>
++
++namespace {
++    struct SimulationTrace {
++        std::size_t spans{}, events{}, markers{}, branches{}, maxSpans{}, maxEvents{}, maxMarkers{}, maxBranches{}, occupied{};
++        double minimum = 1e9, worst{}, seam{};
++        std::size_t ingress{};
++
++        ~SimulationTrace() {
++            std::fprintf(stderr, "TRACE tick %zu %zu %zu %zu %zu %.12g %.12g %.12g\n",
++                maxSpans, maxEvents, maxMarkers, maxBranches, occupied, minimum, worst, seam);
++            std::fprintf(stderr, "TRACE bytes %zu %zu %zu %zu %zu %zu %zu %zu\n",
++                sizeof(ngc::PlanChunk), sizeof(ngc::ExecutionItem), sizeof(ngc::ExecutionEvent),
++                sizeof(ngc::ProductionExecutorCore), sizeof(ngc::ExecutionMarker),
++                sizeof(ngc::AxisPolynomialSpan), sizeof(ngc::PlanChunk::stopTail), ingress);
++        }
++    } trace;
++}
+ #include <limits>
+ #include <stdexcept>
+ #include <type_traits>
+@@ -461,6 +480,9 @@
+     }
+
+     void ProductionExecutorCore::servoTick(const bool shouldPublishSnapshot, const bool advanceExecution) noexcept {
++        const auto started = std::chrono::steady_clock::now();
++        trace.ingress = sizeof(IngressRecord);
++        trace.spans = trace.events = trace.markers = trace.branches = 0;
+         const auto startingChunk = m_snapshot.activeChunk;
+         m_tickObservation = {};
+         serviceDemand();
+@@ -494,6 +516,16 @@
+             || m_snapshot.state == BackendState::Disabled) {
+             publishSnapshot();
+         }
++
++        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
++        trace.worst = std::max(trace.worst, elapsed);
++        if (trace.branches) {
++            trace.seam = std::max(trace.seam, elapsed);
++        }
++        trace.maxSpans = std::max(trace.maxSpans, trace.spans);
++        trace.maxEvents = std::max(trace.maxEvents, trace.events);
++        trace.maxMarkers = std::max(trace.maxMarkers, trace.markers);
++        trace.maxBranches = std::max(trace.maxBranches, trace.branches);
+     }
+
+     void ProductionExecutorCore::reportHostFault(
+@@ -2596,6 +2628,7 @@
+     }
+
+     void ProductionExecutorCore::completeSpan() noexcept {
++        ++trace.spans;
+         m_spanElapsed = 0.0;
+         ++m_span;
+         const auto count = m_stopping
+@@ -2798,6 +2831,10 @@
+         if (!m_events.tryPush(event)) {
+             fault(EVENT_OVERFLOW_FAULT);
+         }
++        ++trace.events;
++        trace.markers += std::holds_alternative<ExecutionMarkerReached>(event);
++        trace.branches += std::holds_alternative<BranchSelected>(event);
++        trace.occupied = std::max(trace.occupied, m_events.occupancy());
+     }
+
+     void ProductionExecutorCore::faultSoftLimit() noexcept {
+@@ -2940,6 +2977,10 @@
+             ? m_snapshot.activeNormalMotionRemainingSeconds
+                 + m_snapshot.queuedNormalMotionSeconds
+             : 0.0;
++        if (m_snapshot.committedNormalMotionSeconds > 0 && m_active && std::holds_alternative<PlanChunk>(m_planSlots[*m_active].item)
++            && activeChunk().stopTailPolicy == StopTailPolicy::ContinuationRequired) {
++            trace.minimum = std::min(trace.minimum, m_snapshot.committedNormalMotionSeconds);
++        }
+     }
+
+     PlanChunk &ProductionExecutorCore::activeChunk() noexcept {

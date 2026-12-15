@@ -1,0 +1,110 @@
+--- a/src/include/machine/TrajectoryPlanner.h
++++ b/src/include/machine/TrajectoryPlanner.h
+@@ -2,6 +2,7 @@
+
+ #include <algorithm>
+ #include <array>
++#include <atomic>
+ #include <chrono>
+ #include <cmath>
+ #include <cstddef>
+@@ -26,6 +27,7 @@
+ #include "evaluator/InterpreterSession.h"
+
+ namespace ngc {
++    inline std::atomic<bool> measuringWindow{false};
+     // Compatibility input retained for the current command-window planner.
+     // PreparedCommandRecord is the transport representation; conversion into
+     // this value is deliberately owned by the planning side.
+@@ -1088,6 +1090,10 @@
+             if(!allContinuous||(!m_preparedWindow&&m_window.size()<2&&!movingBoundary))
+                 return planOne();
+             const auto started=std::chrono::steady_clock::now();
++            struct SolveObservation {
++                SolveObservation() { measuringWindow = true; }
++                ~SolveObservation() { measuringWindow = false; }
++            } observation;
+             constexpr double DEFAULT_BLEND_SCALE=0.001;
+             const auto pathTolerance=m_preparedWindow
+                 ?m_preparedWindow->commands.front().metadata.pathTolerance
+--- a/src/ProductionExecutorCore.cpp
++++ b/src/ProductionExecutorCore.cpp
+@@ -10,8 +10,16 @@
+         std::size_t spans{}, events{}, markers{}, branches{}, maxSpans{}, maxEvents{}, maxMarkers{}, maxBranches{}, occupied{};
+         double minimum = 1e9, worst{}, seam{};
+         std::size_t ingress{};
++        using Clock = std::chrono::steady_clock;
++        Clock::time_point publish{}, consume{}, rest{};
++        double speed{};
++        ngc::ExecutorDemandMode mode = ngc::ExecutorDemandMode::Disabled;
+
+         ~SimulationTrace() {
++            std::fprintf(stderr, "CONTROL mode=%d published=%lld consumed=%lld held=%lld speed=%g\n",
++                static_cast<int>(mode), static_cast<long long>(publish.time_since_epoch().count()),
++                static_cast<long long>(consume.time_since_epoch().count()),
++                static_cast<long long>(rest.time_since_epoch().count()), speed);
+             std::fprintf(stderr, "TRACE tick %zu %zu %zu %zu %zu %.12g %.12g %.12g\n",
+                 maxSpans, maxEvents, maxMarkers, maxBranches, occupied, minimum, worst, seam);
+             std::fprintf(stderr, "TRACE bytes %zu %zu %zu %zu %zu %zu %zu %zu\n",
+@@ -401,6 +409,10 @@
+         }
+         m_lastPublishedDemandGeneration.store(
+             demand.generation, std::memory_order_relaxed);
++        if ((demand.mode == ExecutorDemandMode::FeedHold || demand.mode == ExecutorDemandMode::Stop)
++            && trace.publish == SimulationTrace::Clock::time_point{}) {
++            trace.publish = SimulationTrace::Clock::now();
++        }
+         m_demandMailbox.publish(demand);
+
+         return DemandPublishResult::Published;
+@@ -518,6 +530,10 @@
+         }
+
+         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
++        if (trace.consume != SimulationTrace::Clock::time_point{} && trace.rest == SimulationTrace::Clock::time_point{}
++            && m_snapshot.state == BackendState::Held) {
++            trace.rest = SimulationTrace::Clock::now();
++        }
+         trace.worst = std::max(trace.worst, elapsed);
+         if (trace.branches) {
+             trace.seam = std::max(trace.seam, elapsed);
+@@ -732,6 +748,12 @@
+             return;
+         }
+
++        if ((demand.mode == ExecutorDemandMode::FeedHold || demand.mode == ExecutorDemandMode::Stop)
++            && trace.consume == SimulationTrace::Clock::time_point{}) {
++            trace.consume = SimulationTrace::Clock::now();
++            trace.speed = m_snapshot.commanded.velocity.length();
++            trace.mode = demand.mode;
++        }
+         m_demand = demand;
+         m_demandEstablished = true;
+         m_snapshot.acknowledgedDemandGeneration = demand.generation;
+--- a/tools/ngc_simulation_diagnostic.cpp
++++ b/tools/ngc_simulation_diagnostic.cpp
+@@ -724,10 +724,24 @@
+     ngc::SpanId lastSpan=0;
+     std::string lastPlan;
+     auto lastReport=std::chrono::steady_clock::now();
++    const auto control = std::getenv("NGC_PHASE1_CONTROL");
++    bool requested = false;
+     auto reportedWorstWindow=0.0;
+     auto automaticResumes=std::size_t{0};
+     for(;;) {
+         const auto snapshot=worker.snapshot();
++        if (control && !requested && snapshot.trajectoryBackendVelocity > 0 && ngc::measuringWindow.load()) {
++            const auto start = std::chrono::steady_clock::now();
++            const auto result = std::string_view(control) == "hold" ? worker.feedHold(authority) : worker.stop(authority);
++            const auto finish = std::chrono::steady_clock::now();
++            std::fprintf(stderr, "REQUEST %s %lld %lld accepted=%d in_solve=%d\n", control,
++                static_cast<long long>(start.time_since_epoch().count()), static_cast<long long>(finish.time_since_epoch().count()),
++                static_cast<bool>(result), ngc::measuringWindow.load());
++            requested = true;
++        }
++        if (requested && (snapshot.status == ngc::SimulationStatus::Paused || snapshot.status == ngc::SimulationStatus::Stopped)) {
++            break;
++        }
+         if(snapshot.trajectoryPlanning.maximumContinuousHorizonSeconds
+                 >reportedWorstWindow+0.01) {
+             reportedWorstWindow=

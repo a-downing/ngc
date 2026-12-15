@@ -7230,6 +7230,49 @@ G1 F60 X2
                     "constant-speed line duration should be distance divided by feed");
     }
 
+    void testIndependentTailRejectsFeasibleOnPathStop() {
+        ngc::TrajectoryLimits limits;
+        limits.pathAcceleration = 4.0;
+        limits.pathJerk = 20.0;
+        limits.axisPosition.maximum.x = 1.31;
+
+        ngc::MotionState boundary{};
+        boundary.position.x = 1.0;
+        boundary.velocity.x = 1.0;
+        ngc::position_t end{};
+        end.x = 1.30;
+        const auto line = [](const ngc::position_t from, const ngc::position_t to) {
+            std::array<ngc::PreparedCommandRecord, 1> commands{};
+            commands.front().id = 1;
+            commands.front().command = ngc::MoveLine{from, to, 120.0};
+            auto geometry = ngc::prepareContinuousGeometry(commands, 0.01, from);
+            require(geometry.has_value(), geometry ? "" : geometry.error());
+
+            return std::move(*geometry);
+        };
+
+        ngc::TrajectoryCompiler compiler(limits);
+        compiler.reset(1, boundary.position);
+        const auto suffix = compiler.compileContinuous(line(boundary.position, end), 0.01, boundary);
+        require(suffix && *suffix, suffix ? "missing on-path stop" : suffix.error());
+        const auto &rest = (*suffix)->chunks.back().branchState;
+        requireNear(rest.position.x, end.x, "on-path stop missed its endpoint");
+        require(rest.velocity.length() == 0 && rest.acceleration.length() == 0, "on-path stop did not reach rest");
+
+        const auto prefix = line({}, boundary.position);
+        compiler.reset(2);
+        const auto rejected = compiler.compileContinuous(prefix, 0.01, std::nullopt, boundary);
+        require(!rejected && rejected.error().contains("stop-tail") && rejected.error().contains("axis X"),
+                rejected ? "infeasible independent tail was accepted" : rejected.error());
+
+        limits.axisPosition.maximum.x = 2.0;
+        ngc::TrajectoryCompiler reference(limits);
+        reference.reset(3);
+        const auto accepted = reference.compileContinuous(prefix, 0.01, std::nullopt, boundary);
+        require(accepted && *accepted, accepted ? "missing reference prefix" : accepted.error());
+        require((*accepted)->chunks.back().stopState.position.x > 1.31, "reference independent tail should exceed X travel");
+    }
+
     void testTrajectoryCompilerRejectsAxisPositionLimitViolations() {
         ngc::TrajectoryLimits limits;
         limits.axisPosition.minimum.x = -1.0;
@@ -9651,6 +9694,7 @@ int main() {
 #endif
         testExactStopPlannerCompilesLinesAndArcs();
         testTrajectoryCompilerRejectsAxisPositionLimitViolations();
+        testIndependentTailRejectsFeasibleOnPathStop();
         testInfiniteJerkTrajectoryTimeMatchesAnalyticLine();
         testExactStopPlannerEnforcesIndependentAxisLimits();
         testPreparedArcJunctionMatchesSourceCurvature();

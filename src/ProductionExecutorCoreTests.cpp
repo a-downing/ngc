@@ -1013,6 +1013,119 @@ namespace {
                     "terminal stop did not reach its declared state");
     }
 
+    ngc::PlanChunk legacyPacket(const std::size_t index, const std::size_t markerCount) {
+        auto chunk = linearChunk(20, 201 + index, index == 0 ? 0 : 300 + index,
+                                 301 + index, 401 + 2 * index, index, index + 1, 0.25);
+        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        for (std::size_t i = 0; i < markerCount; ++i) {
+            require(chunk.markers.push({1 + index * markerCount + i, 0, 1.0}), "legacy packet marker did not fit");
+        }
+
+        return chunk;
+    }
+
+    void testLegacyNinthPacketDeadline() {
+        constexpr auto slots = ngc::ProductionExecutorCore::PLAN_CAPACITY;
+        for (const auto timely : {true, false}) {
+            auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
+            initialize(*core, 20);
+            for (std::size_t i = 0; i < slots; ++i) {
+                require(core->tryPublish(legacyPacket(i, 1)) == ngc::PublishResult::Published, "initial packet did not fit");
+            }
+
+            auto last = legacyPacket(slots, 1);
+            last.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+            require(core->tryPublish(last) == ngc::PublishResult::Full, "ninth packet unexpectedly resident");
+            require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
+            for (std::size_t i = 1; i < slots; ++i) {
+                core->servoTick();
+            }
+
+            if (timely) {
+                require(core->tryPublish(last) == ngc::PublishResult::Published, "decision tick publication failed");
+            }
+            core->servoTick();
+            const auto decision = latestSnapshot(*core);
+            require((decision.stopBranchRemainingSeconds > 0 && decision.activeNormalMotionRemainingSeconds == 0) == !timely,
+                    "wrong decision at last resident packet");
+            if (!timely) {
+                require(core->tryPublish(last) == ngc::PublishResult::Published, "late ingress publication failed");
+            } else {
+                core->servoTick();
+            }
+            core->servoTick();
+
+            const auto result = latestSnapshot(*core);
+            const auto events = takeEvents(*core);
+            const auto markers = selectEvents<ngc::ExecutionMarkerReached>(events);
+            const auto branches = selectEvents<ngc::BranchSelected>(events);
+            const auto executed = slots + (timely ? 1 : 0);
+            require(markers.size() == executed && branches.size() == executed, "unexpected packet effects");
+            for (std::size_t i = 0; i < executed; ++i) {
+                require(markers[i].marker == i + 1, "legacy marker out of order");
+                require(branches[i].choice == (i + 1 == executed ? ngc::BranchChoice::Stop : ngc::BranchChoice::Continue),
+                        "legacy packet selected wrong branch");
+            }
+            requireNear(result.commanded.position.x, executed, "late packet changed stop endpoint");
+            require(result.state == (timely ? ngc::BackendState::Held : ngc::BackendState::Faulted)
+                        && result.faultCode == (timely ? 0 : ngc::PLAN_UNDERRUN_FAULT),
+                    "late ingress must not rescue a selected underrun tail");
+        }
+    }
+
+    void testLegacyRoundedEndpointMarker() {
+        constexpr double duration = 1e-5;
+        auto core = std::make_unique<ngc::ProductionExecutorCore>(duration);
+        initialize(*core, 20);
+
+        auto first = linearChunk(20, 201, 0, 301, 401, 0, duration, duration);
+        auto second = linearChunk(20, 202, 301, 302, 403, duration, 2 * duration, duration);
+        require(duration * first.normalMotion[0].inverseDuration < 1.0, "fixture lost endpoint rounding");
+        require(first.markers.push({501, 0, 1.0}) && second.markers.push({502, 0, 0.0}), "seam markers did not fit");
+        require(core->tryPublish(first) == ngc::PublishResult::Published && core->tryPublish(second) == ngc::PublishResult::Published,
+                "rounded endpoint fixture did not fit");
+        require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
+
+        core->servoTick();
+        const auto events = takeEvents(*core);
+        const auto markers = selectEvents<ngc::ExecutionMarkerReached>(events);
+        const auto branches = selectEvents<ngc::BranchSelected>(events);
+        require(branches.size() == 1 && branches.front().choice == ngc::BranchChoice::Continue, "missed the exact tick seam");
+        // Characterize the legacy loss. Replace this expectation when the cursor is corrected.
+        require(markers.size() == 1 && markers.front().marker == 502, "review legacy endpoint marker loss");
+
+        core->servoTick();
+        require(selectEvents<ngc::ExecutionMarkerReached>(takeEvents(*core)).empty(), "endpoint marker was deferred");
+    }
+
+    void testLegacyBlockedEventDrain() {
+        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
+        initialize(*core, 20);
+        require(core->tryPublish(legacyPacket(0, ngc::MAX_EXECUTION_MARKERS_PER_CHUNK)) == ngc::PublishResult::Published,
+                "initial dense packet did not fit");
+        require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
+
+        constexpr std::uint32_t legacyEventOverflowFault = 1;
+        // Refill one successor per tick while the event consumer is suspended.
+        for (std::size_t i = 1; i <= 9; ++i) {
+            require(core->tryPublish(legacyPacket(i, ngc::MAX_EXECUTION_MARKERS_PER_CHUNK)) == ngc::PublishResult::Published,
+                    "dense successor did not fit");
+            core->servoTick();
+            const auto snapshot = latestSnapshot(*core);
+            if (i < 9) {
+                require(snapshot.state == ngc::BackendState::Running, "early event pressure fault");
+            } else {
+                require(snapshot.state == ngc::BackendState::Faulted && snapshot.faultCode == legacyEventOverflowFault,
+                        "expected legacy event overflow on ninth dense packet");
+            }
+        }
+
+        const auto events = takeEvents(*core);
+        require(events.size() == ngc::ProductionExecutorCore::EVENT_CAPACITY, "event ring did not fill");
+        require(selectEvents<ngc::BackendFault>(events).empty(), "full ring unexpectedly delivered fault event");
+        require(!core->outputState().executorEnabled, "overflow left executor enabled");
+    }
+
     void testRequiredContinuationUnderrunFaultsAfterStopTail() {
         auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
         initialize(*core, 20);
@@ -3391,6 +3504,9 @@ int main() {
         testEnabledResetRetainsPoweredHeldState();
         testFirstPlanMustStartAtRetainedPosition();
         testContinuationMarkersAndTerminalStop();
+        testLegacyNinthPacketDeadline();
+        testLegacyBlockedEventDrain();
+        testLegacyRoundedEndpointMarker();
         testRequiredContinuationUnderrunFaultsAfterStopTail();
         testScheduledSpindleEventsFollowExecutionCursor();
         testAbortSuppressesFutureScheduledEvents();
