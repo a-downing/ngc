@@ -37,6 +37,8 @@ namespace ngc {
             Entry entry;
             std::uint64_t predecessor;
             DemandGeneration run;
+
+            bool operator==(const Identity &) const = default;
         };
 
         struct Work {

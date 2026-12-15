@@ -2563,6 +2563,9 @@ public:
         } else {
             ImGui::TextUnformatted("Spindle: Stopped");
         }
+        if (simulation.supplyHeld) {
+            ImGui::TextWrapped("Waiting for planned motion. Motion can restart automatically under Run.");
+        }
         ImGui::Text("Owner: %s    Homed: %zu/%zu joints",
                     ngc::gui::machineActivityName(dro.motionOwner).data(),
                     static_cast<std::size_t>(homed), m_joints.size());

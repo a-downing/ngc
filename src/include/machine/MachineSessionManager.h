@@ -1841,6 +1841,7 @@ private:
                 m_snapshot.trajectoryPlanningActivitySeconds=
                     m_machineSession.driver().planningActivitySeconds();
                 m_snapshot.trajectoryDriverActivity=m_machineSession.driver().activity();
+                m_snapshot.supplyHeld = m_machineSession.driver().supplyHeld();
                 m_snapshot.trajectoryContinuousPlanSummary=
                     m_machineSession.driver().lastContinuousPlanSummary();
                 m_snapshot.trajectoryContinuousCorrectionHistory=

@@ -284,10 +284,36 @@ namespace ngc {
         return m_next ? Outcome::Candidate : Outcome::Waiting;
     }
 
-    bool WindowPlanningCoordinator::bindUpload(Pool::Handle handle) {
-        if (m_upload || !candidate() || !handle.session || !handle.generation || handle.slot >= Pool::SLOTS) {
+    bool WindowPlanningCoordinator::acknowledgeRest(WindowId window, BranchSequence branch, const MotionState &state) {
+        if (!m_alternative || !m_active || !m_active->stopped || m_active->plan->window->id != window) {
             return false;
         }
+        auto &cursor = *m_active->stopped;
+        if (branch != cursor.branch || !((cursor.emitted.position - state.position).length() <= 1e-8)
+                || !(state.velocity.length() == 0) || !(state.acceleration.length() == 0)) {
+            return false;
+        }
+        if (m_next) {
+            const auto &entry = m_next->plan->window->entry;
+            if (!((entry.position - state.position).length() <= 1e-8) || !(entry.velocity.length() <= 1e-10)
+                    || !(entry.acceleration.length() <= 1e-10)
+                    || std::get<PlanChunk>(m_next->plan->items.front()).predecessorBranch != branch) {
+                return false;
+            }
+        }
+        cursor.solver = cursor.emitted = state;
+        selectBoundary(cursor);
+        m_acknowledged = true;
+
+        return true;
+    }
+
+    bool WindowPlanningCoordinator::bindUpload(Pool::Handle handle, DemandGeneration restartRun) {
+        const bool eligible = restartRun ? m_acknowledged && recovery() : candidate() != nullptr;
+        if (m_upload || !eligible || !handle.session || !handle.generation || handle.slot >= Pool::SLOTS) {
+            return false;
+        }
+        m_restartRun = restartRun;
         m_upload = handle;
 
         return true;
@@ -298,6 +324,10 @@ namespace ngc {
             return false;
         }
         m_upload.reset();
+        if (std::exchange(m_restartRun, 0)) {
+            m_next.reset();
+            m_dirty = true;
+        }
 
         return true;
     }
@@ -308,7 +338,7 @@ namespace ngc {
     }
 
     WindowPlanningCoordinator::Plan WindowPlanningCoordinator::recovery() const {
-        return m_next && !m_solving && m_alternative ? m_next->plan : nullptr;
+        return m_next && !m_solving && !m_upload && m_alternative ? m_next->plan : nullptr;
     }
 
     void WindowPlanningCoordinator::promote() {
@@ -316,6 +346,8 @@ namespace ngc {
             return;
         }
         m_active = std::exchange(m_next, std::nullopt);
+        m_alternative = false;
+        m_acknowledged = false;
         m_later.clear();
         m_dirty = true;
         if (m_active->alternative) {
@@ -347,6 +379,9 @@ namespace ngc {
             return false;
         }
         if (reply.status != Pool::Status::Ok && reply.status != Pool::Status::Activated) {
+            if (m_restartRun) {
+                return cancelled(reply.handle);
+            }
             m_upload.reset();
             // Feed Hold may close initial admission before the first tick.
             // The original slices are still owned. Rebuild with fresh IDs.
@@ -356,16 +391,21 @@ namespace ngc {
             }
             return true;
         }
-        if (!m_next || m_alternative || reply.status != Pool::Status::Activated) {
+        if (!m_next || reply.status != Pool::Status::Activated) {
             return false;
         }
         const auto &window = *m_next->plan->window;
-        if (reply.id.window != window.id || m_next->activated || reply.id.run
-                || reply.id.predecessor != window.predecessor.value_or(0)
-                || reply.id.entry != (m_active ? Pool::Entry::Moving : Pool::Entry::Initial)) {
+        const auto kind = m_alternative ? Pool::Entry::Restart : (m_active ? Pool::Entry::Moving : Pool::Entry::Initial);
+        if (reply.id.window != window.id || m_next->activated || reply.id.run != m_restartRun
+                || (m_alternative && (!m_acknowledged || !m_restartRun))
+                || reply.id.predecessor != (m_alternative ? m_active->plan->window->id : window.predecessor.value_or(0))
+                || reply.id.entry != kind) {
             return false;
         }
         m_upload.reset();
+        if (std::exchange(m_restartRun, 0)) {
+            m_next->selected = true;
+        }
         m_next->activated = true;
         promote();
 

@@ -35,7 +35,8 @@ namespace ngc {
         std::expected<Outcome, std::string> finish();
         // The publisher binds its private reservation before staging. Keep
         // that ticket until activation, final rejection or quiescent cancel.
-        bool bindUpload(Pool::Handle handle);
+        bool acknowledgeRest(WindowId window, BranchSequence branch, const MotionState &state);
+        bool bindUpload(Pool::Handle handle, DemandGeneration restartRun = 0);
         bool cancelled(Pool::Handle handle);
         Plan candidate() const;
         Plan recovery() const;
@@ -75,6 +76,8 @@ namespace ngc {
         bool m_obsolete = false;
         std::deque<PreparedGeometrySlice> m_later;
         std::optional<Pool::Handle> m_upload;
+        DemandGeneration m_restartRun = 0;
+        bool m_acknowledged = false;
         std::optional<Window> m_active;
         std::optional<Window> m_next;
         std::optional<std::string> m_streamFailure;

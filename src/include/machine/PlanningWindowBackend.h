@@ -37,7 +37,9 @@ namespace ngc {
         virtual ~PlanningWindowBackend() = default;
         virtual WindowOwnership ownership() const noexcept = 0;
         virtual bool requestWindows(EpochId epoch) noexcept = 0;
-        virtual bool requestLegacy(EpochId epoch) noexcept = 0;
+        // Only confirmed exhaustion of the selected prepared chain may
+        // release a live supply boundary. Zero requests ordinary handoff.
+        virtual bool requestLegacy(EpochId epoch, std::uint64_t completedSupply = 0) noexcept = 0;
         virtual std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) = 0;
         virtual Pool::Status stage(Pool::Handle handle, unsigned index) = 0;
         virtual Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) = 0;

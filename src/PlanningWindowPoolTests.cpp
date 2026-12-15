@@ -64,12 +64,14 @@ namespace {
     }
 
     struct DriverFixture {
+        explicit DriverFixture(TrajectoryLimits limits = {}) : driver(sim, demand, forward, feedback, cancelled, limits, 2) { }
+
         SimulationExecutor sim{0.001, MachineConfiguration{}, SimulationWindowMode::Shared};
         ExecutorDemandController demand{sim};
         PreparedGeometryForwardChannel forward;
         GeometryFeedbackChannel feedback;
         std::atomic<bool> cancelled{false};
-        PreparedTrajectoryExecutionDriver driver{sim, demand, forward, feedback, cancelled, {}, 2};
+        PreparedTrajectoryExecutionDriver driver;
         PresentationTracker tracker;
         std::vector<PreparedCommandId> markers;
         std::vector<ChunkId> entered;
@@ -82,12 +84,12 @@ namespace {
             check(forward.tryPush(std::make_unique<PreparedStreamMessage>(std::move(message))), "fixture forward channel");
         }
 
-        void start() {
+        void start(unsigned lines = 8, bool close = true) {
             check(driver.begin() && driver.windowEnabled(), "shared driver start");
             PreparedCommandRecord spindle;
             spindle.id = 1;
             send(PreparedStandaloneCommand{.command = spindle, .displayGeometry = {}});
-            for (unsigned i = 1; i <= 8; ++i) {
+            for (unsigned i = 1; i <= lines; ++i) {
                 auto slice = lineSlice(i);
                 auto &piece = slice.pieces.front();
                 piece.primaryCommand = piece.sourceCommands.front() = piece.activationStations.front().command = i + 1;
@@ -97,6 +99,9 @@ namespace {
                 send(PreparedBlockLifecycleMessage{.lifecycle = {{i, "motion", "test", static_cast<int>(i)},
                     BlockLifecyclePhase::Completed}, .throughCommand = i + 1});
                 send(std::move(slice));
+            }
+            if (!close) {
+                return;
             }
             send(PreparedBlockLifecycleMessage{.lifecycle = {{9, "outer", "test", 9}, BlockLifecyclePhase::Completed},
                 .throughCommand = 9});
@@ -135,8 +140,8 @@ namespace {
             }
         }
 
-        void untilMoving() {
-            start();
+        void untilMoving(unsigned lines = 8, bool close = true) {
+            start(lines, close);
             for (unsigned i = 0; i < 1000 && entered.empty(); ++i) {
                 service();
                 sim.advanceTick();
@@ -184,6 +189,69 @@ namespace {
                     "probe reconciliation and final Idle");
                 (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
                 check(session.powerOff(), "shared session power off");
+                return;
+            }
+        }
+        throw std::runtime_error(session.driver().activity());
+    }
+
+    void sessionRecovery(bool stopDuringSolve) {
+        MachineConfiguration configuration;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
+        check(session.powerOn(), "power recovery session");
+        std::string program = "G20 G91 G64 P0.0001\nM3 S500\nG1 F60\n";
+        for (unsigned i = 0; i < 820; ++i) {
+            program += "X0.01\n";
+        }
+        program += "M0\nM5\nM2\n";
+        check(session.beginExecutionEpoch(StartProgram{.programs = {{program, "recovery.ngc"}}}, {}).has_value(),
+            "start recovery session");
+        bool queued = false;
+        bool paused = false;
+        bool supplied = false;
+        double rest = 0;
+        session.driver().setPlanningProgressCallback([&] {
+            if (stopDuringSolve && !queued && session.driver().supplyHeld()) {
+                queued = session.coordinator().commands().tryPush(Stop{});
+            }
+        });
+        ExecutionSnapshot snapshot{};
+        for (unsigned i = 0; i < 20000; ++i) {
+            // Withhold NRT service for the entire resident route.
+            runtime.advanceImmediate(session.driver().windowOutstanding() ? 12.0 : 0.01);
+            runtime.endpoint().tryTakeSnapshot(snapshot);
+            const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                [](auto update) { update(); }, [](const auto &, const ExecutionItem &, const auto &, auto) {});
+            if (result.update.error) {
+                throw std::runtime_error(*result.update.error);
+            }
+            if (session.driver().supplyHeld() && !supplied) {
+                supplied = true;
+                rest = snapshot.commanded.position.x;
+                check(rest > 0 && rest < 8.2 && session.presentationTracker().snapshot().spindleRunning,
+                    "intermediate supply wait retains spindle");
+            }
+            if (result.update.state == ProgramOperationState::Paused) {
+                check(!stopDuringSolve && supplied && !paused && std::abs(snapshot.commanded.position.x - 8.2) < 1e-8,
+                    "M0 visible only after recovered route");
+                paused = true;
+                check(session.coordinator().commands().tryPush(Resume{}), "resume recovered M0");
+            }
+            if (result.update.state == ProgramOperationState::StopComplete) {
+                check(queued && supplied && snapshot.commanded.position.x == rest && !session.driver().windowOutstanding(),
+                    "Stop queued during recovery solve prevents departure");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Stopped);
+                check(session.powerOff(), "power off stopped session");
+
+                return;
+            }
+            if (result.update.state == ProgramOperationState::Completed) {
+                check(paused && snapshot.demandedMode == ExecutorDemandMode::Idle
+                    && !session.presentationTracker().snapshot().spindleRunning, "recovered session reaches final Idle");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+                check(session.powerOff(), "power off recovered session");
+
                 return;
             }
         }
@@ -282,6 +350,76 @@ namespace {
         check(f.driver.state() == PreparedDriverState::Completed && f.completed == 10, "legacy after terminal");
     }
 
+    void driverExhaustion(bool more) {
+        TrajectoryLimits limits;
+        limits.lookaheadDuration = 100;
+        DriverFixture f(limits);
+        f.untilMoving(4, false);
+        for (unsigned i = 0; i < 50000 && f.sim.currentSnapshot().state == BackendState::Running; ++i) {
+            f.sim.advanceTick();
+        }
+        for (unsigned i = 0; i < 8; ++i) {
+            f.service();
+            f.sim.advanceTick();
+        }
+        check(f.driver.supplyHeld() && f.completed == 5 && !f.driver.hasPendingPublication(), "open exhausted chain waits");
+        const auto entered = f.entered.size();
+        if (more) {
+            auto slice = lineSlice(5);
+            auto &piece = slice.pieces.front();
+            piece.primaryCommand = piece.sourceCommands.front() = piece.activationStations.front().command = 6;
+            piece.completesThrough = 6;
+            slice.commands.front().id = 6;
+            slice.commands.front().presentation.modalGCodes = {"6"};
+            f.send(std::move(slice));
+        }
+        f.send(PreparedContinuousEnd{.chain = 1});
+        f.send(PreparedProgramPause{.pause = 1});
+        for (unsigned i = 0; i < 15000 && f.driver.state() != PreparedDriverState::ProgramPaused; ++i) {
+            f.service();
+            f.sim.advanceTick();
+        }
+        check(f.driver.state() == PreparedDriverState::ProgramPaused && !f.driver.windowOutstanding()
+            && (more ? f.entered.size() > entered : f.entered.size() == entered)
+            && std::abs(f.sim.currentSnapshot().commanded.position.x - (more ? 40 : 32)) < 1e-8,
+            "confirmed end releases M0 only after any later geometry executes");
+    }
+
+    void driverRestartHold(bool submitted) {
+        DriverFixture f;
+        f.untilMoving();
+        for (unsigned i = 0; i < 60000 && f.sim.currentSnapshot().state == BackendState::Running; ++i) {
+            f.sim.advanceTick();
+        }
+        for (unsigned i = 0; i < 16 && !f.driver.hasPendingPublication(); ++i) {
+            f.service();
+        }
+        check(f.driver.supplyHeld() && f.driver.hasPendingPublication(), "recovery staged at supply rest");
+        const auto entered = f.entered.size();
+        if (submitted) {
+            f.service();
+            check(!f.driver.hasPendingPublication(), "restart committed after yield");
+            f.sim.serviceImmediate();
+        }
+        check(f.demand.request(1, ExecutorDemandMode::FeedHold), "hold restart");
+        for (unsigned i = 0; i < 8; ++i) {
+            f.sim.advanceTick();
+            f.service();
+        }
+        check(f.driver.supplyHeld() && !f.driver.hasPendingPublication() && f.entered.size() == entered
+            && f.feedback.size() == 0, "Hold retains S without activation");
+        check(f.demand.request(1, ExecutorDemandMode::Run), "explicit resume at supply rest");
+        f.service();
+        check(!f.driver.hasPendingPublication(), "no publication before renewed acknowledgement");
+        PreparedFeedbackMessage result;
+        for (unsigned i = 0; i < 80000 && !f.feedback.tryPop(result); ++i) {
+            f.sim.advanceTick();
+            f.service();
+        }
+        check(result && std::holds_alternative<ReleaseSynchronization>(*result) && f.completed == 9
+            && f.markers.size() == 8 && !f.driver.windowOutstanding(), "fresh recovery after hold");
+    }
+
     void driverStarvation(bool partial) {
         DriverFixture f;
         f.untilMoving();
@@ -305,16 +443,38 @@ namespace {
         check(f.demand.request(1, ExecutorDemandMode::Run), "repeat Run");
         for (unsigned i = 0; i < 10; ++i) {
             f.sim.advanceTick();
-            f.service();
+            f.service(false);
         }
         check(f.driver.supplyHeld() && f.sim.currentSnapshot().commanded.position.x == rest.x
             && f.feedback.size() == 0, "Run cannot release supply hold");
-        check(f.demand.request(1, ExecutorDemandMode::Stop), "stop supply hold");
-        for (unsigned i = 0; i < 10 && f.driver.windowOutstanding(); ++i) {
-            f.sim.advanceTick();
-            f.service(false);
+        if (partial) {
+            check(f.demand.request(1, ExecutorDemandMode::Stop), "stop supply hold");
+            for (unsigned i = 0; i < 10 && f.driver.windowOutstanding(); ++i) {
+                f.sim.advanceTick();
+                f.service(false);
+            }
+            check(!f.driver.windowOutstanding() && f.feedback.size() == 0 && f.driver.begin(2), "clean next epoch after Stop");
+
+            return;
         }
-        check(!f.driver.windowOutstanding() && f.feedback.size() == 0 && f.driver.begin(2), "clean next epoch after Stop");
+
+        unsigned waits = 1;
+        PreparedFeedbackMessage result;
+        for (unsigned i = 0; i < 200 && !f.feedback.tryPop(result); ++i) {
+            f.service();
+            f.sim.advanceTick();
+            if (f.sim.currentSnapshot().state == BackendState::Running) {
+                for (unsigned tick = 0; tick < 80000 && f.sim.currentSnapshot().state == BackendState::Running; ++tick) {
+                    f.sim.advanceTick();
+                }
+                f.service(false);
+                waits += f.driver.supplyHeld();
+            }
+        }
+        check(waits >= 2 && result && std::holds_alternative<ReleaseSynchronization>(*result)
+            && !f.driver.windowOutstanding() && f.markers.size() == 8 && f.completed == 9
+            && f.tracker.snapshot().completedBlocks.size() == 9 && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8,
+            "repeated starvation preserves all selected activations and closures");
     }
 
     using Coordinator = WindowPlanningCoordinator;
@@ -435,6 +595,15 @@ namespace {
             sim.advanceTick();
         }
         check(writer.returned(h) && sim.currentSnapshot().state == BackendState::Held, "private solve cannot restart");
+        const auto branch = stop.chunks.back().branch;
+        const auto id = a->window->id;
+        auto invalid = sim.currentSnapshot().commanded;
+        invalid.velocity.x = 1e-8;
+        check(!owner.acknowledgeRest(id, branch, invalid), "moving tolerance cannot authorize restart");
+        invalid = sim.currentSnapshot().commanded;
+        invalid.position.x += 1e-5;
+        check(!owner.acknowledgeRest(id, branch, invalid) && !owner.acknowledgeRest(id, branch + 1, stop.rest)
+            && !owner.acknowledgeRest(id + 1, branch, stop.rest) && !owner.bindUpload(h, 1), "mismatched rest denied");
     }
 
     void unenteredCandidate() {
@@ -906,6 +1075,9 @@ namespace {
         WindowSnapshot snapshot;
         check(writer.ownership() == WindowOwnership::Windows && writer.tryTakeWindowSnapshot(snapshot)
             && snapshot.phase == WindowPhase::SupplyHeld, "supply rest retains ownership");
+        check(writer.requestLegacy(1, 2), "request closure of wrong supply boundary");
+        sim.serviceImmediate();
+        check(writer.ownership() == WindowOwnership::Windows, "wrong boundary cannot release supply hold");
         check(sim.publishDemand({2, 2, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "new epoch during supply hold");
         sim.advanceTick();
         check(writer.tryTakeWindowSnapshot(snapshot) && snapshot.phase == WindowPhase::SupplyHeld
@@ -1332,6 +1504,83 @@ namespace {
         check(pool.cancel(h) == Status::Ok, "stationary residual");
     }
 
+    void restartProtection(const Fixture &f, ExecutorDemandMode mode, bool activated) {
+        auto core = executor();
+        auto &pool = *core->windowPool();
+        const auto a = timed(f, 1, 1, 0.001);
+        const auto first = submit(pool, a, f.planner);
+        core->servoTick();
+        core->servoTick();
+        reply(pool, first, Status::Ok, a);
+        reply(pool, first, Status::Activated, a);
+        reply(pool, first, Status::Retired, a);
+        effects(*core);
+
+        auto plan = timed(f, 1, 0, 0.1, 2);
+        plan->window->predecessor.reset();
+        std::get<PlanChunk>(plan->items.front()).predecessorBranch = 2;
+        const auto handle = submit(pool, plan, f.planner, Status::Ok, Pool::Identity{1, 2, Entry::Restart, 1, 1});
+        core->serviceImmediate();
+        reply(pool, handle, Status::Ok, plan);
+        if (activated) {
+            core->servoTick();
+            reply(pool, handle, Status::Activated, plan);
+            check(effects(*core).size() == 2, "restart entered before Stop");
+        }
+        demand(*core, 2, mode);
+        for (unsigned i = 0; i < 100 && !pool.returned(handle); ++i) {
+            core->servoTick();
+        }
+        reply(pool, handle, activated ? Status::Retired : Status::Revoked, plan);
+        check(observe(*core).phase == WindowPhase::None && effects(*core).empty()
+            && core->outputState().safeOutputsRequired, "protective demand closes recovery without completion credit");
+    }
+
+    void stationaryRestart(const Fixture &f, bool coalesced) {
+        auto core = executor();
+        auto &pool = *core->windowPool();
+        const auto a = timed(f, 1, 1, 0.001);
+        const auto first = submit(pool, a, f.planner);
+        core->servoTick();
+        core->servoTick();
+        reply(pool, first, Status::Ok, a);
+        reply(pool, first, Status::Activated, a);
+        reply(pool, first, Status::Retired, a);
+        check(observe(*core).phase == WindowPhase::SupplyHeld && !effects(*core).empty(), "selected alternative reached rest");
+
+        const auto recovery = [&](unsigned id, DemandGeneration run) {
+            auto plan = timed(f, 1, 0, 0.002, id);
+            plan->window->id = id;
+            plan->window->predecessor.reset();
+            std::get<PlanChunk>(plan->items.front()).predecessorBranch = 2;
+            auto handle = submit(pool, plan, f.planner, Status::Ok, Pool::Identity{1, id, Entry::Restart, 1, run});
+            core->serviceImmediate();
+            reply(pool, handle, Status::Ok, plan);
+            check(effects(*core).empty(), "restart admission emits no effects");
+
+            return std::pair{plan, handle};
+        };
+        const auto [old, pending] = recovery(2, 1);
+        demand(*core, 2, ExecutorDemandMode::FeedHold);
+        if (!coalesced) {
+            core->servoTick();
+        }
+        demand(*core, 3, ExecutorDemandMode::Run);
+        core->servoTick();
+        reply(pool, pending, Status::Revoked, old);
+        check(pool.returned(pending) && effects(*core).empty() && observe(*core).phase == WindowPhase::SupplyHeld,
+            "generation change revokes restart without consuming rest");
+
+        const auto [fresh, handle] = recovery(3, 3);
+        core->servoTick();
+        reply(pool, handle, Status::Activated, fresh);
+        check(observe(*core).phase == WindowPhase::Normal && effects(*core).size() == 2, "fresh restart and zero marker");
+        core->servoTick();
+        reply(pool, handle, Status::Retired, fresh);
+        check(observe(*core).phase == WindowPhase::Terminal && effects(*core).size() == 4, "restart completes once");
+        check(!pool.reserve(fresh, {1, 3, Entry::Restart, 1, 3}), "reject replay");
+    }
+
     void restart(const Fixture &f) {
         Pool pool(1, 0.001);
         auto plan = packets(f, 1, 0);
@@ -1381,10 +1630,16 @@ namespace {
 int main() {
     try {
         sessionWindows();
+        sessionRecovery(false);
+        sessionRecovery(true);
         driverHoldBeforeAdmission();
         driverCancelled(false);
         driverCancelled(true);
         driverTerminal();
+        driverExhaustion(false);
+        driverExhaustion(true);
+        driverRestartHold(false);
+        driverRestartHold(true);
         driverStarvation(false);
         driverStarvation(true);
         physicalIdentifiers();
@@ -1406,6 +1661,11 @@ int main() {
         delayed(fixture);
         malformed(fixture);
         restart(fixture);
+        stationaryRestart(fixture, false);
+        stationaryRestart(fixture, true);
+        restartProtection(fixture, ExecutorDemandMode::Stop, false);
+        restartProtection(fixture, ExecutorDemandMode::Stop, true);
+        restartProtection(fixture, ExecutorDemandMode::Disabled, false);
         reuse(fixture);
         sharedExecution(fixture);
         sharedSupplyHold(fixture);

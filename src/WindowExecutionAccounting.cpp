@@ -1,12 +1,12 @@
 #include "machine/WindowExecutionAccounting.h"
 
 namespace ngc {
-    void WindowExecutionAccounting::stage(Plan plan, Pool::Handle handle) {
+    void WindowExecutionAccounting::stage(Plan plan, Pool::Handle handle, Pool::Identity identity) {
         const auto id = plan->window->id;
-        if (!plan->window->predecessor) {
+        if (identity.entry == Pool::Entry::Initial) {
             m_selected = id;
         }
-        m_tickets.emplace(id, Ticket{std::move(plan), handle});
+        m_tickets.emplace(id, Ticket{std::move(plan), handle, identity});
     }
 
     bool WindowExecutionAccounting::disposition(const Pool::Disposition &reply, const Plan &plan) {
@@ -15,16 +15,29 @@ namespace ngc {
             return false;
         }
         auto &ticket = found->second;
-        const auto &window = *plan->window;
-        if (ticket.final || reply.id.epoch != window.epoch || reply.id.predecessor != window.predecessor.value_or(0)
-                || reply.id.entry != (window.predecessor ? Pool::Entry::Moving : Pool::Entry::Initial) || reply.id.run) {
+        if (ticket.final || reply.id != ticket.identity) {
             return false;
         }
         if (reply.status == Pool::Status::Ok) {
             return !std::exchange(ticket.admitted, true);
         }
         if (reply.status == Pool::Status::Activated) {
-            return ticket.admitted && !std::exchange(ticket.activated, true);
+            if (!ticket.admitted || std::exchange(ticket.activated, true)) {
+                return false;
+            }
+            if (reply.id.entry == Pool::Entry::Restart) {
+                if (!m_rest || !m_rest->supply || reply.id.predecessor != m_selected) {
+                    return false;
+                }
+                // Complete already reset the physical chunk cursor. Keep the
+                // logical activation and completion watermarks across S.
+                m_selected = reply.id.window;
+                m_rest.reset();
+                m_awaitingRest = false;
+                m_alternative = false;
+            }
+
+            return true;
         }
         ticket.final = true;
 
@@ -177,8 +190,8 @@ namespace ngc {
         return true;
     }
 
-    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch)
-        : m_backend(backend), m_planner(planner), m_coordinator(planner, {}), m_epoch(epoch) { }
+    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand)
+        : m_backend(backend), m_planner(planner), m_demand(demand), m_coordinator(planner, {}), m_epoch(epoch) { }
 
     WindowExecution::~WindowExecution() {
         cancel();
@@ -215,10 +228,13 @@ namespace ngc {
 
     WindowExecution::Result WindowExecution::publish() {
         if (!m_upload) {
-            auto plan = m_coordinator.candidate();
+            const bool restart = m_coordinator.selectedAlternative();
+            auto plan = restart ? m_coordinator.recovery() : m_coordinator.candidate();
             const auto &w = *plan->window;
-            auto handle = m_backend.reserve(plan, {w.epoch, w.id, w.predecessor ? Pool::Entry::Moving : Pool::Entry::Initial,
-                w.predecessor.value_or(0), 0});
+            const auto entry = restart ? Pool::Entry::Restart : (w.predecessor ? Pool::Entry::Moving : Pool::Entry::Initial);
+            const Pool::Identity identity{w.epoch, w.id, entry, restart ? m_accounting.selected() : w.predecessor.value_or(0),
+                restart ? m_authorized : 0};
+            auto handle = m_backend.reserve(plan, identity);
             if (!handle) {
                 const auto &failure = handle.error();
                 if (failure.status == Pool::Status::Busy) {
@@ -227,12 +243,12 @@ namespace ngc {
                 return std::unexpected(std::format("window {} reservation failed: status={} required={} allowed={}",
                     w.id, static_cast<int>(failure.status), failure.required, failure.allowed));
             }
-            if (!m_coordinator.bindUpload(*handle)) {
+            if (!m_coordinator.bindUpload(*handle, identity.run)) {
                 m_backend.cancel(*handle);
                 return std::unexpected("planning window reservation identity mismatch");
             }
-            m_accounting.stage(plan, *handle);
-            m_upload = Upload{std::move(plan), *handle};
+            m_accounting.stage(plan, *handle, identity);
+            m_upload = Upload{std::move(plan), *handle, identity.run};
 
             return true;
         }
@@ -240,6 +256,12 @@ namespace ngc {
         const auto &stop = upload.plan->window->alternative;
         const auto count = upload.plan->items.size() + (stop ? stop->chunks.size() : 0);
         const bool committing = upload.index == count;
+        if (committing && upload.run && !std::exchange(upload.yielded, true)) {
+            // Only a subsequent service pass can renew this generation.
+            m_authorized = 0;
+
+            return false;
+        }
         const auto status = committing ? m_backend.commit(upload.handle, m_planner) : m_backend.stage(upload.handle, upload.index);
         if (status == Pool::Status::Busy) {
             return false;
@@ -250,6 +272,7 @@ namespace ngc {
                 committing ? "commit" : "stage", static_cast<int>(status)));
         }
         if (committing) {
+            m_restartSubmitted = upload.run != 0;
             m_upload.reset();
         } else {
             ++upload.index;
@@ -259,20 +282,53 @@ namespace ngc {
     }
 
     WindowExecution::Result WindowExecution::pump() {
-        if (m_abandoning || m_pending || m_leaving || m_coordinator.selectedAlternative()) {
+        if (m_abandoning || m_pending || m_leaving || m_restartSubmitted || m_error) {
             return false;
         }
-        if (m_upload || m_coordinator.candidate()) {
+        if (m_upload || m_coordinator.candidate() || m_coordinator.recovery()) {
+            if (m_coordinator.selectedAlternative() && (!m_authorized || m_demand.mode() != ExecutorDemandMode::Run
+                    || m_authorized != m_demand.lastGeneration())) {
+                return false;
+            }
             return publish();
         }
         // Classification belongs to the next service pass, after commands
         // and ordered observations have had an opportunity to supersede it.
-        m_pending = m_coordinator.solve() == WindowPlanningCoordinator::Outcome::Pending;
+        const auto outcome = m_coordinator.solve();
+        m_pending = outcome == WindowPlanningCoordinator::Outcome::Pending;
+        m_exhausted |= outcome == WindowPlanningCoordinator::Outcome::Exhausted;
 
         return false;
     }
 
-    void WindowExecution::service(bool abandon, bool holding, const WindowExecutionAccounting::Observer &notify) {
+    void WindowExecution::authorizeRecovery() {
+        m_authorized = 0;
+        WindowSnapshot snapshot;
+        if (m_backend.tryTakeWindowSnapshot(snapshot)) {
+            m_snapshot = snapshot;
+        }
+        if (!supplyHeld() || !m_snapshot || m_snapshot->window != m_accounting.selected()
+                || m_snapshot->phase != WindowPhase::SupplyHeld || m_snapshot->execution.epoch != m_epoch
+                || m_restartSubmitted || m_abandoning || m_error || (!m_upload && !m_accounting.empty())) {
+            return;
+        }
+        const auto &s = m_snapshot->execution;
+        const auto &rest = m_accounting.rest()->commanded;
+        if (s.state != BackendState::Held || s.activeChunk || s.activeJoints || s.queuedExecutionItems
+                || !((s.commanded.position - rest.position).length() == 0)
+                || !m_coordinator.acknowledgeRest(m_snapshot->window, s.lastBranch, s.commanded)) {
+            fail("stationary window recovery does not match selected rest");
+
+            return;
+        }
+        if (m_demand.epoch() == m_epoch && m_demand.mode() == ExecutorDemandMode::Run
+                && s.demandAccepted && s.demandedMode == ExecutorDemandMode::Run
+                && s.acknowledgedDemandGeneration == m_demand.lastGeneration()) {
+            m_authorized = s.acknowledgedDemandGeneration;
+        }
+    }
+
+    void WindowExecution::service(bool abandon, const WindowExecutionAccounting::Observer &notify) {
         using Status = Pool::Status;
         m_abandoning |= abandon;
         if (m_leaving) {
@@ -292,14 +348,22 @@ namespace ngc {
                 if (!m_coordinator.observe(reply)) {
                     fail("unmatched planning window transaction");
                 }
-                const bool heldInitial = holding && reply.status == Status::Stale && reply.id.entry == Pool::Entry::Initial;
-                if (reply.status != Status::Activated && !heldInitial) {
+                const bool restart = reply.id.entry == Pool::Entry::Restart;
+                if (restart) {
+                    m_restartSubmitted = false;
+                }
+                const bool heldInitial = m_demand.mode() == ExecutorDemandMode::FeedHold && reply.status == Status::Stale
+                    && reply.id.entry == Pool::Entry::Initial;
+                const bool retry = restart && (reply.status == Status::Stale || reply.status == Status::Revoked);
+                if (reply.status != Status::Activated && !heldInitial && !retry) {
                     rejection = reply.status;
                 }
             }
         }
         WindowEvent event;
-        while (m_backend.tryTakeWindowEvent(event)) {
+        // A restart is submitted only after the previous route drains. If
+        // activation raced the poll, leave its effects in the bounded ring.
+        while (!m_restartSubmitted && m_backend.tryTakeWindowEvent(event)) {
             if (!m_accounting.observe(event, notify)) {
                 fail("invalid selected planning window effect");
                 continue;
@@ -310,7 +374,7 @@ namespace ngc {
                 fail("invalid moving window decision");
             }
         }
-        if (m_abandoning || m_coordinator.selectedAlternative()) {
+        if (m_abandoning || (m_coordinator.selectedAlternative() && m_upload && !m_upload->run)) {
             cancel();
         }
         if (!m_accounting.drained(m_abandoning || m_error.has_value())) {
@@ -325,8 +389,20 @@ namespace ngc {
                 fail(result.error());
             }
         }
-        if (m_accounting.empty() && !m_upload && (m_abandoning || (!m_error && m_ended && m_accounting.rest() && !supplyHeld()))) {
-            m_leaving = m_backend.requestLegacy(m_epoch);
+        authorizeRecovery();
+        if (m_upload && m_upload->run && m_upload->run != m_authorized) {
+            cancel();
+        }
+        if (m_accounting.empty() && !m_upload) {
+            if (m_abandoning || (!m_error && m_ended && m_accounting.rest() && !supplyHeld())) {
+                m_leaving = m_backend.requestLegacy(m_epoch);
+            } else if (m_authorized && m_ended && m_exhausted) {
+                if (!m_accounting.settled()) {
+                    fail("exhausted supply rest has incomplete command obligations");
+                } else {
+                    m_leaving = m_backend.requestLegacy(m_epoch, m_accounting.selected());
+                }
+            }
         }
     }
 
@@ -335,7 +411,20 @@ namespace ngc {
             return "waiting for legacy ownership";
         }
         if (supplyHeld()) {
-            return "supply held at verified rest; restart disabled";
+            if (m_abandoning) {
+                return "abandoning supply hold";
+            }
+            if (m_demand.mode() == ExecutorDemandMode::FeedHold) {
+                return "supply held awaiting operator Resume";
+            }
+            if (m_restartSubmitted) {
+                return "supply held awaiting automatic restart activation";
+            }
+            if (!m_authorized) {
+                return "supply held awaiting acknowledged Run";
+            }
+
+            return m_upload ? "supply held uploading automatic restart" : "supply held awaiting geometry or automatic restart";
         }
         if (m_coordinator.selectedAlternative()) {
             return "executing on-path alternative";

@@ -185,7 +185,7 @@ namespace ngc {
 
             WindowOwnership ownership() const noexcept override { return owner.load(std::memory_order_acquire); }
             bool requestWindows(EpochId epoch) noexcept override;
-            bool requestLegacy(EpochId epoch) noexcept override;
+            bool requestLegacy(EpochId epoch, std::uint64_t completedSupply) noexcept override;
             std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) override;
             Pool::Status stage(Pool::Handle handle, unsigned index) override { return pool.stage(handle, index); }
             Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) override { return pool.commit(handle, planner); }
@@ -201,6 +201,8 @@ namespace ngc {
             std::atomic<WindowOwnership> owner{WindowOwnership::Legacy};
             EpochId requestedEpoch = 0;
             EpochId ownedEpoch = 0;
+            std::uint64_t completedSupply = 0;
+            std::optional<Pool::Boundary> supply;
             SpscChannel<WindowEvent, Pool::ROUTE_EVENTS> events;
             LatestValueMailbox<WindowSnapshot> snapshots;
             const Pool::Descriptor *active = nullptr;
@@ -223,6 +225,7 @@ namespace ngc {
         bool hasExecution() const noexcept;
         bool executingPlan() const noexcept;
         void serviceWindows() noexcept;
+        Pool::Boundary stationaryWindowBoundary() const noexcept;
         void enterWindow(Pool::Boundary boundary) noexcept;
         void enterWindowChunk(unsigned index) noexcept;
         void completeWindowChunk() noexcept;

@@ -46,6 +46,7 @@ namespace ngc {
         std::string trajectoryPlanningActivity;
         double trajectoryPlanningActivitySeconds = 0.0;
         std::string trajectoryDriverActivity;
+        bool supplyHeld = false;
         std::string trajectoryContinuousPlanSummary;
         std::string trajectoryContinuousCorrectionHistory;
         BackendState trajectoryBackendState = BackendState::Disabled;

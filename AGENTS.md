@@ -564,9 +564,11 @@ planner through acknowledged handoff. Keep logical command completion
 separate from marker activation, ticket return and interpreter closure.
 Prepared piece endpoints carry the last fully covered source command.
 Interior splits leave that obligation on the right. The NRT driver settles
-only selected, executed packets and releases protected work only after
-ordered terminal rest, ticket and effect drain, and return to legacy ownership.
-Supply hold keeps the chain outstanding even when no packet remains.
+only selected, executed packets. Release protected work only after ordered
+terminal rest or confirmed exhaustion at supply rest, ticket and effect drain,
+and acknowledged return to legacy ownership. An empty open remainder keeps
+the chain outstanding. Require the matching continuous end before closing an
+exhausted supply boundary without motion.
 
 For opt-in continuous planning, `WindowPlanningCoordinator` borrows the
 epoch planner for one chain. Keep the unsplit moving suffix independent
@@ -576,7 +578,14 @@ successor. Allow at most one speculative solve or candidate. Classify its
 result after servicing ordered observations. Discard obsolete moving
 results without losing stream errors or recycling physical identifiers.
 Selecting the alternative permits private planning from its predicted
-rest, with no authority to submit or execute a restart.
+rest. Before submitting a restart, match the ordered supply rest and window
+snapshot to the exact prepared cursor, physical branch and stationary PVA.
+Service pending controls and require the current acknowledged Run generation.
+The executor rechecks the unconsumed boundary and generation at admission
+and activation. Only activation consumes the boundary. Hold requires explicit
+Resume. Retry a revoked restart with fresh physical IDs. Preserve logical
+activation and completion progress through every restart. Healthy supply
+waits retain spindle output and can restart automatically under Run.
 
 PathTempo owns continuous scalar timing. NGC supplies ordered timing pieces with differential stations and boundary PVA, then materializes the scalar law into axis-space execution polynomials. Continuous timing must enforce programmed feed, aggregate path limits, per-axis limits, coupled acceleration `q' a + q'' v^2`, and coupled jerk `q' j + 3 q'' v a + q''' v^3`. PathTempo always applies its sampled differential-station corrections during the initial timing passes using the configured limits without caller-side derating. NGC then adaptively constructs local-coordinate endpoint-PVA quintics for all normal continuous motion, certifies their derivative-control bounds and ordered geometry, returns unresolved per-piece corrections to PathTempo in one batch, and emits the complete verified quintic sequence only after the corrected solve converges. NGC's materializer and final packet gates allow a one-percent verification tolerance above configured aggregate and per-axis acceleration and jerk limits; velocity uses only a `1e-7` relative numerical ratio tolerance. A sub-servo quintic that exceeds the tolerated pointwise jerk limit may pass only when its complete acceleration-control hull proves that the resulting acceleration excursion fits within the same tolerated servo-period jerk budget. NGC's emitted-polynomial extrema, C2 continuity, capacity, activation ownership, and stop safety remain final gates. Exact-stop normal motion and every stop tail remain cubics padded into the same degree-aware representation and use the same one-percent dynamic-limit verification tolerance. Bounded planning resource exhaustion is a detailed fatal error, not permission to publish partial or unproved work.
 

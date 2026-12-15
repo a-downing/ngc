@@ -347,6 +347,9 @@ namespace ngc {
                     update.workDeferred = true;
                     break;
                 }
+                if (m_driver.supplyHeld() && !m_coordinator.commands().empty()) {
+                    break;
+                }
                 const auto pumped = m_driver.pumpOne(
                     [&](const MachineCommand &command, const ExecutionItem &item,
                         const TrajectoryPlanningMetadata &,

@@ -59,10 +59,11 @@ namespace ngc {
         return true;
     }
 
-    bool ProductionExecutorCore::WindowRuntime::requestLegacy(const EpochId epoch) noexcept {
+    bool ProductionExecutorCore::WindowRuntime::requestLegacy(const EpochId epoch, const std::uint64_t completed) noexcept {
         if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || pool.hasTickets() || !events.empty()) {
             return false;
         }
+        completedSupply = completed;
         owner.store(WindowOwnership::Leaving, std::memory_order_release);
 
         return true;
@@ -102,9 +103,12 @@ namespace ngc {
         } else if (owner == WindowOwnership::Leaving) {
             // The publisher has drained all tickets and route effects. A
             // supply hold still owns the path even after the slot returned.
+            const bool exhausted = w.completedSupply && w.supply && w.completedSupply == w.id
+                && w.phase == WindowPhase::SupplyHeld && m_snapshot.epoch == w.ownedEpoch
+                && m_snapshot.state == BackendState::Held && demandAllowsActivation() && m_snapshot.demandAccepted;
             const bool allowed = (stationary() || m_snapshot.state == BackendState::Faulted)
                 && !hasExecution() && !w.pool.ready()
-                && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal);
+                && (exhausted || (!w.completedSupply && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal)));
             if (allowed) {
                 discardWindows();
                 m_windows = nullptr;
@@ -134,6 +138,17 @@ namespace ngc {
         ++m_windows->emitted;
     }
 
+    ProductionExecutorCore::Pool::Boundary ProductionExecutorCore::stationaryWindowBoundary() const noexcept {
+        if (const auto &supply = m_windows->supply) {
+            auto boundary = *supply;
+            boundary.demand = m_demand;
+
+            return boundary;
+        }
+
+        return {m_demand, Pool::Entry::Initial, 0, m_snapshot.lastBranch, m_snapshot.commanded};
+    }
+
     void ProductionExecutorCore::serviceWindows() noexcept {
         auto &w = *m_windows;
         const bool running = (!m_sharedWindows || w.ownedEpoch == m_snapshot.epoch)
@@ -144,8 +159,20 @@ namespace ngc {
         const bool initial = running && stationary() && m_snapshot.state == BackendState::Held
             && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal);
 
+        const bool restart = running && w.phase == WindowPhase::SupplyHeld && stationary()
+            && m_snapshot.state == BackendState::Held && w.supply && w.supply->demand.epoch == m_snapshot.epoch;
+        if (restart && (w.supply->branch != m_snapshot.lastBranch || !continuous(w.supply->state, m_snapshot.commanded))) {
+            fault(PLAN_START_DISCONTINUITY_FAULT);
+
+            return;
+        }
         if (const auto ready = w.pool.ready()) {
-            if (!moving && !initial && !(m_demand.mode == ExecutorDemandMode::FeedHold
+            const auto &id = w.pool.readyDescriptor()->id;
+            if (id.entry == Pool::Entry::Restart) {
+                if (!restart || id.run != m_demand.generation) {
+                    w.pool.revoke(*ready);
+                }
+            } else if (!moving && !initial && !(m_demand.mode == ExecutorDemandMode::FeedHold
                     && m_demand.epoch == m_snapshot.epoch && !w.active)) {
                 w.pool.revoke(*ready);
             }
@@ -159,8 +186,8 @@ namespace ngc {
         if (moving) {
             boundary = {w.run, Pool::Entry::Moving, w.id, w.active->normalBranch, w.active->normalExit};
             boundary.emittedNormal = w.emitted;
-        } else if (initial) {
-            boundary = {m_demand, Pool::Entry::Initial, 0, m_snapshot.lastBranch, m_snapshot.commanded};
+        } else if (initial || restart) {
+            boundary = stationaryWindowBoundary();
         }
         boundary.occupied = static_cast<unsigned>(w.events.occupied());
         const auto status = w.pool.admit(boundary);
@@ -187,7 +214,8 @@ namespace ngc {
         w.phase = WindowPhase::Normal;
         w.run = boundary.demand;
         w.emitted = 0;
-        if (boundary.entry == Pool::Entry::Initial) {
+        if (boundary.entry != Pool::Entry::Moving) {
+            w.supply.reset();
             resetFeedRetiming();
             m_snapshot.state = BackendState::Running;
             m_outputState.safeOutputsRequired = false;
@@ -240,6 +268,7 @@ namespace ngc {
         if (const auto ready = w.pool.ready()) {
             w.pool.revoke(*ready);
         }
+        w.supply.reset();
         w.phase = WindowPhase::None;
         w.id = 0;
     }
@@ -312,6 +341,9 @@ namespace ngc {
             w.phase = supply ? WindowPhase::SupplyHeld : WindowPhase::Terminal;
             resetFeedRetiming();
             m_snapshot.state = BackendState::Held;
+            if (supply) {
+                w.supply = Pool::Boundary{w.run, Pool::Entry::Restart, w.id, chunk.branch, m_snapshot.commanded};
+            }
             emitWindow({epoch, w.id, WindowRest{m_snapshot.commanded, supply}});
             returnWindow();
         } else if (successor) {

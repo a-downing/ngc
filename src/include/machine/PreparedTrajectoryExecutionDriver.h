@@ -502,7 +502,7 @@ namespace ngc {
             if (m_entering) {
                 const auto owner = m_windows->ownership();
                 if (owner == WindowOwnership::Windows) {
-                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch);
+                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand);
                     m_entering = false;
                 } else if (owner == WindowOwnership::Legacy) {
                     m_entering = false;
@@ -511,7 +511,7 @@ namespace ngc {
             if (m_chain) {
                 m_chain->service(abandon || m_error || m_cancelled.load(std::memory_order_acquire)
                     || m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled,
-                    m_demand.mode() == ExecutorDemandMode::FeedHold, selected);
+                    selected);
                 if (m_chain->error()) {
                     fail(*m_chain->error());
                 }

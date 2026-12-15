@@ -482,7 +482,7 @@ namespace ngc {
 
         if (advanceExecution && m_windows && !hasExecution() && m_windows->pool.ready()
                 && demandAllowsActivation() && m_snapshot.demandAccepted && m_snapshot.state == BackendState::Held) {
-            enterWindow({m_demand, Pool::Entry::Initial, 0, m_snapshot.lastBranch, m_snapshot.commanded});
+            enterWindow(stationaryWindowBoundary());
         }
 
         if (advanceExecution

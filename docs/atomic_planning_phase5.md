@@ -1,4 +1,4 @@
-# Phase 5 implementation through Stage 5.3
+# Phase 5 implementation through Stage 5.4
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Coordinator](../src/WindowPlanningCoordinator.cpp) / [Tests](../src/PlanningWindowPoolTests.cpp)
 
@@ -16,7 +16,19 @@ Physical associations borrow both routes from a pinned immutable plan before com
 
 Prepared command IDs increase in interpreter order within the epoch. Block closures carry the latest issued ID, including when the corresponding geometry has yet to be published. A retained final section completes its source. A junction blend or cluster spline completes the represented sources through the penultimate source at its endpoint, leaving the outgoing anchor open. An interior partition transfers that endpoint to the right piece. The compiler maps completion to the packet containing the last execution span of the owning timing piece. This conservative rule can delay a cluster's block closures until its final packet. The presentation tracker applies activation at the selected marker and drains eligible closures in interpreter return order.
 
-Only a matched terminal rest with completed effects, drained tickets and acknowledged legacy ownership releases the chain. The session still requires the final Idle acknowledgement. Supply rest keeps ownership and blocks synchronization, M0, subsequent commands and program end even for an empty remainder. Stop or fault cleanup can abandon that state. No restart is submitted. Current errors retain existing failure cleanup. Protected planning failure, epoch fencing and Machine transport remain deferred.
+The driver releases the chain after terminal rest or confirmed exhaustion at supply rest, once selected effects and tickets drain and the servo acknowledges legacy ownership. The session still requires the final Idle acknowledgement. Current errors retain existing failure cleanup. Protected planning failure, epoch fencing and Machine transport remain deferred.
+
+## Stage 5.4 stationary recovery
+
+The [executor](../src/ProductionExecutorWindows.cpp) retains the epoch, stopped window, final alternative branch and commanded stationary PVA after returning the slot. A healthy supply hold retains the commanded spindle output indefinitely. The Simulation display warns that motion can restart automatically under Run. Stop remains available.
+
+After alternative selection, the coordinator can solve from predicted S while the executor is moving. The driver waits for both the ordered supply rest and a matching window snapshot. It checks the final physical branch, normalized stationary state and exact prepared cursor, then uses the acknowledged position for subsequent solves. A private candidate must agree with that position and the selected branch. The driver requires the accepted Run generation to match the session demand controller. It yields after staging so the session can process operator commands and renew authorization before commit.
+
+A restart carries a fresh window ID, the stopped window ID and the acknowledged Run generation. Its first chunk links to the last alternative branch. The plan has no moving predecessor. The pool validates the stationary boundary at admission and activation. A generation change revokes a ready restart even if the demand mailbox coalesces Hold and Resume into a newer Run. Hold requires explicit Resume. Cancellation or rejection before activation leaves S available for another verified solve with fresh IDs. Stop before activation closes recovery. Stop after activation uses the ordinary controlled stop.
+
+Only activation consumes S and promotes the recovery plan. The driver leaves restart effects in the bounded route ring until it observes the activation disposition. Accounting resets the physical cursor while retaining logical activation, command completion and nested block progress. A recovery window may select its own alternative and repeat this process.
+
+An empty open remainder waits for the next ordered slice or end. When the matching end confirms exhaustion, the driver checks logical completion and requests legacy ownership with the stopped window ID. The servo verifies that boundary before releasing it. Ordinary ownership requests cannot bypass supply hold. No empty window is emitted.
 
 ## Using the coordinator
 
@@ -25,7 +37,7 @@ Only a matched terminal rest with completed effects, drained tickets and acknowl
 3. Call `solve` after input or selection changes. For `Pending`, drain route decisions and dispositions and process cancellation before calling `finish`. A superseded moving result is obsolete even if compilation failed. Invalid prepared input remains an error across selection. Current candidate failures still require the later protected failure protocol.
 4. Reserve the immutable `candidate()` with the backend and bind the returned handle before staging. Forward activation and final rejection dispositions to `observe`. After successful private cancellation call `cancelled` with the exact handle. The publisher remains responsible for quiescing uploads, draining tickets and retaining associations through all dependent effects.
 5. Forward ordered fork decisions to `observe`. The initial window needs activation. A moving successor needs both its matching activation and its predecessor's successor decision, in either observation order. The coordinator can record the successor's own alternative selection before the activation reply arrives.
-6. If the executor chooses the alternative, finish or cancel obsolete work before solving again. Only `recovery()` exposes a private candidate from predicted S. It has no restart authorization. Close the coordinator on abandonment. The session still owns controlled stopping, stationary reconciliation and epoch teardown.
+6. If the executor chooses the alternative, finish or cancel obsolete work before solving again. Use `recovery()` for a private candidate from predicted S. Call `acknowledgeRest` with matched stationary evidence before binding the restart upload with the authorized Run generation. Close the coordinator on abandonment. The session still owns controlled stopping, stationary reconciliation and epoch teardown.
 
 ## Retention and identifiers
 
@@ -39,4 +51,6 @@ Physical chunk, execution span and marker counters advance independently of posi
 
 Build the Windows Release tree and run `ctest --test-dir build --output-on-failure`. The focused `ngc_window_pool_tests` target covers handle generations, both observation orders, partial upload cancellation, stale and current capacity failures, invalid prepared input, later slices, exhausted open chains and private recovery at supply hold. The existing planner suite exercises exact line and cluster partitions and activation ownership.
 
-The same target drives shared Simulation through uninterrupted rolling execution, starvation with a pending solve or partial upload, delayed drains, nested closures, initial Feed Hold, moving Stop, supply Stop, cancellation and emergency stop. A MachineSession fixture runs real interpreter input through exact stops, spindle commands, continuous windows, M0, a synthetic probe and final Idle.
+The same target drives shared Simulation through uninterrupted rolling execution, starvation with a pending solve or partial upload, delayed drains, nested closures, initial Feed Hold, moving Stop, supply Stop, cancellation and emergency stop. MachineSession fixtures run real interpreter input through exact stops, spindle commands, continuous windows, M0, a synthetic probe and final Idle. A forced supply wait in an 820-move program exercises automatic recovery and Stop queued inside a synchronous recovery solve.
+
+Deterministic restart tests cover observed and coalesced Hold/Run changes, private cancellation, ready revocation, renewed authorization, replay rejection, invalid rest evidence, Stop on either side of activation and disable. Driver tests force repeated starvation with delayed drains, check ordered logical markers and nested completion, and deliver either more geometry or an end after an empty open remainder.
