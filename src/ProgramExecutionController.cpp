@@ -70,7 +70,7 @@ namespace ngc {
         } else if (!m_stopRequested) {
             consumeCommands();
         }
-        if (m_stopRequested && m_demand.mode() != ExecutorDemandMode::Stop) {
+        if (m_stopRequested && (m_demand.mode() != ExecutorDemandMode::Stop || m_demand.epoch() != m_epoch)) {
             if (!m_demand.request(m_epoch, ExecutorDemandMode::Stop)) {
                 fail("motion backend demand mailbox rejected stop");
             }
@@ -131,7 +131,15 @@ namespace ngc {
                 requestStop();
                 return;
             }
-            if (m_driver.windowEnabled() && (m_driver.epochFence() || m_demand.mode() == ExecutorDemandMode::Idle)) {
+            if (m_driver.registering()) {
+                if (std::holds_alternative<FeedHold>(*command)) {
+                    m_driver.holdAtStart();
+                    m_feedHoldInProgress = true;
+                    m_state = ProgramExecutionState::Holding;
+                }
+                continue;
+            }
+            if (m_driver.windowEnabled() && (m_driver.publicationClosed() || m_demand.mode() == ExecutorDemandMode::Idle)) {
                 continue;
             }
             if (std::holds_alternative<FeedHold>(*command) && m_state == ProgramExecutionState::Running
@@ -206,6 +214,12 @@ namespace ngc {
         std::scoped_lock lock(m_mutex);
 
         observeDriverStateUnlocked();
+        if (activeUnlocked() && m_driver.unregistered() && (m_backendTerminated
+                || (m_stopRequested && m_demand.mode() == ExecutorDemandMode::Stop && m_demand.epoch() == m_epoch
+                    && m_stationaryGeneration == m_demand.lastGeneration()))) {
+            m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
+            return;
+        }
         if (!activeUnlocked() || !m_driver.epochDrained()) {
             return;
         }
@@ -249,7 +263,7 @@ namespace ngc {
             return;
         }
 
-        if (m_backendTerminated) {
+        if (m_backendTerminated || m_driver.registering()) {
             return;
         }
         if (m_driver.epochFence()) {

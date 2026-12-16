@@ -2,6 +2,7 @@
 #include "machine/WindowTransport.h"
 #include "machine/WindowPeerBridge.h"
 #include "machine/WindowFrontendProxy.h"
+#include "machine/WindowFrontendBackend.h"
 #include "machine/PreparedTrajectoryExecutionDriver.h"
 #include "machine/PresentationTracker.h"
 #include "machine/MachineSession.h"
@@ -2277,6 +2278,286 @@ namespace {
     };
 
     using Proxy = transport::FrontendProxy;
+    struct RemoteRuntime : BackendRuntime {
+        static constexpr transport::Connection connection{17, transport::Mode::Shared, 0.001};
+        std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, productionExecutorConfiguration(MachineConfiguration{}, 0.001), 17, Core::WindowMode::Shared);
+        transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
+        transport::FrontendBackend backend{*core, *channels, connection, {connection}};
+        MotionBackend &endpoint() noexcept override { return backend; }
+        void start() override { }
+        BackendStopResult stop() noexcept override { return core->currentSnapshot(); }
+        BackendCapabilities capabilities() const noexcept override { return {}; }
+        bool prepareTriggeredJointMove(const TriggeredJointMove &) noexcept override { return false; }
+        void serviceImmediate() override { core->serviceImmediate(); }
+        std::uint64_t advanceServiceMotionPeriod() override { return 0; }
+        void waitForServiceMotion() override { }
+    };
+
+    void remoteSession() {
+        RemoteRuntime runtime;
+        MachineSession session(MachineConfiguration{}.unit, InterpretationMode::MachineRun, runtime, {});
+        check(session.powerOn(), "portable session power");
+        unsigned items = 0;
+        for (auto activity : {MachineActivity::Program, MachineActivity::Mdi}) {
+            session.presentationTracker().reset();
+            const auto program = activity == MachineActivity::Program
+                ? "G20 G90 G64 P0.001\nG0 X0.1\nG1 X0.2 F60\nM0\nG0 X0.3\nM2\n"
+                : "G20 G90 G64 P0.001\nG1 X0.4 F60\nM2\n";
+            const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{program, "portable.ngc"}}, .activity = activity},
+                runtime.core->currentSnapshot().commanded.position);
+            check(epoch && session.driver().registering(), "start remote session epoch");
+            bool paused = false;
+            for (unsigned step = 0; step < 50000; ++step) {
+                check(runtime.bridge.service({items, 0}), "portable session bridge");
+                runtime.core->servoTick();
+                const auto result = session.serviceProgramOperation(runtime.core->currentSnapshot(), false, 64, [] { return true; },
+                    [](auto update) { update(); }, [&](const auto &, const auto &, const auto &, auto) { ++items; });
+                if (result.update.error) {
+                    throw std::runtime_error(*result.update.error);
+                }
+                if (result.update.state == ProgramOperationState::Paused) {
+                    check(!paused && runtime.backend.ownership() == WindowOwnership::Legacy
+                        && session.coordinator().commands().tryPush(Resume{}), "remote M0 after handoff");
+                    paused = true;
+                }
+                if (result.update.state == ProgramOperationState::Completed) {
+                    break;
+                }
+                std::this_thread::yield();
+            }
+            const auto &stats = session.driver().planningDiagnostics().windows;
+            check(stats.epoch == *epoch && stats.terminalRests && stats.fence == EpochResult::Completed && runtime.backend.deliveryDrained()
+                && paused == (activity == MachineActivity::Program) && items, "remote session presentation and fence");
+            (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+        }
+        check(session.powerOff(), "portable session shutdown");
+    }
+
+    struct RemoteProgram : RemoteRuntime {
+        ExecutorDemandController demand{backend};
+        PreparedGeometryForwardChannel forward;
+        GeometryFeedbackChannel feedback;
+        std::atomic<bool> cancelled{false};
+        PreparedTrajectoryExecutionDriver driver{backend, demand, forward, feedback, cancelled, {}, 2};
+        SessionCommandQueue commands;
+        ProgramExecutionController controller{demand, driver, commands};
+        const WindowExecutionDiagnostics &stats = driver.planningDiagnostics().windows;
+        GeometrySequence sequence = 0;
+        PreparedCommandId activated = 0;
+        PreparedCommandId completed = 0;
+        ChunkId lastChunk = 0;
+        unsigned legacy = 0;
+
+        explicit RemoteProgram(unsigned lines = 8) {
+            check(demand.request(1, ExecutorDemandMode::Idle), "remote power on");
+            core->servoTick();
+            check(driver.begin() && driver.registering(), "remote registration pending");
+            controller.begin(1);
+            for (unsigned i = 1; i <= lines; ++i) {
+                send(lineSlice(i));
+            }
+            if (lines) {
+                send(PreparedContinuousEnd{.chain = 1});
+            }
+            send(PreparedProgramEnd{});
+        }
+
+        void send(auto message) {
+            message.epoch = 1;
+            message.sequence = ++sequence;
+            check(forward.tryPush(std::make_unique<PreparedStreamMessage>(std::move(message))), "remote prepared stream");
+        }
+
+        void frontend(bool pump = true, bool observeSnapshot = true) {
+            if (observeSnapshot) {
+                controller.service(core->currentSnapshot(), false);
+            }
+            driver.serviceBackend([&](const ExecutionEvent &event) {
+                controller.observeBackendEvent(event);
+            }, [&](const SelectedExecutionEffect &effect) {
+                if (effect.entered) {
+                    check(lastChunk < effect.entered->id, "remote physical identifiers");
+                    lastChunk = effect.entered->id;
+                }
+                if (effect.activated) {
+                    check(effect.activated == ++activated, "remote activation order");
+                }
+                if (effect.completed) {
+                    check(effect.completed > completed && effect.completed <= activated, "remote completion order");
+                    completed = effect.completed;
+                }
+            }, controller.stopRequested());
+            controller.observeDriverState();
+            if (pump && controller.active() && !controller.stopRequested()) {
+                for (unsigned i = 0; i < 64; ++i) {
+                    if (!driver.pumpOne([&](const MachineCommand &, const ExecutionItem &) { ++legacy; })) {
+                        break;
+                    }
+                }
+            }
+        }
+
+        void peer(unsigned ticks = 1) {
+            check(bridge.service({legacy, 0}), "remote peer service");
+            for (unsigned i = 0; i < ticks; ++i) {
+                core->servoTick();
+            }
+        }
+
+        void until(auto done, bool pump = true) {
+            for (unsigned i = 0; i < 10000 && !done(); ++i) {
+                frontend(pump);
+                peer(20);
+            }
+            if (!done()) {
+                throw std::runtime_error(std::format("remote timeout: {} / {} / {}, state {}", driver.activity(),
+                    driver.error().value_or(""), controller.error().value_or(""), static_cast<int>(controller.state())));
+            }
+        }
+    };
+
+    void remoteRegistration() {
+        for (bool accepted : {false, true}) {
+            RemoteProgram f(0);
+            f.frontend();
+            f.frontend();
+            check(f.driver.registering() && f.demand.mode() == ExecutorDemandMode::Idle, "no Run before registration");
+            if (accepted) {
+                f.peer();
+            }
+            check(f.commands.tryPush(Stop{}), "stop registration");
+            f.frontend();
+            check(f.demand.mode() == ExecutorDemandMode::Stop && f.demand.lastGeneration() == 2, "Stop bypasses registration");
+            f.until([&] { return !f.controller.active(); });
+            check(f.controller.state() == ProgramExecutionState::StopComplete && f.driver.epochDrained() == accepted
+                && f.driver.unregistered() != accepted, "only registered Stop has a fence");
+        }
+        RemoteProgram f(0);
+        check(f.commands.tryPush(FeedHold{}), "hold registration");
+        f.until([&] { return f.controller.paused(); });
+        check(f.demand.mode() == ExecutorDemandMode::FeedHold && f.commands.tryPush(Resume{}), "start held until explicit resume");
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.state() == ProgramExecutionState::Completed && f.driver.epochDrained(), "empty remote program");
+    }
+
+    void remoteRecovery(bool starve) {
+        RemoteProgram f;
+        f.until([&] { return f.stats.enteredChunks != 0; });
+        if (starve) {
+            f.peer(60000);
+            f.until([&] { return f.driver.supplyHeld() && f.driver.hasPendingPublication(); });
+            check(f.commands.tryPush(FeedHold{}), "hold pending restart");
+            f.until([&] { return f.controller.paused() && !f.driver.hasPendingPublication(); });
+            check(!f.stats.restartActivations && f.stats.cancellations && f.commands.tryPush(Resume{}), "cancel old restart");
+        }
+        f.until([&] { return f.driver.state() == PreparedDriverState::Completed || !f.controller.active(); });
+        check(f.controller.active() && f.backend.ownership() == WindowOwnership::Legacy && f.completed == 8
+            && f.activated == 8 && !f.stats.liveTickets && f.stats.peakTickets <= 2, "remote selected effects and ownership");
+        check(starve ? f.stats.restartActivations && f.stats.supplyRests : f.stats.successors && !f.stats.supplyRests,
+            "remote selected continuation");
+        f.frontend();
+        f.peer();
+        if (starve) {
+            f.controller.service(f.core->currentSnapshot(), false);
+            check(f.controller.active() && !f.driver.epochDrained(), "terminal snapshot waits for delivery");
+        } else {
+            for (unsigned i = 0; i < 10 && !f.driver.epochDrained(); ++i) {
+                f.peer();
+                f.frontend(false, false);
+            }
+            check(f.controller.active() && f.driver.epochDrained(), "delivery waits for terminal snapshot");
+        }
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.state() == ProgramExecutionState::Completed && f.stats.fence == EpochResult::Completed, "remote join");
+    }
+
+    void remoteInterrupt(bool commit) {
+        RemoteProgram f(2);
+        f.until([&] { return f.driver.hasPendingPublication(); });
+        f.frontend();
+        check(f.stats.reservations == 1 && !f.stats.commits && f.driver.hasPendingPublication(), "Finish pending");
+        if (commit) {
+            check(f.bridge.service({}), "commit before Stop");
+        }
+        check(f.commands.tryPush(Stop{}), "interrupt remote Finish");
+        f.frontend();
+        f.core->servoTick();
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.state() == ProgramExecutionState::StopComplete && f.driver.epochDrained() && !f.stats.liveTickets
+            && !f.activated && !f.completed && f.stats.commits == commit && f.stats.cancellations == !commit,
+            "settle interrupted Finish by disposition or cancellation");
+    }
+
+    void remoteLateReserve() {
+        RemoteProgram f;
+        f.until([&] { return f.stats.commits == 1 && f.driver.hasPendingPublication(); });
+        transport::Ordered<transport::Reply> delayed;
+        check(ipcTryPop(f.channels->replies, delayed) && delayed.value.handle.generation, "hold moving reservation reply");
+        f.peer(60000);
+        f.until([&] { return f.driver.supplyHeld(); });
+        check(f.driver.hasPendingPublication() && !f.stats.restartCommits && !f.stats.cancellations, "retain obsolete Reserve until reply");
+        check(ipcTryPush(f.channels->replies, delayed), "deliver obsolete Reserve");
+        f.frontend();
+        check(f.driver.hasPendingPublication() && !f.stats.cancellations, "pending private cancellation");
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.state() == ProgramExecutionState::Completed && f.stats.cancellations == 1
+            && f.stats.restartActivations && f.completed == 8, "fresh recovery after late reservation");
+    }
+
+    void remoteFinishPressure() {
+        RemoteProgram f;
+        f.until([&] { return f.driver.hasPendingPublication(); });
+        f.frontend();
+        transport::Ordered<transport::Reply> finish{};
+        for (unsigned i = 0; i < Pool::CHUNKS && !ipcTryPop(f.channels->replies, finish); ++i) {
+            f.peer();
+        }
+        check(finish.value.handle.generation && finish.value.status == Status::Ok, "withhold successful Finish");
+        f.peer(60000);
+        for (unsigned i = 0; i < 32; ++i) {
+            f.peer();
+            f.frontend();
+        }
+        check(f.driver.hasPendingPublication() && !f.stats.commits && !f.stats.admissions && !f.completed
+            && !f.activated && f.backend.returned(finish.value.handle), "returns and early effects cannot settle pending Finish");
+        check(f.commands.tryPush(Stop{}), "Stop under reply pressure");
+        for (unsigned i = 0; i < 8; ++i) {
+            f.frontend();
+            f.peer();
+        }
+        check(f.controller.active() && f.controller.stoppedPosition() && !f.driver.epochDrained()
+            && f.backend.sealed() && !f.driver.epochFence(), "Stop acknowledged independently of blocked delivery");
+        check(ipcTryPush(f.channels->replies, finish), "release Finish");
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.state() == ProgramExecutionState::StopComplete && f.driver.epochDrained()
+            && f.stats.activations == 1 && f.stats.supplyRests == 1 && f.completed && f.completed < 8
+            && !f.stats.cancellations && !f.stats.restartActivations, "settle selected prefix after delayed Finish");
+    }
+
+    void remoteFailure() {
+        RemoteProgram f;
+        f.until([&] { return f.stats.enteredChunks != 0; });
+        f.send(PreparedFailure{.error = "remote preparation failure"});
+        f.cancelled.store(true);
+        f.until([&] { return !f.controller.active(); });
+        check(f.controller.error() == "remote preparation failure" && f.driver.epochDrained() && f.stats.failedRests == 1
+            && f.stats.fence == EpochResult::PlanningFailed && !f.stats.liveTickets && f.completed < 8
+            && f.controller.stoppedPosition() && f.controller.stoppedPosition()->x == f.core->currentSnapshot().commanded.position.x,
+            "remote protected failure reconciled at selected rest");
+    }
+
+    void remoteLoss() {
+        RemoteProgram f;
+        f.until([&] { return f.driver.hasPendingPublication(); });
+        check(ipcTryPush(f.channels->fences, {{}, {18, 1, EpochResult::Completed, 1, 0, {}}}), "stale connection fence");
+        f.frontend();
+        check(f.controller.state() == ProgramExecutionState::Error && !f.driver.windowOutstanding() && !f.driver.epochDrained()
+            && !f.completed && !f.backend.deliveryDrained(), "invalidate outstanding remote ownership without credit");
+        f.bridge.closeWriter();
+        f.bridge.quiesce();
+    }
+
     struct ProxyFixture {
         static constexpr transport::Connection connection{17, transport::Mode::Shared, 0.001};
         std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
@@ -3585,6 +3866,16 @@ int main() {
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
         peerOwnership(fixture);
+        remoteSession();
+        remoteRegistration();
+        remoteLateReserve();
+        remoteRecovery(false);
+        remoteRecovery(true);
+        remoteInterrupt(false);
+        remoteInterrupt(true);
+        remoteFinishPressure();
+        remoteFailure();
+        remoteLoss();
         proxyHandoff(fixture);
         proxySelection(fixture);
         proxyPressure(fixture);

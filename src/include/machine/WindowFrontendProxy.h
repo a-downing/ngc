@@ -40,6 +40,7 @@ namespace ngc::window_transport {
         bool snapshot(WindowSnapshot &value);
         bool returned(Pool::Handle handle) const;
         bool drained() const;
+        bool sealed() const { return m_epoch && m_epoch == m_sealedEpoch; }
         void disconnect();
 
     private:

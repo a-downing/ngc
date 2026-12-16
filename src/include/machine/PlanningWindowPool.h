@@ -108,7 +108,8 @@ namespace ngc {
         enum class Status {
             Ok, Activated, Busy, Closed, Exhausted, Stale, Invalid, Incomplete, Duplicate,
             ChunkCapacity, MarkerCapacity, WorkCapacity, EventPressure,
-            ProtocolFault, Discontinuity, Revoked, Retired
+            ProtocolFault, Discontinuity, Revoked, Retired,
+            Pending // NRT frontend only. A posted transaction still owns its reply.
         };
         struct Failure {
             Status status;

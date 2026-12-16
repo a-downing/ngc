@@ -157,9 +157,9 @@ Acquiring a fence closes publication immediately. Delivery waits for its source 
 
 `drained` requires fence delivery, settled requests and tickets, acquired returns and acknowledged legacy ownership. The session must separately join the matching terminal observation and reconcile any partial work. On loss call `disconnect`, abandon unresolved work without credit and preserve terminal Unavailable. Disconnect never reports a successful drain.
 
-### Remaining portable boundary
+### Portable boundary at the end of Stage 6.6
 
-The [prepared driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) currently registers and requests Run in one call. [WindowExecution](../src/WindowExecutionAccounting.cpp) treats cancellation as synchronous and handles commit immediately. A pending Finish may already have transferred ownership when cancellation arrives. Treating enqueue as success or waiting inside those calls would break ownership or control servicing.
+The [prepared driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) at Stage 6.6 registers and requests Run in one call. [WindowExecution](../src/WindowExecutionAccounting.cpp) treats cancellation as synchronous and handles commit immediately. A pending Finish may already have transferred ownership when cancellation arrives. Treating enqueue as success or waiting inside those calls would break ownership or control servicing.
 
 A separate portable integration step must adapt the driver and session to pending transactions, connect ordered delivery to existing branch accounting and recovery, and join drain with terminal acknowledgement. Exercise that path against the portable peer before coordinating both Linux endpoints. Keep the exact prepared cursor, matched stationary evidence and current Run generation with the existing recovery authorities. The proxy grants no restart permission.
 
@@ -170,3 +170,30 @@ The [portable pool tests](../src/PlanningWindowPoolTests.cpp) manually step a sh
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (28.88 s and 28.60 s).
 
 Windows exercises the platform-independent code in process. Linux hosted execution, hardware-free cross-process Machine IPC, process loss, realtime deadlines and physical hardware remain unverified. Simulation provides no Machine validation.
+
+## Stage 6.7 portable driver and session integration
+
+The accepted [Machine IPC design](atomic_planning_windows.md#machine-ipc-and-simulation) puts publication behind backend operations. Stage 6.7 covers two connected parts, pending transactions and ordered session execution. Both run through the same portable endpoint. The tests exercise their interaction through operation release, so neither needs another portable implementation stage. Coordinated Linux host and peer adoption remains separate. No application selects the new endpoint. Live Machine IPC remains at ABI 12.
+
+### Pending transactions
+
+Construct [FrontendBackend](../src/include/machine/WindowFrontendBackend.h) with a fresh legacy endpoint, initialized channels, expected connection and peer handshake. The adapter owns one [proxy](../src/WindowFrontendProxy.cpp). Route all legacy publications, control submissions and event reads through the adapter for the connection lifetime. It counts successful ingress and delivered events. The peer host must count accepted ingress independently. Preserve the separate snapshot consumer, demand mailbox and emergency stop path.
+
+- [Driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) begin accepts a pending registration. Defer Run and all prepared publication until the matching reply. A queued Feed Hold starts held. Stop can overtake registration. If the peer registered first, wait for the ordinary Stop fence. If the preceding generation is already stale, no epoch was registered. Require the matching stationary Stop acknowledgement without inventing a fence. A rejected initial demand requests registration cancellation.
+- Enter and Leave retain the previous owner's obligations through the peer's ordered reply. The session keeps servicing commands and observations. The local shared endpoint still completes registration and private publication inline.
+- [WindowExecution](../src/WindowExecutionAccounting.cpp) distinguishes Busy, which permits retry, from Pending, which owns one reply. Retain the immutable candidate and original identity while reserving. Stage by index. A full upload ring leaves the index unchanged. Resolve an outstanding Finish even after interruption. Success transfers responsibility to the peer and requires a disposition. A private writer still requires acknowledged cancellation. A moving reservation that arrives after alternative selection is cancelled without restoring the obsolete cursor.
+- Verification and submission, admission, activation and retirement remain distinct. A return frees storage independently. Only ordered selected execution effects advance logical activation and completion. The adapter holds one delivery between proxy service and application, with no new history or servo work.
+
+### Recovery, failure and release
+
+Service the proxy once per driver pass. Apply the delivery before the next pass. An acquired seal closes publication even while its dependencies delay delivery. The existing coordinator retains the exact prepared remainder and allocates fresh physical IDs. Automatic restart still needs ordered supply rest, matching stationary window snapshot, branch and PVA, and a current acknowledged Run. Recheck after yielding to controls. A superseded private restart is cancelled. An already submitted restart awaits the core's decision.
+
+The independent failure transaction can proceed while an ordinary request is pending. Keep the selected associations through failed rest, check the reported branch and position, and reconcile only after protected completion. The [program controller](../src/ProgramExecutionController.cpp) joins the terminal observation with the driver drain in either order. Drain requires the matching delivered fence, settled tickets, acquired returns and acknowledged legacy ownership. On connection invalidation the driver drops unresolved ownership, emits BackendUnavailable to the session host and reports no successful drain.
+
+### Verification boundary
+
+The [portable tests](../src/PlanningWindowPoolTests.cpp) step the production executor core, peer bridge and frontend together. A MachineSession test runs Program and MDI epochs across legacy motion, continuous windows and M0. Driver and controller cases cover Stop on both sides of registration, initial Hold, both terminal observation orders, moving continuation, delayed Reserve across alternative selection, restart cancellation and fresh recovery, protected stream failure, interrupted Finish and stale connection teardown. With a successful Finish reply withheld through supply rest, independent return and stationary Stop acknowledgement precede delivery. Releasing the reply settles only the executed prefix.
+
+The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build -C Release --output-on-failure` (29.14 s and 28.69 s).
+
+Windows verification is in process. It provides no Linux hosted scheduling, cross-process Machine IPC, process-loss, deadline or hardware evidence. Machine acceptance still requires the hardware-free Linux IPC peer. Simulation results do not validate Machine.

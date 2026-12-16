@@ -559,8 +559,15 @@ before returning to legacy execution. Supply hold retains window ownership.
 Application sessions still default to legacy publication.
 
 The prepared driver uses window publication only with an explicitly shared
-Simulation endpoint and executable continuous slices. One chain owns the
-planner through acknowledged handoff. Keep logical command completion
+endpoint and executable continuous slices. The portable frontend adapter
+counts legacy ingress and delivery across the connection. Await registration
+before Run and keep protective demand independent. Resolve each pending
+reservation or Finish before relinquishing the writer. Only acknowledged
+private cancellation releases an upload without a disposition. Apply ordered
+proxy deliveries before the next service pass and require transport drain
+in addition to the epoch fence. Live Machine IPC remains separate.
+
+One chain owns the planner through acknowledged handoff. Keep logical command completion
 separate from marker activation, ticket return and interpreter closure.
 Prepared piece endpoints carry the last fully covered source command.
 Interior splits leave that obligation on the right. The NRT driver settles
@@ -613,7 +620,7 @@ ownership handoff before terminal cleanup. Reconcile the interpreter to
 the acknowledged stationary position. Producer cancellation alone must
 never abandon protected motion.
 
-In opt-in shared Simulation, one executor fence covers the entire Program
+In opt-in shared execution, one executor fence covers the entire Program
 or MDI epoch, including legacy items and every window ownership transition.
 Request final Idle before waiting for normal closure. Acquire the matching
 fence before the final drain of ordered effects and dispositions. Join that

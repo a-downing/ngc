@@ -69,7 +69,11 @@ namespace ngc {
         struct Upload {
             Plan plan;
             Pool::Handle handle;
-            DemandGeneration run = 0;
+            Pool::Identity identity;
+            enum class Phase { Reserving, Writing, Committing, Cancelling };
+            Phase phase = Phase::Writing;
+            bool discard = false;
+            bool bound = false;
             unsigned index = 0;
             bool yielded = false;
         };
@@ -105,6 +109,10 @@ namespace ngc {
         bool pollProtection();
 
         void cancel();
+        void cancelled();
+        void committed();
+        void reserved(Pool::Handle handle);
+        void servicePublication();
         void fail(std::string error);
         Result publish();
         void authorizeRecovery();

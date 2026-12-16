@@ -30,6 +30,11 @@ namespace ngc {
         PlanningWindowBackend *m_windows;
         std::unique_ptr<WindowExecution> m_chain;
         bool m_entering = false;
+        DemandGeneration m_precedingDemand = 0;
+        bool m_registering = false;
+        bool m_unregistered = false;
+        bool m_startHeld = false;
+        bool m_disconnected = false;
         bool m_stationaryClosure = false;
         std::uint64_t m_session = 0;
         std::uint64_t m_failedRequest = 0;
@@ -313,10 +318,14 @@ namespace ngc {
                 if (m_session && !m_drained) {
                     return false;
                 }
-                m_session = m_windows->registerEpoch(epoch, m_demand.lastGeneration());
+                m_precedingDemand = m_demand.lastGeneration();
+                m_session = m_windows->registerEpoch(epoch, m_precedingDemand);
                 if (!m_session) {
                     return false;
                 }
+                m_registering = m_windows->registrationStatus() == PlanningWindowPool::Status::Pending;
+                m_unregistered = false;
+                m_startHeld = false;
                 m_fence.reset();
                 m_failedRequest = 0;
                 m_drained = false;
@@ -349,6 +358,9 @@ namespace ngc {
                 m_planner.m_diagnostics.windows.epoch = epoch;
             }
             m_planner.reset(epoch, position);
+            if (m_registering) {
+                return true;
+            }
             m_backendReady = m_demand.request(
                 epoch, ExecutorDemandMode::Run);
 
@@ -405,7 +417,7 @@ namespace ngc {
                  typename ObserveStatus = std::nullptr_t>
         bool pumpOne(Observe &&observe, ObserveLifecycle &&observeLifecycle = nullptr,
                      ObserveStatus &&observeStatus = nullptr) {
-            if (m_abandoning || m_fence || m_error || !m_backendReady || m_waitingForHeld
+            if (m_abandoning || publicationClosed() || m_error || !m_backendReady || m_waitingForHeld
                 || m_presentationUpdate) {
                 return false;
             }
@@ -515,6 +527,18 @@ namespace ngc {
             // Acquire before draining. Earlier empty polls cannot prove that
             // all effects preceding this fence have reached their consumers.
             if (m_windows) {
+                if (m_disconnected) {
+                    return;
+                }
+                if (!m_windows->serviceFrontend()) {
+                    m_disconnected = true;
+                    m_entering = false;
+                    m_registering = false;
+                    m_chain.reset();
+                    fail("planning window connection lost");
+                    observe(ExecutionEvent{BackendUnavailable{BackendUnavailableReason::PeerLost}});
+                    return;
+                }
                 ExecutionEpochFence fence;
                 if (!m_fence && m_windows->pollFence(fence)) {
                     if (fence.session != m_session || fence.epoch != m_epoch) {
@@ -523,7 +547,8 @@ namespace ngc {
                     }
                     m_fence = fence;
                 }
-                m_abandoning |= abandon || m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled
+                const bool protective = m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled;
+                m_abandoning |= abandon || (protective && m_demand.lastGeneration() > m_precedingDemand)
                     || (m_fence && m_fence->result != EpochResult::Completed && m_fence->result != EpochResult::PlanningFailed);
             }
             ExecutionEvent event;
@@ -567,6 +592,13 @@ namespace ngc {
                     fail("motion backend fault " + std::to_string(fault->code));
                 } else if (std::holds_alternative<BackendUnavailable>(event)) {
                     fail("motion backend became unavailable");
+                    if (m_windows) {
+                        m_disconnected = true;
+                        m_entering = false;
+                        m_registering = false;
+                        m_chain.reset();
+                        return;
+                    }
                 } else if(const auto *rejected = std::get_if<ChunkRejected>(&event)) {
                     if(rejected->epoch == m_epoch)
                         fail("motion backend rejected chunk " + std::to_string(rejected->chunk));
@@ -584,6 +616,33 @@ namespace ngc {
                         if(m_planner.hasRollingContinuation()) {
                             fail("motion stopped on a rolling-horizon packet branch with retained prepared geometry");
                         }
+                    }
+                }
+            }
+            if (m_registering) {
+                using Status = PlanningWindowPool::Status;
+                const auto status = m_windows->registrationStatus();
+                if (status == Status::Pending) {
+                    return;
+                }
+                m_registering = false;
+                if (status != Status::Ok) {
+                    // Stop can reach the peer before registration. No live
+                    // epoch exists in that case, so there can be no seal.
+                    m_unregistered = true;
+                    m_session = 0;
+                    if (!m_abandoning || status != Status::Stale) {
+                        fail("window epoch registration rejected");
+                    }
+                    return;
+                }
+                if (!m_abandoning && !m_windows->sealed() && !m_error) {
+                    m_backendReady = m_demand.request(m_epoch, m_startHeld ? ExecutorDemandMode::FeedHold : ExecutorDemandMode::Run);
+                    if (!m_backendReady) {
+                        m_windows->cancelRegistration(m_epoch);
+                        m_registering = true;
+                        fail("motion backend rejected registered program demand");
+                        return;
                     }
                 }
             }
@@ -641,7 +700,7 @@ namespace ngc {
                     m_chain.reset();
                 }
             }
-            if (m_fence && !m_drained && !windowOutstanding() && m_windows->ownership() == WindowOwnership::Legacy) {
+            if (m_fence && !m_drained && m_windows->deliveryDrained() && !windowOutstanding() && m_windows->ownership() == WindowOwnership::Legacy) {
                 if (m_fence->result == EpochResult::Completed) {
                     if (state() != PreparedDriverState::Completed || !m_legacyCommands.empty()) {
                         fail("execution completed with unresolved prepared work");
@@ -669,7 +728,11 @@ namespace ngc {
         bool epochDrained() const { return m_drained; }
         std::uint64_t failedRequest() const { return m_failedRequest; }
         bool windowEnabled() const { return m_windows != nullptr; }
-        bool windowOutstanding() const { return m_entering || m_chain != nullptr; }
+        bool publicationClosed() const { return m_fence || (m_windows && m_windows->sealed()); }
+        bool registering() const { return m_registering; }
+        void holdAtStart() { m_startHeld = true; }
+        bool unregistered() const { return m_unregistered; }
+        bool windowOutstanding() const { return m_registering || m_entering || m_chain != nullptr; }
         bool supplyHeld() const { return m_chain && !m_chain->protecting() && m_chain->supplyHeld(); }
         bool failureAlreadyReported() const { return m_reportedCause && m_reportedCause == m_protectedFailure; }
         const auto &protectedFailure() const { return m_protectedFailure; }
@@ -707,6 +770,9 @@ namespace ngc {
         }
         std::string activity() const {
             if(m_error) return "error: "+*m_error;
+            if (m_registering) {
+                return "waiting for window epoch registration";
+            }
             if (m_entering) {
                 return "waiting for window ownership";
             }

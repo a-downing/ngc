@@ -69,6 +69,18 @@ namespace ngc {
 
         virtual ~PlanningWindowBackend() = default;
         virtual double referencePeriod() const noexcept = 0;
+        // The local endpoint completes inline. A remote publisher takes one
+        // ordered observation per pass and resolves each Pending call once.
+        struct PublicationReply {
+            Pool::Status status;
+            Pool::Handle handle;
+        };
+        virtual bool serviceFrontend() { return true; }
+        virtual Pool::Status registrationStatus() const { return Pool::Status::Ok; }
+        virtual std::optional<PublicationReply> pollPublication() { return std::nullopt; }
+        virtual bool deliveryDrained() const { return true; }
+        virtual bool sealed() const { return false; }
+
         // One reserved fence per shared program, independent of chain ownership.
         virtual std::uint64_t registerEpoch(EpochId epoch, DemandGeneration previous) noexcept = 0;
         virtual void cancelRegistration(EpochId epoch) noexcept = 0;

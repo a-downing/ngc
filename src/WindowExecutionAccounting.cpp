@@ -305,6 +305,7 @@ namespace ngc {
         }
         m_accounting.sample({});
         m_stats.phase = WindowPhase::None;
+        m_stats.liveTickets = 0;
         m_stats.chain = 0;
         m_stats.selected = 0;
         m_stats.candidate = 0;
@@ -391,16 +392,108 @@ namespace ngc {
     }
 
     void WindowExecution::cancel() {
-        if (m_upload) {
-            const auto handle = m_upload->handle;
-            if (m_backend.cancel(handle) != Pool::Status::Ok || !m_coordinator.cancelled(handle)) {
-                fail("planning window private cancellation failed");
-                return;
-            }
-            ++m_stats.cancellations;
-            m_accounting.cancel(m_upload->plan->window->id);
-            m_upload.reset();
+        if (!m_upload) {
+            return;
         }
+        m_upload->discard = true;
+        if (m_upload->phase != Upload::Phase::Writing) {
+            return;
+        }
+        const auto status = m_backend.cancel(m_upload->handle);
+        if (status == Pool::Status::Pending) {
+            m_upload->phase = Upload::Phase::Cancelling;
+        } else if (status == Pool::Status::Ok) {
+            cancelled();
+        } else if (status != Pool::Status::Busy) {
+            fail("planning window private cancellation failed");
+        }
+    }
+
+    void WindowExecution::cancelled() {
+        if (m_upload->bound && !m_coordinator.cancelled(m_upload->handle)) {
+            fail("planning window cancellation identity mismatch");
+        }
+        ++m_stats.cancellations;
+        m_accounting.cancel(m_upload->identity.window);
+        m_upload.reset();
+    }
+
+    void WindowExecution::committed() {
+        ++m_stats.commits;
+        m_restartSubmitted = m_upload->identity.run != 0;
+        m_stats.restartCommits += m_restartSubmitted;
+        m_stats.restartPending = m_restartSubmitted;
+        m_upload.reset();
+    }
+
+    void WindowExecution::reserved(Pool::Handle handle) {
+        auto &upload = *m_upload;
+        upload.handle = handle;
+        upload.phase = Upload::Phase::Writing;
+        // A moving decision may have discarded the candidate during Reserve.
+        // Keep the private writer until the peer confirms cancellation.
+        if (upload.identity.entry == Pool::Entry::Moving && m_coordinator.selectedAlternative()) {
+            upload.discard = true;
+        } else {
+            upload.bound = m_coordinator.bindUpload(handle, upload.identity.run);
+            if (!upload.bound) {
+                upload.discard = true;
+                fail("planning window reservation identity mismatch");
+            }
+        }
+        m_accounting.stage(upload.plan, handle, upload.identity);
+    }
+
+    void WindowExecution::servicePublication() {
+        using Status = Pool::Status;
+        const auto reply = m_backend.pollPublication();
+        if (!reply) {
+            return;
+        }
+        if (!m_upload || m_upload->phase == Upload::Phase::Writing) {
+            fail("unexpected window publication reply");
+            return;
+        }
+        const auto status = reply->status;
+        if (m_upload->phase == Upload::Phase::Reserving) {
+            if (status == Status::Ok) {
+                reserved(reply->handle);
+            } else {
+                if (status != Status::Busy && !(status == Status::Stale && (m_upload->discard || m_abandoning || m_backend.sealed()))) {
+                    fail("peer rejected planning window reservation");
+                }
+                m_upload.reset();
+            }
+            return;
+        }
+        if (reply->handle != m_upload->handle) {
+            fail("unexpected window publication handle");
+            return;
+        }
+        const bool cancelling = m_upload->phase == Upload::Phase::Cancelling;
+        if (status == Status::Ok) {
+            // A successful Finish wins even when Stop arrived in flight.
+            // Only a disposition can now settle the associations.
+            if (cancelling) {
+                cancelled();
+            } else {
+                committed();
+            }
+            return;
+        }
+        m_upload->phase = Upload::Phase::Writing;
+        if (status == Status::Busy) {
+            return;
+        }
+        if (!cancelling && status == Status::WorkCapacity && !m_upload->discard && !m_abandoning) {
+            protect({m_coordinator.entryTarget(), "planning window exceeds executor work capacity"});
+            return;
+        }
+        if (cancelling || (status != Status::Stale && status != Status::WorkCapacity)
+                || !(m_upload->discard || m_abandoning || m_backend.sealed())) {
+            fail("peer rejected planning window finish");
+        }
+        m_upload->discard = true;
     }
 
     WindowExecution::Result WindowExecution::append(PreparedGeometrySlice &&slice) {
@@ -425,6 +518,10 @@ namespace ngc {
             auto handle = m_backend.reserve(plan, identity);
             if (!handle) {
                 const auto &failure = handle.error();
+                if (failure.status == Pool::Status::Pending) {
+                    m_upload = Upload{std::move(plan), {}, identity, Upload::Phase::Reserving};
+                    return false;
+                }
                 if (failure.status == Pool::Status::Busy) {
                     return false;
                 }
@@ -437,12 +534,8 @@ namespace ngc {
 
                 return std::unexpected(std::move(message));
             }
-            if (!m_coordinator.bindUpload(*handle, identity.run)) {
-                m_backend.cancel(*handle);
-                return std::unexpected("planning window reservation identity mismatch");
-            }
-            m_accounting.stage(plan, *handle, identity);
-            m_upload = Upload{std::move(plan), *handle, identity.run};
+            m_upload = Upload{std::move(plan), {}, identity};
+            reserved(*handle);
 
             return true;
         }
@@ -450,13 +543,17 @@ namespace ngc {
         const auto &stop = upload.plan->window->alternative;
         const auto count = upload.plan->items.size() + (stop ? stop->chunks.size() : 0);
         const bool committing = upload.index == count;
-        if (committing && upload.run && !std::exchange(upload.yielded, true)) {
+        if (committing && upload.identity.run && !std::exchange(upload.yielded, true)) {
             // Only a subsequent service pass can renew this generation.
             m_authorized = 0;
 
             return false;
         }
         const auto status = committing ? m_backend.commit(upload.handle, m_planner) : m_backend.stage(upload.handle, upload.index);
+        if (committing && status == Pool::Status::Pending) {
+            upload.phase = Upload::Phase::Committing;
+            return false;
+        }
         if (status == Pool::Status::Busy) {
             return false;
         }
@@ -470,11 +567,7 @@ namespace ngc {
                 committing ? "commit" : "stage", static_cast<int>(status)));
         }
         if (committing) {
-            ++m_stats.commits;
-            m_restartSubmitted = upload.run != 0;
-            m_stats.restartCommits += m_restartSubmitted;
-            m_stats.restartPending = m_restartSubmitted;
-            m_upload.reset();
+            committed();
         } else {
             ++upload.index;
         }
@@ -484,6 +577,9 @@ namespace ngc {
 
     WindowExecution::Result WindowExecution::pump() {
         if (m_protection || m_abandoning || m_pending || m_leaving || m_restartSubmitted || m_error) {
+            return false;
+        }
+        if (m_upload && (m_upload->phase != Upload::Phase::Writing || m_upload->discard)) {
             return false;
         }
         if (m_upload || m_coordinator.candidate() || m_coordinator.recovery()) {
@@ -539,6 +635,7 @@ namespace ngc {
                 return;
             }
         }
+        servicePublication();
         // Acquire failure dispositions first. A stale moving reply follows
         // its irreversible decision, and failed rest follows route effects.
         const bool stale = pollProtection();
@@ -586,7 +683,7 @@ namespace ngc {
                 fail("invalid moving window decision");
             }
         }
-        if (m_abandoning || (m_coordinator.selectedAlternative() && m_upload && !m_upload->run)) {
+        if (m_abandoning || (m_upload && (m_upload->discard || (m_coordinator.selectedAlternative() && !m_upload->identity.run)))) {
             cancel();
         }
         if (!m_accounting.drained(m_abandoning || m_error.has_value())) {
@@ -621,7 +718,7 @@ namespace ngc {
         }
         m_stats.protecting = m_protection.has_value();
         if (m_protection && !m_abandoning) {
-            if (m_protection->rest && m_accounting.empty() && !m_error) {
+            if (m_protection->rest && !m_upload && m_accounting.empty() && !m_error) {
                 if (!m_accounting.matchesFailedRest(*m_protection->rest)) {
                     fail("protected rest does not match selected execution");
                 } else {
@@ -632,7 +729,7 @@ namespace ngc {
             return;
         }
         authorizeRecovery();
-        if (m_upload && m_upload->run && m_upload->run != m_authorized) {
+        if (m_upload && m_upload->identity.run && m_upload->identity.run != m_authorized) {
             cancel();
         }
         if (m_accounting.empty() && !m_upload) {
