@@ -190,7 +190,15 @@ namespace ngc {
 
         const auto state = m_driver.state();
         if (state == PreparedDriverState::Error && m_driver.error()) {
-            beginFailureStop(*m_driver.error());
+            if (m_driver.failedPosition()) {
+                if (!m_stopRequested) {
+                    m_stoppedPosition = m_driver.failedPosition();
+                    m_error = *m_driver.error();
+                    m_state = ProgramExecutionState::Error;
+                }
+            } else {
+                beginFailureStop(*m_driver.error());
+            }
         } else if (m_stopRequested) {
             return;
         } else if (state == PreparedDriverState::ProgramPaused) {

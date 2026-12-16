@@ -67,6 +67,7 @@ namespace ngc {
             }
             ticket.finished = true;
             m_rest = *rest;
+            m_awaitingRest = false;
 
             return true;
         }
@@ -156,6 +157,7 @@ namespace ngc {
                 notify({.completed = completed});
             }
         }
+        m_lastBranch = chunk.branch;
         m_entered = false;
         m_index = m_decision->choice == WindowChoice::Internal ? m_index + 1 : 0;
         switch (m_decision->choice) {
@@ -171,6 +173,20 @@ namespace ngc {
         m_decision.reset();
 
         return true;
+    }
+
+    bool WindowExecutionAccounting::matchesFailedRest(const WindowFailureReply &reply) const {
+        if (m_entered || m_awaitingRest || m_decision || !(reply.commanded.velocity.length() == 0)
+                || !(reply.commanded.acceleration.length() == 0)) {
+            return false;
+        }
+        if (!reply.window) {
+            // Failure before initial activation has no selected route effects.
+            return !m_rest && !m_lastBranch;
+        }
+
+        return m_rest && reply.window == m_selected && reply.branch == m_lastBranch
+            && (reply.commanded.position - m_rest->commanded.position).length() == 0;
     }
 
     bool WindowExecutionAccounting::drained(bool abandoning) {
@@ -201,6 +217,73 @@ namespace ngc {
         if (!m_error) {
             m_error = std::move(error);
         }
+    }
+
+    void WindowExecution::protect(WindowPlanningCoordinator::Failure failure) {
+        if (m_abandoning || m_protection || m_error) {
+            return;
+        }
+        if (failure.target.epoch != m_epoch) {
+            fail(std::move(failure.message));
+            return;
+        }
+        cancel();
+        if (m_error) {
+            return;
+        }
+        m_authorized = 0;
+        const auto request = m_backend.requestFailure(failure.target);
+        if (!request) {
+            fail("planning failure transaction rejected");
+            return;
+        }
+        m_protection.emplace(Protection{std::move(failure), request, false, std::nullopt});
+    }
+
+    void WindowExecution::streamFailure(std::string message) {
+        if (m_protection) {
+            if (!m_streamError) {
+                m_streamError = std::move(message);
+            }
+            return;
+        }
+        protect({{m_epoch, WindowFailureScope::Epoch}, std::move(message)});
+    }
+
+    bool WindowExecution::pollProtection() {
+        bool stale = false;
+        WindowFailureReply reply;
+        while (m_backend.pollFailure(reply)) {
+            if (!m_protection || reply.epoch != m_epoch || reply.request != m_protection->request) {
+                fail("unmatched planning failure disposition");
+                continue;
+            }
+            switch (reply.status) {
+                case WindowFailureStatus::Stale:
+                    if (m_protection->failure.target.scope != WindowFailureScope::Moving
+                            || reply.window != m_protection->failure.target.predecessor) {
+                        fail("unexpected stale planning failure");
+                    }
+                    stale = true;
+                    break;
+                case WindowFailureStatus::Latched:
+                    m_protection->latched = true;
+                    break;
+                case WindowFailureStatus::AtRest:
+                    if (!m_protection->latched) {
+                        fail("unacknowledged planning failure rest");
+                    }
+                    m_protection->rest = reply;
+                    break;
+                case WindowFailureStatus::Interrupted:
+                    if (!m_abandoning) {
+                        fail("protected execution interrupted by backend");
+                    }
+                    break;
+            }
+        }
+
+        return stale;
     }
 
     void WindowExecution::cancel() {
@@ -240,8 +323,14 @@ namespace ngc {
                 if (failure.status == Pool::Status::Busy) {
                     return false;
                 }
-                return std::unexpected(std::format("window {} reservation failed: status={} required={} allowed={}",
-                    w.id, static_cast<int>(failure.status), failure.required, failure.allowed));
+                auto message = std::format("window {} reservation failed: status={} required={} allowed={}",
+                    w.id, static_cast<int>(failure.status), failure.required, failure.allowed);
+                if (failure.status == Pool::Status::ChunkCapacity || failure.status == Pool::Status::MarkerCapacity) {
+                    protect({m_coordinator.entryTarget(), std::move(message)});
+                    return false;
+                }
+
+                return std::unexpected(std::move(message));
             }
             if (!m_coordinator.bindUpload(*handle, identity.run)) {
                 m_backend.cancel(*handle);
@@ -266,6 +355,10 @@ namespace ngc {
         if (status == Pool::Status::Busy) {
             return false;
         }
+        if (status == Pool::Status::WorkCapacity) {
+            protect({m_coordinator.entryTarget(), "planning window exceeds executor work capacity"});
+            return false;
+        }
         if (status != Pool::Status::Ok) {
             cancel();
             return std::unexpected(std::format("planning window {} failed: status={}",
@@ -282,7 +375,7 @@ namespace ngc {
     }
 
     WindowExecution::Result WindowExecution::pump() {
-        if (m_abandoning || m_pending || m_leaving || m_restartSubmitted || m_error) {
+        if (m_protection || m_abandoning || m_pending || m_leaving || m_restartSubmitted || m_error) {
             return false;
         }
         if (m_upload || m_coordinator.candidate() || m_coordinator.recovery()) {
@@ -338,6 +431,9 @@ namespace ngc {
                 return;
             }
         }
+        // Acquire failure dispositions first. A stale moving reply follows
+        // its irreversible decision, and failed rest follows route effects.
+        const bool stale = pollProtection();
         Pool::Disposition reply;
         Plan plan;
         std::optional<Status> rejection;
@@ -356,7 +452,14 @@ namespace ngc {
                     && reply.id.entry == Pool::Entry::Initial;
                 const bool retry = restart && (reply.status == Status::Stale || reply.status == Status::Revoked);
                 if (reply.status != Status::Activated && !heldInitial && !retry) {
-                    rejection = reply.status;
+                    if (reply.status == Status::WorkCapacity) {
+                        // The alternative decision may already have been
+                        // observed on the other channel. Keep the original B.
+                        protect({{reply.id.epoch, WindowFailureScope::Moving, reply.id.predecessor},
+                            "moving seam exceeds executor work capacity"});
+                    } else {
+                        rejection = reply.status;
+                    }
                 }
             }
         }
@@ -380,14 +483,35 @@ namespace ngc {
         if (!m_accounting.drained(m_abandoning || m_error.has_value())) {
             fail("active planning window returned without selected completion");
         }
-        if (rejection && !m_abandoning && !(*rejection == Status::Stale && m_coordinator.selectedAlternative())) {
+        if (stale) {
+            if (!m_coordinator.selectedAlternative() && !m_abandoning) {
+                fail("stale planning failure without alternative selection");
+            }
+            m_protection.reset();
+            if (m_streamError) {
+                streamFailure(std::move(*m_streamError));
+                m_streamError.reset();
+            }
+        }
+        const bool cancelledForFailure = m_protection && (rejection == Status::Stale || rejection == Status::Revoked);
+        if (rejection && !cancelledForFailure && !m_abandoning && !(*rejection == Status::Stale && m_coordinator.selectedAlternative())) {
             fail(std::format("executor rejected planning window: status={}", static_cast<int>(*rejection)));
         }
-        if (m_pending && !m_abandoning) {
+        if (m_pending && !m_abandoning && !m_protection) {
             m_pending = false;
             if (auto result = m_coordinator.finish(); !result) {
-                fail(result.error());
+                protect(std::move(result.error()));
             }
+        }
+        if (m_protection && !m_abandoning) {
+            if (m_protection->rest && m_accounting.empty() && !m_error) {
+                if (!m_accounting.matchesFailedRest(*m_protection->rest)) {
+                    fail("protected rest does not match selected execution");
+                } else {
+                    m_leaving = m_backend.requestLegacy(m_epoch);
+                }
+            }
+            return;
         }
         authorizeRecovery();
         if (m_upload && m_upload->run && m_upload->run != m_authorized) {
@@ -409,6 +533,9 @@ namespace ngc {
     std::string WindowExecution::activity() const {
         if (m_leaving) {
             return "waiting for legacy ownership";
+        }
+        if (m_protection) {
+            return m_protection->latched ? "planning failed, finishing protected route" : "awaiting planning failure disposition";
         }
         if (supplyHeld()) {
             if (m_abandoning) {

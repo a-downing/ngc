@@ -12,6 +12,10 @@ namespace ngc {
         using Pool = PlanningWindowPool;
         using Plan = std::shared_ptr<const PlannedExecution>;
         enum class Outcome { Waiting, Pending, Candidate, Obsolete, Exhausted, Closed };
+        struct Failure {
+            WindowFailureTarget target;
+            std::string message;
+        };
         struct Limits {
             std::size_t timingPieces = 16384;
             std::size_t commands = 16384;
@@ -32,7 +36,8 @@ namespace ngc {
         // Solve synchronously, then drain decisions and controls before finish.
         // No result (including an error) can be acted on before finish.
         Outcome solve();
-        std::expected<Outcome, std::string> finish();
+        std::expected<Outcome, Failure> finish();
+        WindowFailureTarget entryTarget() const;
         // The publisher binds its private reservation before staging. Keep
         // that ticket until activation, final rejection or quiescent cancel.
         bool acknowledgeRest(WindowId window, BranchSequence branch, const MotionState &state);
@@ -73,6 +78,7 @@ namespace ngc {
         bool m_alternative = false;
         bool m_dirty = false;
         bool m_solving = false;
+        WindowFailureTarget m_solveTarget{};
         bool m_obsolete = false;
         std::deque<PreparedGeometrySlice> m_later;
         std::optional<Pool::Handle> m_upload;

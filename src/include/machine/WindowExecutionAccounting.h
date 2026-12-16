@@ -37,6 +37,7 @@ namespace ngc {
         bool m_awaitingRest = false;
         std::optional<WindowDecision> m_decision;
         std::optional<WindowRest> m_rest;
+        BranchSequence m_lastBranch = 0;
         PreparedCommandId m_lastActivation = 0;
         PreparedCommandId m_completed = 0;
 
@@ -49,6 +50,7 @@ namespace ngc {
         bool drained(bool abandoning);
         const auto &rest() const { return m_rest; }
         WindowId selected() const { return m_selected; }
+        bool matchesFailedRest(const WindowFailureReply &reply) const;
         bool settled() const { return m_completed == m_lastActivation; }
         bool empty() const { return m_tickets.empty(); }
     };
@@ -82,6 +84,17 @@ namespace ngc {
         bool m_leaving = false;
         bool m_abandoning = false;
         std::optional<std::string> m_error;
+        struct Protection {
+            WindowPlanningCoordinator::Failure failure;
+            std::uint64_t request;
+            bool latched = false;
+            std::optional<WindowFailureReply> rest;
+        };
+        std::optional<Protection> m_protection;
+        std::optional<std::string> m_streamError;
+
+        void protect(WindowPlanningCoordinator::Failure failure);
+        bool pollProtection();
 
         void cancel();
         void fail(std::string error);
@@ -95,8 +108,20 @@ namespace ngc {
         std::expected<void, std::string> end(const PreparedContinuousEnd &end);
         Result pump();
         void service(bool abandon, const WindowExecutionAccounting::Observer &notify);
+        void streamFailure(std::string message);
+        bool protecting() const { return m_protection.has_value(); }
+        const std::string *latchedFailure() const {
+            return m_protection && m_protection->latched ? &m_protection->failure.message : nullptr;
+        }
+        std::optional<position_t> failedPosition() const {
+            if (m_abandoning || m_error || !m_protection || !m_protection->rest) {
+                return std::nullopt;
+            }
+
+            return m_protection->rest->commanded.position;
+        }
         bool canRead() const {
-            return !m_ended && !m_pending && !m_upload && !m_coordinator.candidate() && !m_coordinator.recovery()
+            return !m_protection && !m_ended && !m_pending && !m_upload && !m_coordinator.candidate() && !m_coordinator.recovery()
                 && !m_restartSubmitted && !m_abandoning;
         }
         bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Legacy; }

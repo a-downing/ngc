@@ -109,7 +109,7 @@ namespace {
             send(PreparedSynchronizationFence{.fence = 1});
         }
 
-        void service(bool pump = true) {
+        void service(bool pump = true, bool expectFailure = false) {
             driver.serviceBackend([](const ExecutionEvent &) {}, [&](const SelectedExecutionEffect &effect) {
                 tracker.observeSelected(effect);
                 if (effect.entered) {
@@ -135,7 +135,7 @@ namespace {
                     }
                 }
             }
-            if (driver.error()) {
+            if (driver.error() && !(expectFailure && driver.failedPosition())) {
                 throw std::runtime_error(*driver.error());
             }
         }
@@ -258,6 +258,56 @@ namespace {
         throw std::runtime_error(session.driver().activity());
     }
 
+    void sessionFailure(bool stop) {
+        MachineConfiguration configuration;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
+        check(session.powerOn(), "power protected session");
+        std::string program = "G20 G91 G64 P0.0001\nM3 S500\nG1 F60\n";
+        for (unsigned i = 0; i < 820; ++i) {
+            program += "X0.01\n";
+        }
+        program += "G1 X1 F0\nM2\n";
+        check(session.beginExecutionEpoch(StartProgram{.programs = {{program, "failure.ngc"}}}, {}).has_value(),
+            "start protected session");
+        ExecutionSnapshot snapshot{};
+        unsigned errors = 0;
+        for (unsigned i = 0; i < 60000; ++i) {
+            runtime.advanceImmediate(0.001);
+            runtime.endpoint().tryTakeSnapshot(snapshot);
+            const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                [](auto update) { update(); }, [](const auto &, const ExecutionItem &, const auto &, auto) {});
+            for (const auto &message : result.effects.statusMessages) {
+                if (message.kind == InterpreterStatusKind::Error) {
+                    ++errors;
+                    check(session.driver().protectedFailure() == message.text && session.driver().windowOutstanding()
+                        && snapshot.state == BackendState::Running, "prompt failure during trusted motion");
+                    if (stop) {
+                        check(session.coordinator().commands().tryPush(Stop{}), "override protected execution");
+                    }
+                }
+            }
+            if (result.update.state == (stop ? ProgramOperationState::StopComplete : ProgramOperationState::Error)) {
+                check(errors == 1 && result.update.stoppedPosition && !session.driver().windowOutstanding()
+                    && snapshot.state == BackendState::Held && snapshot.commanded.velocity.length() == 0
+                    && snapshot.commanded.acceleration.length() == 0 && result.update.stoppedPosition->x == snapshot.commanded.position.x
+                    && snapshot.demandedMode == (stop ? ExecutorDemandMode::Stop : ExecutorDemandMode::Run), "session failure at rest");
+                (void)session.finishExecutionEpoch(stop ? ExecutionEpochOutcome::Stopped : ExecutionEpochOutcome::Failed);
+                check(session.interpreter().machine().checkpoint().position.x == snapshot.commanded.position.x
+                    && session.interpreter().statusMessages().size() == 1, "reconcile failed position and report once");
+                check(session.beginExecutionEpoch(StartProgram{.programs = {{"M2", "next.ngc"}}}, snapshot.commanded.position).has_value(),
+                    "new epoch after protected failure");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Abandoned);
+                check(session.powerOff(), "power off after failure");
+                return;
+            }
+            if (result.update.state == ProgramOperationState::Completed || result.update.error) {
+                throw std::runtime_error(result.update.error.value_or("invalid program completed"));
+            }
+        }
+        throw std::runtime_error(session.driver().activity());
+    }
+
     void driverHoldBeforeAdmission() {
         DriverFixture f;
         f.start();
@@ -297,6 +347,31 @@ namespace {
             "abandoned moving command earns no completion");
     }
 
+    void driverProofFailure(bool afterSelection) {
+        TrajectoryLimits limits;
+        limits.axisPosition.maximum.x = 12.1;
+        DriverFixture f(limits);
+        f.untilMoving();
+        if (afterSelection) {
+            // Let the speculative result become obsolete before classification.
+            for (unsigned i = 0; i < 60000 && f.sim.currentSnapshot().state == BackendState::Running; ++i) {
+                f.sim.advanceTick();
+            }
+        }
+        const auto initial = f.sim.currentSnapshot().commanded.position;
+        for (unsigned i = 0; i < 60000 && f.driver.windowOutstanding(); ++i) {
+            f.service(true, true);
+            f.sim.advanceTick();
+        }
+        const auto snapshot = f.sim.currentSnapshot();
+        check(f.driver.protectedFailure() && f.driver.error() == f.driver.protectedFailure() && f.driver.failedPosition()
+            && snapshot.state == BackendState::Held && snapshot.demandedMode == ExecutorDemandMode::Run
+            && snapshot.commanded.position.x <= 12.1 && f.feedback.size() == 0 && !f.driver.supplyHeld(),
+            "infeasible continuation fails on the protected route");
+        check(afterSelection ? snapshot.commanded.position.x == initial.x : snapshot.commanded.position.x > initial.x,
+            "failed recovery stays at S, moving failure reaches S");
+    }
+
     void driverCancelled(bool fault) {
         DriverFixture f;
         f.untilMoving();
@@ -308,17 +383,44 @@ namespace {
         }
         f.sim.advanceTick();
         f.driver.serviceBackend();
-        check(f.driver.error().has_value(), "active window cancellation visible");
-        if (!fault) {
-            check(*f.driver.error() == "cancelled preparation", "preserve stream failure during solve");
-            check(f.demand.request(1, ExecutorDemandMode::Stop), "failure cleanup Stop");
-        }
-        for (unsigned i = 0; i < 2000 && f.driver.windowOutstanding(); ++i) {
+        if (fault) {
+            check(f.driver.error().has_value(), "backend fault immediately visible");
+        } else {
             f.sim.advanceTick();
-            f.driver.serviceBackend();
+            f.service(false);
+            check(f.driver.protectedFailure() == "cancelled preparation" && !f.driver.error()
+                && f.demand.mode() == ExecutorDemandMode::Run, "preserve stream failure without controlled Stop");
+            check(f.demand.request(1, ExecutorDemandMode::FeedHold), "hold protected route");
+            for (unsigned i = 0; i < 10000 && f.sim.currentSnapshot().state != BackendState::Held; ++i) {
+                f.sim.advanceTick();
+            }
+            f.service(false);
+            const auto held = f.sim.currentSnapshot().commanded.position.x;
+            for (unsigned i = 0; i < 20; ++i) {
+                f.sim.advanceTick();
+            }
+            check(f.driver.windowOutstanding() && f.sim.currentSnapshot().commanded.position.x == held
+                && !f.driver.failedPosition(), "held cursor is not failed rest");
+            check(f.demand.request(1, ExecutorDemandMode::Run), "resume protected route");
+        }
+        for (unsigned i = 0; i < 60000 && f.driver.windowOutstanding(); ++i) {
+            f.sim.advanceTick();
+            if (fault) {
+                f.driver.serviceBackend();
+            } else {
+                f.service(false, true);
+            }
         }
         check(!f.driver.windowOutstanding() && f.driver.state() == PreparedDriverState::Error
-            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "abandon window effects on cancellation");
+            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "failure drains and releases ownership");
+        if (!fault) {
+            const auto snapshot = f.sim.currentSnapshot();
+            check(f.driver.error() == "cancelled preparation" && f.driver.failedPosition()
+                && snapshot.commanded.position.x == f.driver.failedPosition()->x && snapshot.commanded.velocity.length() == 0
+                && snapshot.demandedMode == ExecutorDemandMode::Run && f.completed > 1 && f.completed < 9
+                && f.tracker.snapshot().completedBlocks.size() == f.completed - 1 && f.feedback.size() == 0,
+                "only selected protected effects complete, no synchronization release");
+        }
     }
 
     void driverTerminal() {
@@ -383,6 +485,37 @@ namespace {
             && (more ? f.entered.size() > entered : f.entered.size() == entered)
             && std::abs(f.sim.currentSnapshot().commanded.position.x - (more ? 40 : 32)) < 1e-8,
             "confirmed end releases M0 only after any later geometry executes");
+    }
+
+    void driverRestartFailure(bool submitted) {
+        DriverFixture f;
+        f.untilMoving();
+        for (unsigned i = 0; i < 60000 && f.sim.currentSnapshot().state == BackendState::Running; ++i) {
+            f.sim.advanceTick();
+        }
+        for (unsigned i = 0; i < 16 && !f.driver.hasPendingPublication(); ++i) {
+            f.service();
+        }
+        check(f.driver.supplyHeld() && f.driver.hasPendingPublication(), "private restart before stream failure");
+        const auto rest = f.sim.currentSnapshot().commanded.position;
+        const auto entered = f.entered;
+        const auto markers = f.markers;
+        const auto completed = f.completed;
+        if (submitted) {
+            f.service();
+            f.sim.serviceImmediate();
+            check(!f.driver.hasPendingPublication(), "restart submitted before failure");
+        }
+
+        f.send(PreparedFailure{.error = "stream failure at S"});
+        f.cancelled.store(true);
+        for (unsigned i = 0; i < 16 && f.driver.windowOutstanding(); ++i) {
+            f.service(true, true);
+            f.sim.advanceTick();
+        }
+        check(!f.driver.windowOutstanding() && f.driver.error() == "stream failure at S" && f.driver.failedPosition()
+            && (f.sim.currentSnapshot().commanded.position - rest).length() == 0 && f.entered == entered
+            && f.markers == markers && f.completed == completed && !f.feedback.size(), "no restart or credit on failed supply boundary");
     }
 
     void driverRestartHold(bool submitted) {
@@ -661,13 +794,20 @@ namespace {
         }
         const auto result = owner.finish();
         if (invalidInput) {
-            check(!result && result.error().contains("no curve"), "invalid input survives moving entry closure");
+            check(!result && result.error().target.scope == WindowFailureScope::Epoch && result.error().message.contains("no curve"), "invalid input survives moving entry closure");
         } else if (obsolete) {
             check(result && *result == Outcome::Obsolete, "discard obsolete capacity failure");
         } else {
-            check(!result && result.error().contains("command capacity"), "current capacity failure");
+            check(!result && result.error().target.scope == WindowFailureScope::Moving
+                && result.error().target.predecessor == a->window->id && result.error().message.contains("command capacity"), "current capacity failure");
         }
         check(!owner.candidate(), "failed candidate stays private");
+        if (!obsolete && !invalidInput) {
+            check(owner.observe(fork(a)) && owner.solve() == Outcome::Pending, "late selection permits recovery after moving failure");
+            const auto recovered = owner.finish();
+            check(recovered || recovered.error().target.scope == WindowFailureScope::Restart,
+                "recovery uses S after a stale moving failure");
+        }
     }
 
     void historyLimits() {
@@ -1053,6 +1193,93 @@ namespace {
             check(!resident.expired() && !uploading.expired(), "live tickets retain associations");
         }
         check(resident.expired() && uploading.expired(), "quiescent shutdown releases both tickets");
+    }
+
+    void protectedOverride(const Fixture &f) {
+        for (unsigned action = 0; action < 4; ++action) {
+            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+            auto &writer = *core->planningWindows();
+            demand(*core, 1, ExecutorDemandMode::Run);
+            check(writer.requestWindows(1), "protective fixture ownership");
+            core->serviceImmediate();
+            const auto handle = submit(writer, timed(f, 3, 1, 0.001), f.planner);
+            core->servoTick();
+            const auto request = writer.requestFailure({1, WindowFailureScope::Epoch});
+            core->servoTick();
+            check(request && !core->outputState().safeOutputsRequired, "retain output while finishing route");
+            switch (action) {
+                case 0: break;
+                case 1: core->latchEmergencyStop(); break;
+                case 2: core->reportHostFault(1234); break;
+                case 3: demand(*core, 2, ExecutorDemandMode::Disabled); break;
+            }
+            for (unsigned i = 0; i < 8; ++i) {
+                core->servoTick();
+            }
+            WindowFailureReply result;
+            check(writer.returned(handle) && core->outputState().safeOutputsRequired && writer.pollFailure(result)
+                && result.status == WindowFailureStatus::Latched && writer.pollFailure(result)
+                && result.status == (action ? WindowFailureStatus::Interrupted : WindowFailureStatus::AtRest)
+                && !writer.pollFailure(result), "overrides close the transaction and establish safe outputs");
+        }
+    }
+
+    void protectedRoutes(const Fixture &f) {
+        using Scope = WindowFailureScope;
+        using Result = WindowFailureStatus;
+        for (unsigned delay : {0U, 2U, 3U, 4U, 5U}) {
+            SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+            auto &writer = *sim.planningWindows();
+            check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+                && writer.requestWindows(1), "failure ownership");
+            sim.serviceImmediate();
+            const bool terminal = delay == 5;
+            const auto plan = timed(f, 3, terminal ? 0 : 1, 0.001);
+            const auto handle = submit(writer, plan, f.planner);
+            std::optional<Pool::Handle> successor;
+            for (unsigned i = 0; i < (terminal ? 1 : delay); ++i) {
+                sim.advanceTick();
+                if (!i && delay == 2) {
+                    successor = submit(writer, timed(f, 1, 1, 0.001, 4), f.planner);
+                }
+            }
+            WindowFailureReply result;
+            if (delay == 3 || delay == 4) {
+                const auto stale = writer.requestFailure({1, Scope::Moving, 1});
+                sim.serviceImmediate();
+                check(stale && writer.pollFailure(result) && result.request == stale && result.status == Result::Stale,
+                    "moving failure stale after selection");
+            }
+            const auto scope = terminal ? Scope::Epoch : !delay ? Scope::Initial : delay == 2 ? Scope::Moving : Scope::Restart;
+            const auto request = writer.requestFailure({1, scope, delay && !terminal ? 1U : 0U});
+            check(request && !writer.requestFailure({1, Scope::Epoch}), "one failure ticket");
+            for (unsigned i = 0; i < 8; ++i) {
+                sim.advanceTick();
+            }
+            WindowSnapshot snapshot;
+            check(writer.tryTakeWindowSnapshot(snapshot) && snapshot.phase == WindowPhase::FailedRest
+                && snapshot.execution.state == BackendState::Held && writer.returned(handle)
+                && (!successor || writer.returned(*successor)), "failed rest without publisher");
+            check(writer.pollFailure(result) && result.status == Result::Latched && result.request == request
+                && writer.pollFailure(result) && result.status == Result::AtRest && result.request == request
+                && result.branch == (terminal ? 3 : delay ? 4 : 0) && !writer.pollFailure(result), "matched failed endpoint");
+            WindowEvent event;
+            unsigned count = 0;
+            while (writer.tryTakeWindowEvent(event)) {
+                check(event.window == 1, "no revoked successor effects");
+                ++count;
+            }
+            check(count == (terminal ? 16 : delay ? 21 : 0), "complete protected route effects");
+            Pool::Disposition reply;
+            std::shared_ptr<const PlannedExecution> associations;
+            while (writer.poll(reply, associations)) {
+                check(reply.id.window != 2 || reply.status != Status::Activated, "ready successor inhibited");
+            }
+            check(writer.requestLegacy(1), "failed rest release");
+            sim.serviceImmediate();
+            check(writer.ownership() == WindowOwnership::Legacy && !writer.requestWindows(1)
+                && sim.tryPublish(plan->items.front()) == PublishResult::Invalid, "failed epoch cannot resume after handoff");
+        }
     }
 
     void sharedSupplyHold(const Fixture &f) {
@@ -1632,12 +1859,18 @@ int main() {
         sessionWindows();
         sessionRecovery(false);
         sessionRecovery(true);
+        sessionFailure(false);
+        sessionFailure(true);
         driverHoldBeforeAdmission();
+        driverProofFailure(false);
+        driverProofFailure(true);
         driverCancelled(false);
         driverCancelled(true);
         driverTerminal();
         driverExhaustion(false);
         driverExhaustion(true);
+        driverRestartFailure(false);
+        driverRestartFailure(true);
         driverRestartHold(false);
         driverRestartHold(true);
         driverStarvation(false);
@@ -1669,6 +1902,8 @@ int main() {
         reuse(fixture);
         sharedExecution(fixture);
         sharedSupplyHold(fixture);
+        protectedRoutes(fixture);
+        protectedOverride(fixture);
         sharedShutdown(fixture);
         denseMotion();
         resident(fixture);

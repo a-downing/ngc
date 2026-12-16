@@ -331,7 +331,8 @@ namespace ngc {
 
     PublishResult ProductionExecutorCore::tryPublish(
         const ExecutionItem &item) noexcept {
-        if (!legacyPublicationAllowed() || !execution_item::valid(item)) {
+        if (!legacyPublicationAllowed() || !execution_item::valid(item)
+                || (m_sharedWindows && m_windowStorage->failedEpoch == execution_item::epoch(item))) {
             return PublishResult::Invalid;
         }
 

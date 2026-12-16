@@ -47,6 +47,26 @@ namespace ngc {
         GeometrySequence m_nextSequence = 1;
         bool m_backendReady = false;
 
+        std::optional<std::string> m_protectedFailure;
+        std::optional<position_t> m_failedPosition;
+        bool m_observedCancellation = false;
+        std::optional<std::string> m_reportedCause;
+
+        void streamFailure(const PreparedFailure &failure) {
+            if (failure.reportedByInterpreter) {
+                m_reportedCause = failure.error;
+            }
+            streamFailure(failure.error);
+        }
+
+        void streamFailure(std::string message) {
+            if (m_chain && m_windows->ownership() == WindowOwnership::Windows) {
+                m_chain->streamFailure(std::move(message));
+            } else {
+                fail(std::move(message));
+            }
+        }
+
         void fail(std::string message) {
             if(m_error) return;
             m_error = std::move(message);
@@ -91,12 +111,14 @@ namespace ngc {
             const auto [epoch, sequence] = std::visit([](const auto &value) {
                 return std::pair { value.epoch, value.sequence };
             }, message);
-            if(epoch != m_epoch)
-                return (fail(std::format("prepared geometry message has stale epoch {} expected {}",
-                    epoch, m_epoch)), false);
-            if(sequence != m_nextSequence)
-                return (fail(std::format("prepared geometry sequence gap or duplicate: received {} expected {}",
-                    sequence, m_nextSequence)), false);
+            if (epoch != m_epoch) {
+                streamFailure(std::format("prepared geometry message has stale epoch {} expected {}", epoch, m_epoch));
+                return false;
+            }
+            if (sequence != m_nextSequence) {
+                streamFailure(std::format("prepared geometry sequence gap or duplicate: received {} expected {}", sequence, m_nextSequence));
+                return false;
+            }
             ++m_nextSequence;
             return true;
         }
@@ -140,7 +162,7 @@ namespace ngc {
                     && !std::holds_alternative<PreparedBlockLifecycleMessage>(message)
                     && !std::holds_alternative<PreparedStatusMessage>(message)
                     && !std::holds_alternative<PreparedFailure>(message)) {
-                fail("protected input before continuous chain end");
+                streamFailure("protected input before continuous chain end");
                 return false;
             }
             return std::visit([&](auto &&value) -> bool {
@@ -159,7 +181,7 @@ namespace ngc {
                         }
                         const auto accepted = m_chain->append(std::move(value));
                         if (!accepted) {
-                            fail(accepted.error());
+                            streamFailure(accepted.error());
                             return false;
                         }
                         if (!*accepted) {
@@ -168,7 +190,7 @@ namespace ngc {
                         return *accepted;
                     }
                     if (m_chain) {
-                        fail("non-continuous slice in active planning window");
+                        streamFailure("non-continuous slice in active planning window");
                         return false;
                     }
                     if(m_planner.windowSize()!=0&&m_planner.preparedChainEnded()) {
@@ -194,7 +216,7 @@ namespace ngc {
                 } else if constexpr(std::same_as<T, PreparedContinuousEnd>) {
                     if (m_chain) {
                         if (auto result = m_chain->end(value); !result) {
-                            fail(result.error());
+                            streamFailure(result.error());
                             return false;
                         }
                         return true;
@@ -246,7 +268,7 @@ namespace ngc {
                     m_forwardComplete = true;
                     return true;
                 } else if constexpr(std::same_as<T, PreparedFailure>) {
-                    fail(value.error);
+                    streamFailure(value);
                     return false;
                 }
             }, std::move(message));
@@ -285,6 +307,10 @@ namespace ngc {
             m_deferredMessage.reset();
             m_presentationUpdate.reset();
             m_error.reset();
+            m_protectedFailure.reset();
+            m_reportedCause.reset();
+            m_failedPosition.reset();
+            m_observedCancellation = false;
             m_outstandingChunks = 0;
             m_forwardComplete = false;
             m_probePending = false;
@@ -411,7 +437,7 @@ namespace ngc {
             PreparedForwardMessage message;
             if(!m_forward.tryPop(message)) return false;
             if(!message) {
-                fail("prepared geometry forward channel contained a null message");
+                streamFailure("prepared geometry forward channel contained a null message");
                 return false;
             }
             if(!processMessage(std::move(*message), std::forward<ObserveLifecycle>(observeLifecycle),
@@ -484,20 +510,26 @@ namespace ngc {
                     }
                 }
             }
-            if (m_windows && !abandon && !m_error && m_demand.mode() != ExecutorDemandMode::Stop
+            if (m_windows && !abandon && !m_error && !m_observedCancellation && m_demand.mode() != ExecutorDemandMode::Stop
                     && m_cancelled.load(std::memory_order_acquire)) {
                 // Preparation failure publishes its cause before signalling
                 // cancellation. Never resume publication to reach that record.
+                m_observedCancellation = true;
                 PreparedForwardMessage pending;
+                bool found = false;
                 while (m_forward.tryPop(pending)) {
-                    if (pending && validateSequence(*pending)) {
-                        if (const auto *failure = std::get_if<PreparedFailure>(pending.get())) {
-                            fail(failure->error);
-                            break;
-                        }
+                    if (!pending || !validateSequence(*pending)) {
+                        break;
+                    }
+                    if (const auto *failure = std::get_if<PreparedFailure>(pending.get())) {
+                        streamFailure(*failure);
+                        found = true;
+                        break;
                     }
                 }
-                fail("prepared geometry production cancelled");
+                if (!found) {
+                    streamFailure("prepared geometry production cancelled");
+                }
             }
             if (m_entering) {
                 const auto owner = m_windows->ownership();
@@ -509,13 +541,26 @@ namespace ngc {
                 }
             }
             if (m_chain) {
-                m_chain->service(abandon || m_error || m_cancelled.load(std::memory_order_acquire)
+                m_chain->service(abandon || m_error
                     || m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled,
                     selected);
+                if (const auto *cause = m_chain->latchedFailure(); cause && !m_protectedFailure) {
+                    m_protectedFailure = *cause;
+                    // Stop only the producer. The selected route still owns
+                    // the execution cursor and all outstanding associations.
+                    m_observedCancellation = true;
+                    m_cancelled.store(true, std::memory_order_release);
+                    m_forward.notifyAll();
+                    m_feedback.notifyAll();
+                }
                 if (m_chain->error()) {
                     fail(*m_chain->error());
                 }
                 if (m_chain->finished()) {
+                    m_failedPosition = m_chain->failedPosition();
+                    if (m_failedPosition && !m_error) {
+                        m_error = m_protectedFailure;
+                    }
                     m_chain.reset();
                 }
             }
@@ -523,7 +568,10 @@ namespace ngc {
 
         bool windowEnabled() const { return m_windows != nullptr; }
         bool windowOutstanding() const { return m_entering || m_chain != nullptr; }
-        bool supplyHeld() const { return m_chain && m_chain->supplyHeld(); }
+        bool supplyHeld() const { return m_chain && !m_chain->protecting() && m_chain->supplyHeld(); }
+        bool failureAlreadyReported() const { return m_reportedCause && m_reportedCause == m_protectedFailure; }
+        const auto &protectedFailure() const { return m_protectedFailure; }
+        const auto &failedPosition() const { return m_failedPosition; }
 
         PreparedDriverState state() const {
             if (m_error) {

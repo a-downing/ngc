@@ -184,6 +184,8 @@ namespace ngc {
             ~WindowRuntime() override;
 
             WindowOwnership ownership() const noexcept override { return owner.load(std::memory_order_acquire); }
+            std::uint64_t requestFailure(WindowFailureTarget target) noexcept override;
+            bool pollFailure(WindowFailureReply &reply) noexcept override;
             bool requestWindows(EpochId epoch) noexcept override;
             bool requestLegacy(EpochId epoch, std::uint64_t completedSupply) noexcept override;
             std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) override;
@@ -197,6 +199,14 @@ namespace ngc {
             bool tryTakeWindowEvent(WindowEvent &event) noexcept override { return events.tryPop(event); }
             bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept override { return snapshots.consumeLatest(snapshot); }
 
+            // Publisher owns the request counter and credit. The consumer
+            // can always report Latched and one terminal disposition.
+            std::uint64_t lastRequest = 0;
+            bool outstandingFailure = false;
+            SpscChannel<WindowFailureRequest, 1> requests;
+            SpscChannel<WindowFailureReply, 2> replies;
+            std::optional<WindowFailureRequest> failure;
+            EpochId failedEpoch = 0;
             Pool pool;
             std::atomic<WindowOwnership> owner{WindowOwnership::Legacy};
             EpochId requestedEpoch = 0;
@@ -224,6 +234,9 @@ namespace ngc {
 
         bool hasExecution() const noexcept;
         bool executingPlan() const noexcept;
+        void serviceWindowFailure() noexcept;
+        void reportWindowFailure(WindowFailureStatus status) noexcept;
+        void finishWindowFailure() noexcept;
         void serviceWindows() noexcept;
         Pool::Boundary stationaryWindowBoundary() const noexcept;
         void enterWindow(Pool::Boundary boundary) noexcept;

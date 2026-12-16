@@ -3,7 +3,28 @@
 #include "machine/PlanningWindowPool.h"
 
 namespace ngc {
-    enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld };
+    enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld, FailedRest };
+
+    enum class WindowFailureScope { Initial, Moving, Restart, Epoch };
+    struct WindowFailureTarget {
+        EpochId epoch;
+        WindowFailureScope scope;
+        std::uint64_t predecessor = 0;
+    };
+    struct WindowFailureRequest {
+        WindowFailureTarget target;
+        std::uint64_t request;
+    };
+    enum class WindowFailureStatus { Stale, Latched, AtRest, Interrupted };
+    struct WindowFailureReply {
+        EpochId epoch;
+        std::uint64_t request;
+        WindowFailureStatus status;
+        std::uint64_t window;
+        BranchSequence branch;
+        MotionState commanded;
+    };
+
     enum class WindowChoice { Internal, Successor, Alternative, Complete, FaultTail };
     struct WindowDecision {
         BranchSequence branch;
@@ -36,6 +57,9 @@ namespace ngc {
 
         virtual ~PlanningWindowBackend() = default;
         virtual WindowOwnership ownership() const noexcept = 0;
+        // One outstanding request. Zero means the request was not submitted.
+        virtual std::uint64_t requestFailure(WindowFailureTarget target) noexcept = 0;
+        virtual bool pollFailure(WindowFailureReply &reply) noexcept = 0;
         virtual bool requestWindows(EpochId epoch) noexcept = 0;
         // Only confirmed exhaustion of the selected prepared chain may
         // release a live supply boundary. Zero requests ordinary handoff.

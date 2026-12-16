@@ -508,6 +508,17 @@ namespace ngc {
             m_geometryThread.join();
         }
 
+        // Interpreter status and canonical pose are producer-owned until join.
+        if (const auto &cause = m_driver.protectedFailure()) {
+            auto &messages = m_interpreter.statusMessages();
+            if (messages.empty() || messages.back().kind != InterpreterStatusKind::Error || messages.back().text != *cause) {
+                messages.push_back({InterpreterStatusKind::Error, *cause});
+            }
+            if (const auto position = m_programExecution.stoppedPosition()) {
+                m_interpreter.machine().synchronizePosition(*position);
+            }
+        }
+
         ExecutionEpochFinish result;
         if (m_geometryProducer) {
             result.diagnostics = m_geometryProducer->diagnostics();

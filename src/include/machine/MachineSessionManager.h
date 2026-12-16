@@ -2048,7 +2048,7 @@ private:
                         : ngc::ExecutionEpochOutcome::Failed;
                     const auto persistenceError = joinGeometry(epochOutcome);
                     if (operation.state == ngc::ProgramOperationState::Error
-                        && operation.error) {
+                        && operation.error && operation.error != m_machineSession.driver().protectedFailure()) {
                         m_machineSession.interpreter().reportError(*operation.error);
                     }
                     m_machineSession.interpreter().stop();

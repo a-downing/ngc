@@ -49,8 +49,27 @@ namespace ngc {
         return !m_windowStorage || m_windowStorage->ownership() == WindowOwnership::Legacy;
     }
 
+    std::uint64_t ProductionExecutorCore::WindowRuntime::requestFailure(WindowFailureTarget target) noexcept {
+        if (ownership() != WindowOwnership::Windows || target.epoch != ownedEpoch || outstandingFailure
+                || lastRequest == UINT64_MAX || !requests.tryPush({target, lastRequest + 1})) {
+            return 0;
+        }
+        outstandingFailure = true;
+
+        return ++lastRequest;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::pollFailure(WindowFailureReply &reply) noexcept {
+        if (!replies.tryPop(reply)) {
+            return false;
+        }
+        outstandingFailure = reply.status == WindowFailureStatus::Latched;
+
+        return true;
+    }
+
     bool ProductionExecutorCore::WindowRuntime::requestWindows(const EpochId epoch) noexcept {
-        if (!epoch || ownership() != WindowOwnership::Legacy) {
+        if (!epoch || ownership() != WindowOwnership::Legacy || epoch == failedEpoch) {
             return false;
         }
         requestedEpoch = epoch;
@@ -60,7 +79,7 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::WindowRuntime::requestLegacy(const EpochId epoch, const std::uint64_t completed) noexcept {
-        if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || pool.hasTickets() || !events.empty()) {
+        if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || outstandingFailure || pool.hasTickets() || !events.empty()) {
             return false;
         }
         completedSupply = completed;
@@ -91,7 +110,7 @@ namespace ngc {
                 && !hasExecution() && !m_queuedExecutionItems.load(std::memory_order_acquire)
                 && !m_queuedControls.load(std::memory_order_acquire) && !m_events.occupied()
                 && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation()
-                && m_snapshot.epoch == w.requestedEpoch;
+                && m_snapshot.epoch == w.requestedEpoch && w.requestedEpoch != w.failedEpoch;
             if (allowed) {
                 // A completed legacy StopAllowed tail leaves this cursor
                 // selected until the next ordinary activation.
@@ -108,7 +127,7 @@ namespace ngc {
                 && m_snapshot.state == BackendState::Held && demandAllowsActivation() && m_snapshot.demandAccepted;
             const bool allowed = (stationary() || m_snapshot.state == BackendState::Faulted)
                 && !hasExecution() && !w.pool.ready()
-                && (exhausted || (!w.completedSupply && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal)));
+                && (exhausted || (!w.completedSupply && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal || w.phase == WindowPhase::FailedRest)));
             if (allowed) {
                 discardWindows();
                 m_windows = nullptr;
@@ -149,8 +168,71 @@ namespace ngc {
         return {m_demand, Pool::Entry::Initial, 0, m_snapshot.lastBranch, m_snapshot.commanded};
     }
 
+    void ProductionExecutorCore::reportWindowFailure(WindowFailureStatus status) noexcept {
+        auto &w = *m_windows;
+        if (!w.replies.tryPush({w.failure->target.epoch, w.failure->request, status, w.id, m_snapshot.lastBranch, m_snapshot.commanded})) {
+            std::terminate();
+        }
+        if (status != WindowFailureStatus::Latched) {
+            w.failure.reset();
+        }
+    }
+
+    void ProductionExecutorCore::finishWindowFailure() noexcept {
+        auto &w = *m_windows;
+        w.supply.reset();
+        w.phase = WindowPhase::FailedRest;
+        m_outputState = {};
+        reportWindowFailure(WindowFailureStatus::AtRest);
+    }
+
+    void ProductionExecutorCore::serviceWindowFailure() noexcept {
+        auto &w = *m_windows;
+        WindowFailureRequest request;
+        if (!w.requests.tryPop(request)) {
+            return;
+        }
+        w.failure = request;
+        const auto &target = request.target;
+        if (m_snapshot.state == BackendState::Faulted || m_snapshot.state == BackendState::Disabled
+                || m_planStop || m_stopTailFaultCode || m_demand.mode == ExecutorDemandMode::Stop
+                || m_demand.mode == ExecutorDemandMode::Disabled) {
+            reportWindowFailure(WindowFailureStatus::Interrupted);
+            return;
+        }
+
+        const bool current = target.scope == WindowFailureScope::Epoch
+            || (target.scope == WindowFailureScope::Initial && !target.predecessor && w.phase == WindowPhase::None)
+            || (target.predecessor == w.id && target.predecessor && (
+                (target.scope == WindowFailureScope::Moving && w.phase == WindowPhase::Normal && !w.active->terminal())
+                || (target.scope == WindowFailureScope::Restart && (w.phase == WindowPhase::Alternative || w.phase == WindowPhase::SupplyHeld))));
+        if (!current || target.epoch != m_snapshot.epoch || w.failedEpoch == target.epoch) {
+            reportWindowFailure(WindowFailureStatus::Stale);
+            return;
+        }
+
+        w.failedEpoch = target.epoch;
+        reportWindowFailure(WindowFailureStatus::Latched);
+        if (!w.active) {
+            if (!stationary() || m_snapshot.state != BackendState::Held) {
+                fault(PLAN_START_DISCONTINUITY_FAULT);
+                return;
+            }
+            finishWindowFailure();
+        }
+    }
+
     void ProductionExecutorCore::serviceWindows() noexcept {
         auto &w = *m_windows;
+        serviceWindowFailure();
+        if (w.failedEpoch && w.failedEpoch == w.ownedEpoch) {
+            if (const auto ready = w.pool.ready()) {
+                w.pool.revoke(*ready);
+            }
+            // A submitted or deferred descriptor still needs its final reply.
+            w.pool.admit({});
+            return;
+        }
         const bool running = (!m_sharedWindows || w.ownedEpoch == m_snapshot.epoch)
             && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation() && m_snapshot.state != BackendState::Faulted;
         const bool moving = w.phase == WindowPhase::Normal && !w.active->terminal()
@@ -262,6 +344,9 @@ namespace ngc {
 
     void ProductionExecutorCore::discardWindows() noexcept {
         auto &w = *m_windows;
+        if (w.failure) {
+            reportWindowFailure(WindowFailureStatus::Interrupted);
+        }
         if (w.active) {
             returnWindow();
         }
@@ -289,7 +374,7 @@ namespace ngc {
         const auto next = w.index + 1;
         const bool rest = next == d.normal.chunks + d.alternative.chunks;
         const bool fork = !rest && next == d.normal.chunks;
-        const auto *successor = fork ? w.pool.readyDescriptor() : nullptr;
+        const auto *successor = fork && !w.failure ? w.pool.readyDescriptor() : nullptr;
         auto choice = WindowChoice::Internal;
         if (rest) {
             choice = WindowChoice::Complete;
@@ -346,6 +431,9 @@ namespace ngc {
             }
             emitWindow({epoch, w.id, WindowRest{m_snapshot.commanded, supply}});
             returnWindow();
+            if (w.failure) {
+                finishWindowFailure();
+            }
         } else if (successor) {
             const Pool::Boundary boundary{w.run, Pool::Entry::Moving, w.id, chunk.branch, d.normalExit};
             returnWindow();

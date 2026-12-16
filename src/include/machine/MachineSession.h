@@ -9,6 +9,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <print>
 #include <ranges>
 #include <string>
 #include <thread>
@@ -302,6 +303,7 @@ namespace ngc {
                 return result;
             }
 
+            const bool alreadyReported = m_driver.protectedFailure().has_value();
             m_driver.serviceBackend([&](const ExecutionEvent &event) {
                 m_programExecution.observeBackendEvent(event);
                 result.effects.backendEvents.push_back(event);
@@ -318,6 +320,13 @@ namespace ngc {
             }, [&](const SelectedExecutionEffect &effect) {
                 withPresentationLock([&] { m_presentationTracker.observeSelected(effect); });
             }, terminating || m_programExecution.stopRequested());
+            if (!alreadyReported && m_driver.protectedFailure()) {
+                const auto &cause = *m_driver.protectedFailure();
+                if (!m_driver.failureAlreadyReported()) {
+                    std::println(stderr, "ERROR: {}", cause);
+                }
+                result.effects.statusMessages.push_back({InterpreterStatusKind::Error, cause});
+            }
             withPresentationLock([&] {
                 (void)applyProgramPresentationUpdate();
             });

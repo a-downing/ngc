@@ -532,7 +532,7 @@ namespace ngc {
                         }
                     } else if(const auto *error = std::get_if<InterpreterError>(&event)) {
                         m_diagnostics.lastFailure = error->message;
-                        publish(PreparedFailure{m_epoch, m_sequence++, error->message});
+                        publish(PreparedFailure{m_epoch, m_sequence++, error->message, true});
                         return false;
                     } else if(std::holds_alternative<InterpreterCompleted>(event)) {
                         if(!flushContinuous()) return false;

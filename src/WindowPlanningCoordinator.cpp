@@ -205,6 +205,7 @@ namespace ngc {
             return Outcome::Waiting;
         }
         m_dirty = false;
+        m_solveTarget = entryTarget();
         load();
         if (m_streamFailure) {
             clearWorkingGeometry();
@@ -262,15 +263,24 @@ namespace ngc {
         return Outcome::Pending;
     }
 
-    std::expected<WindowPlanningCoordinator::Outcome, std::string> WindowPlanningCoordinator::finish() {
+    WindowFailureTarget WindowPlanningCoordinator::entryTarget() const {
+        if (!m_active) {
+            return {m_epoch, WindowFailureScope::Initial};
+        }
+
+        return {m_epoch, m_alternative ? WindowFailureScope::Restart : WindowFailureScope::Moving, m_active->plan->window->id};
+    }
+
+    std::expected<WindowPlanningCoordinator::Outcome, WindowPlanningCoordinator::Failure> WindowPlanningCoordinator::finish() {
         if (m_closed) {
             return Outcome::Closed;
         }
         if (!std::exchange(m_solving, false)) {
-            return std::unexpected("no pending planning result");
+            // No entry owns a protocol error. Keep it off the protected path.
+            return std::unexpected(Failure{{}, "no pending planning result"});
         }
         if (m_streamFailure) {
-            return std::unexpected(*m_streamFailure);
+            return std::unexpected(Failure{{m_epoch, WindowFailureScope::Epoch}, *m_streamFailure});
         }
         if (std::exchange(m_obsolete, false)) {
             m_failure.reset();
@@ -278,7 +288,7 @@ namespace ngc {
         }
         if (m_failure) {
             m_next.reset();
-            return std::unexpected(*m_failure);
+            return std::unexpected(Failure{m_solveTarget, *m_failure});
         }
 
         return m_next ? Outcome::Candidate : Outcome::Waiting;
@@ -366,6 +376,8 @@ namespace ngc {
     void WindowPlanningCoordinator::selectAlternative() {
         m_alternative = true;
         m_obsolete = m_solving;
+        // Selection can arrive even after finish returned a moving error.
+        m_failure.reset();
         m_next.reset();
         m_active->moving.reset();
         m_planner.m_failedPrefixes.clear();

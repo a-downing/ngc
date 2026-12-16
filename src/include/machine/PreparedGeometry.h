@@ -360,6 +360,7 @@ namespace ngc {
         GeometryEpoch epoch = 0;
         GeometrySequence sequence = 0;
         std::string error;
+        bool reportedByInterpreter = false;
     };
 
     using PreparedStreamMessage = std::variant<PreparedGeometrySlice,
