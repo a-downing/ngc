@@ -9,6 +9,7 @@
 
 #include "ExecutionItemOperations.h"
 #include "machine/TrajectoryPlanner.h"
+#include "machine/WindowTransport.h"
 
 namespace ngc {
     using Pool = PlanningWindowPool;
@@ -138,8 +139,8 @@ namespace ngc {
             ExecutionMarkerId marker;
         };
 
-        Pool::Status verify(Pool::Descriptor &d, const PlanChunk *chunks, const PlannedExecution &plan,
-                const TrajectoryPlanner &planner, const double tick, PublishedIds &ids) {
+        Pool::Status verifyExecutable(Pool::Descriptor &d, const PlanChunk *chunks,
+                const PacketVerificationPolicy &policy, const double tick, PublishedIds &ids) {
             using Status = Pool::Status;
             const auto lower = ids;
             auto previous = d.entry;
@@ -150,10 +151,10 @@ namespace ngc {
             const auto count = d.normal.chunks + d.alternative.chunks;
             for (unsigned i = 0; i < count; ++i) {
                 const auto &chunk = chunks[i];
-                if (!execution_item::valid(chunk) || chunk.epoch != d.id.epoch || chunk.id != chunk.branch
+                if (chunk.events.size || !execution_item::valid(chunk) || chunk.epoch != d.id.epoch || chunk.id != chunk.branch
                         || chunk.predecessorBranch != branch || chunk.id <= branch || chunk.id <= ids.chunk
                         || (chunk.stopTailPolicy == StopTailPolicy::StopAllowed) != (i + 1 == count)
-                        || !planner.verifiedContinuousPacket(chunk)) {
+                        || !TrajectoryPlanner::verifiedContinuousPacket(chunk, policy)) {
                     return Status::Invalid;
                 }
                 ids.chunk = chunk.id;
@@ -163,6 +164,9 @@ namespace ngc {
                 }
                 auto &range = i < d.normal.chunks ? d.normal : d.alternative;
                 range.markers += chunk.markers.size;
+                if (d.normal.markers + d.alternative.markers > Pool::MARKERS) {
+                    return Status::MarkerCapacity;
+                }
                 for (const auto &marker : chunk.markers) {
                     if (marker.id <= lower.marker || !markers.insert(marker.id).second) {
                         return Status::Invalid;
@@ -206,18 +210,18 @@ namespace ngc {
                 }
             }
             d.prefix = path.incoming();
-            if (!stationary(previous) || !stationary(d.rest) || !continuous(previous, d.rest)
-                    || !associationsMatch(chunks, d.normal.chunks, plan.inputs, plan.activations)) {
+            if (!stationary(previous) || !stationary(d.rest) || !continuous(previous, d.rest)) {
                 return Status::Invalid;
-            }
-            if (const auto &stop = plan.window->alternative) {
-                if (!associationsMatch(chunks + d.normal.chunks, d.alternative.chunks,
-                        stop->geometry.commands, stop->activations)) {
-                    return Status::Invalid;
-                }
             }
 
             return Status::Ok;
+        }
+
+        bool verifyAssociations(const Pool::Descriptor &d, const PlanChunk *chunks, const PlannedExecution &plan) {
+            const auto &stop = plan.window->alternative;
+
+            return associationsMatch(chunks, d.normal.chunks, plan.inputs, plan.activations)
+                && (!stop || associationsMatch(chunks + d.normal.chunks, d.alternative.chunks, stop->geometry.commands, stop->activations));
         }
     }
 
@@ -273,6 +277,69 @@ namespace ngc {
         return sizeof(Slot);
     }
 
+    struct Pool::Peer {
+        window_transport::Returns &returns;
+        window_transport::Transfer transfer;
+        const PacketVerificationPolicy policy;
+
+        Peer(window_transport::Returns &cells, std::uint64_t session, const TrajectoryLimits &limits, double tick)
+            : returns(cells), transfer(session), policy{limits, tick} { }
+    };
+
+    Pool::~PlanningWindowPool() = default;
+
+    Pool::Status Pool::bindPeer(window_transport::Returns &returns, const TrajectoryLimits &limits) {
+        if (m_closed) {
+            return Status::Closed;
+        }
+        if (m_peer || std::ranges::any_of(m_issued, [](auto generation) { return generation != 0; })) {
+            return Status::Busy;
+        }
+        if (!m_session || !std::isfinite(m_tick) || m_tick <= 0 || m_tick > 1) {
+            return Status::Invalid;
+        }
+        m_peer = std::make_unique<Peer>(returns, m_session, limits, m_tick);
+
+        return Status::Ok;
+    }
+
+    std::expected<Pool::Handle, Pool::Failure> Pool::reservePeer(const window_transport::Reserve &request) {
+        if (!m_peer) {
+            return std::unexpected(Failure{Status::Invalid});
+        }
+
+        return reserveSlot(request, {});
+    }
+
+    Pool::Status Pool::stagePeer(const window_transport::Upload &upload) {
+        if (!m_peer || !m_writer) {
+            return Status::Stale;
+        }
+        const auto status = m_peer->transfer.write(upload.handle, upload.index);
+        if (status == Status::Ok) {
+            m_slots[upload.handle.slot].chunks[upload.index] = upload.chunk;
+        }
+
+        return status;
+    }
+
+    Pool::Status Pool::finishPeer(const window_transport::Finish &request, std::uint64_t consumed) {
+        if (!m_peer || !m_writer) {
+            return Status::Stale;
+        }
+        auto &transfer = m_peer->transfer;
+        if (const auto status = transfer.checkFinish(request, consumed); status != Status::Ok) {
+            return status;
+        }
+        if (request.cancel) {
+            discardWriter();
+        } else if (const auto status = publish(request.handle, m_peer->policy); status != Status::Ok) {
+            return status;
+        }
+
+        return transfer.finish(request, consumed);
+    }
+
     Pool::PlanningWindowPool(const std::uint64_t session, const double maximumReferenceSecondsPerTick)
         : m_session(session), m_tick(maximumReferenceSecondsPerTick), m_slots(std::make_unique<Slot[]>(SLOTS)) {
     }
@@ -281,23 +348,15 @@ namespace ngc {
         if (m_closed) {
             return std::unexpected(Failure{Status::Closed});
         }
-        if (!m_session || !std::isfinite(m_tick) || m_tick <= 0 || !plan || !plan->window || plan->items.empty()) {
+        if (m_peer || !plan || !plan->window || plan->items.empty()) {
             return std::unexpected(Failure{Status::Invalid});
         }
         const auto &window = *plan->window;
         const auto &stop = window.alternative;
-        if (!id.epoch || !id.window || window.epoch != id.epoch || window.id != id.window
-                || (stop && stop->chunks.empty()) || id.predecessor >= id.window
-                || (id.entry == Entry::Moving && (!id.predecessor || window.predecessor != id.predecessor))
-                || (id.entry != Entry::Moving && window.predecessor)
-                || (id.entry == Entry::Initial && id.predecessor)
-                || (id.entry == Entry::Restart && !id.predecessor)
-                || (id.entry == Entry::Restart) != (id.run != 0)
-                || (id.entry != Entry::Initial && id.entry != Entry::Moving && id.entry != Entry::Restart)) {
+        if (window.epoch != id.epoch || window.id != id.window || (stop && stop->chunks.empty())
+                || (id.entry == Entry::Moving && window.predecessor != id.predecessor)
+                || (id.entry != Entry::Moving && window.predecessor)) {
             return std::unexpected(Failure{Status::Invalid});
-        }
-        if (id.epoch < m_epoch || (id.epoch == m_epoch && id.window <= m_lastWindow)) {
-            return std::unexpected(Failure{Status::Stale});
         }
         const auto count = plan->items.size() + (stop ? stop->chunks.size() : 0);
         if (count > CHUNKS) {
@@ -319,12 +378,40 @@ namespace ngc {
         if (markers > MARKERS) {
             return std::unexpected(Failure{Status::MarkerCapacity, markers, MARKERS});
         }
+        const window_transport::Reserve request{
+            id, static_cast<unsigned>(plan->items.size()), static_cast<unsigned>(count - plan->items.size()),
+            window.entry, window.normalExit, stop ? stop->rest : window.normalExit,
+            std::get<PlanChunk>(plan->items.front()).predecessorBranch};
+
+        return reserveSlot(request, std::move(plan));
+    }
+
+    std::expected<Pool::Handle, Pool::Failure> Pool::reserveSlot(const window_transport::Reserve &request,
+            std::shared_ptr<const PlannedExecution> plan) {
+        if (m_closed) {
+            return std::unexpected(Failure{Status::Closed});
+        }
+        const auto &id = request.id;
+        if (!m_session || !std::isfinite(m_tick) || m_tick <= 0 || !request.normal
+                || !id.epoch || !id.window || id.predecessor >= id.window
+                || (id.entry == Entry::Initial) != (id.predecessor == 0)
+                || (id.entry == Entry::Restart) != (id.run != 0)
+                || (id.entry != Entry::Initial && id.entry != Entry::Moving && id.entry != Entry::Restart)) {
+            return std::unexpected(Failure{Status::Invalid});
+        }
+        if (id.epoch < m_epoch || (id.epoch == m_epoch && id.window <= m_lastWindow)) {
+            return std::unexpected(Failure{Status::Stale});
+        }
+        if (request.normal > CHUNKS || request.alternative > CHUNKS - request.normal) {
+            const auto count = std::size_t{request.normal} + request.alternative;
+            return std::unexpected(Failure{Status::ChunkCapacity, count, CHUNKS});
+        }
         if (m_pending && !returned(*m_pending)
                 && m_slots[m_pending->slot].activated.load(std::memory_order_acquire) != m_pending->generation) {
             return std::unexpected(Failure{Status::Busy});
         }
         m_pending.reset();
-        const auto ticket = std::ranges::find_if(m_tickets, [](const Ticket &t) { return !t.plan; });
+        const auto ticket = std::ranges::find_if(m_tickets, [](const Ticket &t) { return !t.occupied(); });
         if (m_writer || ticket == m_tickets.end()) {
             return std::unexpected(Failure{Status::Busy});
         }
@@ -334,14 +421,22 @@ namespace ngc {
                     || m_issued[i] == std::numeric_limits<std::uint64_t>::max()) {
                 continue;
             }
-            const Handle handle{m_session, i, ++m_issued[i]};
+            const Handle handle{m_session, i, m_issued[i] + 1};
+            if (m_peer) {
+                const auto status = m_peer->transfer.begin(m_peer->returns, handle, request.normal, request.alternative);
+                if (status == Status::Busy) {
+                    continue;
+                }
+                if (status != Status::Ok) {
+                    return std::unexpected(Failure{status});
+                }
+            }
+            m_issued[i] = handle.generation;
             slot.descriptor = {
                 .handle = handle, .id = id,
-                .normal = {static_cast<unsigned>(plan->items.size())},
-                .alternative = {static_cast<unsigned>(count - plan->items.size())},
-                .entry = window.entry, .normalExit = window.normalExit,
-                .rest = stop ? stop->rest : window.normalExit,
-                .predecessor = std::get<PlanChunk>(plan->items.front()).predecessorBranch,
+                .normal = {request.normal}, .alternative = {request.alternative},
+                .entry = request.entry, .normalExit = request.normalExit,
+                .rest = request.rest, .predecessor = request.predecessor,
                 .normalBranch = 0, .prefix = {}, .normalSuffix = {},
             };
             *ticket = {handle, std::move(plan)};
@@ -359,7 +454,7 @@ namespace ngc {
     }
 
     Pool::Status Pool::stage(const Handle handle, const unsigned index) {
-        if (!m_writer || m_writer->handle != handle) {
+        if (m_peer || !m_writer || m_writer->handle != handle) {
             return Status::Stale;
         }
         auto &slot = m_slots[handle.slot];
@@ -379,20 +474,31 @@ namespace ngc {
     }
 
     Pool::Status Pool::commit(const Handle handle, const TrajectoryPlanner &planner) {
-        if (!m_writer || m_writer->handle != handle) {
+        if (m_peer || !m_writer || m_writer->handle != handle) {
             return Status::Stale;
         }
-        auto &slot = m_slots[handle.slot];
-        auto d = slot.descriptor;
+        const auto &d = m_slots[handle.slot].descriptor;
         if (m_written.count() != d.normal.chunks + d.alternative.chunks) {
             return Status::Incomplete;
         }
+
+        return publish(handle, planner.packetVerificationPolicy());
+    }
+
+    Pool::Status Pool::publish(const Handle handle, const PacketVerificationPolicy &policy) {
+        auto &slot = m_slots[handle.slot];
+        auto d = slot.descriptor;
         PublishedIds ids = d.id.epoch == m_epoch ? PublishedIds{m_lastChunk, m_lastSpan, m_lastMarker} : PublishedIds{};
-        if (auto status = verify(d, slot.chunks.data(), *m_writer->plan, planner, m_tick, ids); status != Status::Ok) {
+        if (auto status = verifyExecutable(d, slot.chunks.data(), policy, m_tick, ids); status != Status::Ok) {
             return status;
         }
+        if (m_writer->plan && !verifyAssociations(d, slot.chunks.data(), *m_writer->plan)) {
+            return Status::Invalid;
+        }
+        const auto reservation = slot.descriptor;
         slot.descriptor = d;
         if (!m_ingress.tryPush(handle)) {
+            slot.descriptor = reservation;
             return Status::Busy;
         }
         m_lastChunk = ids.chunk;
@@ -407,23 +513,28 @@ namespace ngc {
     }
 
     Pool::Status Pool::cancel(const Handle handle) noexcept {
-        if (!m_writer || m_writer->handle != handle) {
+        if (m_peer || !m_writer || m_writer->handle != handle) {
             return Status::Stale;
         }
-        *m_writer = {};
-        m_writer = nullptr;
-        m_slots[handle.slot].returned.store(handle.generation, std::memory_order_release);
+        discardWriter();
 
         return Status::Ok;
     }
 
+    void Pool::discardWriter() noexcept {
+        const auto handle = m_writer->handle;
+        *m_writer = {};
+        m_writer = nullptr;
+        m_slots[handle.slot].returned.store(handle.generation, std::memory_order_release);
+    }
+
     bool Pool::hasTickets() const noexcept {
-        return std::ranges::any_of(m_tickets, [](const Ticket &ticket) { return ticket.plan != nullptr; });
+        return std::ranges::any_of(m_tickets, [](const Ticket &ticket) { return ticket.occupied(); });
     }
 
     void Pool::closeWriter() noexcept {
         if (m_writer) {
-            cancel(m_writer->handle);
+            discardWriter();
         }
         m_closed.store(true, std::memory_order_release);
     }
@@ -434,6 +545,14 @@ namespace ngc {
     }
 
     bool Pool::poll(Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept {
+        return !m_peer && popDisposition(result, &associations);
+    }
+
+    bool Pool::pollPeer(Disposition &result) noexcept {
+        return m_peer && popDisposition(result, nullptr);
+    }
+
+    bool Pool::popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations) noexcept {
         if (!m_replies.tryPop(result)) {
             return false;
         }
@@ -441,7 +560,9 @@ namespace ngc {
         if (ticket == m_tickets.end()) {
             std::terminate();
         }
-        associations = ticket->plan;
+        if (associations) {
+            *associations = ticket->plan;
+        }
         if (result.status != Status::Ok && result.status != Status::Activated) {
             *ticket = {};
         }

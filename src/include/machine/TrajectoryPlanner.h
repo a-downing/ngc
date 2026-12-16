@@ -238,6 +238,11 @@ namespace ngc {
         TimeLawDiagnostics rollingSuffixProbeTimeLaw;
     };
 
+    struct PacketVerificationPolicy {
+        TrajectoryLimits limits;
+        double servoPeriod;
+    };
+
     // NRT-only compatible command horizon. RT capacity is imposed later while
     // the verified polynomial stream is packetized into PlanChunk values; it is
     // deliberately not expressed as an arbitrary G-code command count.
@@ -715,7 +720,7 @@ namespace ngc {
                 limit * trajectory_detail::DYNAMIC_LIMIT_RATIO);
         }
 
-        std::expected<void, std::string> verifyStopBranch(const PlanChunk &chunk) const {
+        static std::expected<void, std::string> verifyStopBranch(const PlanChunk &chunk, const TrajectoryLimits &limits) {
             if(chunk.normalMotion.size == 0) return std::unexpected("planned chunk has no normal motion");
             if(chunk.stopTail.size == 0) return std::unexpected("planned chunk has no bounded stop branch");
             const auto discontinuity = [](const position_t &a, const position_t &b) {
@@ -733,7 +738,6 @@ namespace ngc {
                     (normalEnd.velocity-chunk.branchState.velocity).length(),
                     (normalEnd.acceleration-chunk.branchState.acceleration).length()));
             auto previous = chunk.branchState;
-            const auto &limits = m_compiler.limits();
             for(const auto &span : chunk.stopTail) {
                 if (span.degree != ExecutionPolynomialDegree::Cubic) {
                     return std::unexpected(
@@ -776,7 +780,7 @@ namespace ngc {
             return {};
         }
 
-        std::expected<void,std::string> verifyContinuousNormalMotion(const PlanChunk &chunk) const {
+        static std::expected<void, std::string> verifyContinuousNormalMotion(const PlanChunk &chunk, const TrajectoryLimits &limits, double servoPeriod) {
             if(chunk.normalMotion.size==0)
                 return std::unexpected("continuous plan has no normal motion");
             std::optional<std::tuple<std::uint32_t, double,
@@ -796,7 +800,6 @@ namespace ngc {
                 }
                 previousMarker = key;
             }
-            const auto &limits=m_compiler.limits();
             std::optional<MotionState> previous;
             SpanId previousSpan=0;
             std::size_t spanIndex=0;
@@ -849,22 +852,19 @@ namespace ngc {
                 const auto accelerationExcursionRatio =
                     trajectory_detail::accelerationExcursionRatio(
                         span,
-                        m_compiler.continuousPlanningEffort()
-                            .quinticServoPeriod,
+                        servoPeriod,
                         limits);
                 if (!trajectory_detail::servoAwareJerkAccepted(
                         span.duration, maximumJerkRatio,
                         accelerationExcursionRatio,
-                        m_compiler.continuousPlanningEffort()
-                            .quinticServoPeriod)) {
+                        servoPeriod)) {
                     return std::unexpected(std::format(
                         "continuous plan span {} exceeds the configured jerk policy: "
                         "duration={} maximum_jerk_ratio={} "
                         "acceleration_excursion_ratio={} servo_period={}",
                         span.id, span.duration, maximumJerkRatio,
                         accelerationExcursionRatio,
-                        m_compiler.continuousPlanningEffort()
-                            .quinticServoPeriod));
+                        servoPeriod));
                 }
                 previous = executionSpanEnd(span);
                 previousSpan=span.id;
@@ -888,8 +888,9 @@ namespace ngc {
                     return std::unexpected(std::format(
                         "continuous chunk {} predecessor branch {} does not match expected {}",
                         chunkIndex,chunk.predecessorBranch,predecessor));
-                if(auto verified=verifyContinuousNormalMotion(chunk);!verified)
-                    return std::unexpected(std::format("chunk {}: {}",chunkIndex,verified.error()));
+                if (auto verified = verifyContinuousNormalMotion(chunk, limits(), m_compiler.continuousPlanningEffort().quinticServoPeriod); !verified) {
+                    return std::unexpected(std::format("chunk {}: {}", chunkIndex, verified.error()));
+                }
                 const auto start = executionSpanStart(chunk.normalMotion[0]);
                 if(previous) {
                     const auto positionJump=(previous->position-start.position).length();
@@ -928,7 +929,7 @@ namespace ngc {
                 return std::unexpected("discontinuous emitted route entry");
             }
             for (const auto &chunk : plan.chunks) {
-                if (auto result = verifyStopBranch(chunk); !result) {
+                if (auto result = verifyStopBranch(chunk, limits()); !result) {
                     return std::unexpected(std::format("chunk {} stop branch: {}", chunk.id, result.error()));
                 }
             }
@@ -1040,12 +1041,20 @@ namespace ngc {
         }
 
     public:
-        // The upload boundary rechecks the staged bytes under the same
-        // limits and sub-servo policy as the originating planner.
-        bool verifiedContinuousPacket(const PlanChunk &chunk) const {
+        PacketVerificationPolicy packetVerificationPolicy() const {
+            return {limits(), m_compiler.continuousPlanningEffort().quinticServoPeriod};
+        }
+
+        // Packet verification depends only on the local dynamic limits,
+        // position limits and sub-servo jerk policy.
+        static bool verifiedContinuousPacket(const PlanChunk &chunk, const PacketVerificationPolicy &policy) {
             return chunk.normalMotion.validSize() && chunk.stopTail.validSize() && chunk.markers.validSize()
-                && chunk.events.size == 0 && verifyContinuousNormalMotion(chunk) && verifyStopBranch(chunk)
-                && trajectory_detail::withinPositionLimits(chunk, limits().axisPosition);
+                && chunk.events.size == 0 && verifyContinuousNormalMotion(chunk, policy.limits, policy.servoPeriod)
+                && verifyStopBranch(chunk, policy.limits) && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
+        }
+
+        bool verifiedContinuousPacket(const PlanChunk &chunk) const {
+            return verifiedContinuousPacket(chunk, packetVerificationPolicy());
         }
 
         // A line cut leaves part of that line in the suffix. Require progress by at least one whole piece.
@@ -1307,9 +1316,9 @@ namespace ngc {
                         input.preparedPiece ? &*input.preparedPiece : nullptr);
                     m_diagnostics.timeLaw+=m_compiler.lastTimeLawDiagnostics();
                     if(!chunk) return std::unexpected(chunk.error());
-                    if(auto verified = verifyStopBranch(*chunk); !verified)
-                        return std::unexpected(std::format("{}; command {}",
-                            verified.error(), input.command.index()));
+                    if (auto verified = verifyStopBranch(*chunk, limits()); !verified) {
+                        return std::unexpected(std::format("{}; command {}", verified.error(), input.command.index()));
+                    }
                     return ExecutionItem { *chunk };
                 }
             }, input.command);

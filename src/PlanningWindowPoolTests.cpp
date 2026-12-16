@@ -1,4 +1,5 @@
 #include "machine/PlanningWindowPool.h"
+#include "machine/WindowTransport.h"
 #include "machine/PreparedTrajectoryExecutionDriver.h"
 #include "machine/PresentationTracker.h"
 #include "machine/MachineSession.h"
@@ -2137,6 +2138,242 @@ namespace {
             && !Pool::Work{1, 0, 0, 33}.fits(), "work limits");
     }
 
+    namespace transport = window_transport;
+
+    transport::Reserve reservation(const Plan &plan) {
+        const auto &window = *plan->window;
+        const auto normal = static_cast<unsigned>(plan->items.size());
+
+        return {identity(plan), normal, size(plan) - normal, window.entry, window.normalExit,
+            window.alternative ? window.alternative->rest : window.normalExit, boundary(plan).branch};
+    }
+
+    struct PeerFixture {
+        transport::Returns returns;
+        Pool pool{17, 0.001};
+        std::unique_ptr<transport::Upload> upload = std::make_unique<transport::Upload>();
+        transport::Sequence consumed = 0;
+
+        explicit PeerFixture(TrajectoryLimits limits = {}) {
+            check(pool.bindPeer(returns, limits) == Status::Ok, "bind peer writer");
+        }
+
+        Status write(Pool::Handle handle, unsigned index, const PlanChunk &chunk) {
+            upload->handle = handle;
+            upload->index = index;
+            upload->chunk = chunk;
+            ++consumed;
+
+            return pool.stagePeer(*upload);
+        }
+
+        Pool::Handle stage(const Plan &plan) {
+            const auto handle = pool.reservePeer(reservation(plan)).value();
+            for (unsigned i = size(plan); i > 0; --i) {
+                const auto index = i - 1;
+                const auto &chunk = index < plan->items.size() ? std::get<PlanChunk>(plan->items[index])
+                    : plan->window->alternative->chunks[index - plan->items.size()];
+                check(write(handle, index, chunk) == Status::Ok, "peer indexed staging");
+            }
+
+            return handle;
+        }
+
+        Status finish(Pool::Handle handle, bool cancel = false) {
+            return pool.finishPeer({handle, consumed, cancel}, consumed);
+        }
+
+        void acknowledge(Pool::Handle handle) {
+            check(pool.returned(handle) && returns.release(17, handle) && returns.acquire(17, handle), "mirror peer return");
+        }
+
+        void reply(Pool::Handle handle, Status status) {
+            Pool::Disposition result;
+            check(pool.pollPeer(result) && result.handle == handle && result.status == status, "peer disposition");
+        }
+    };
+
+    void peerEquivalent(const Fixture &f, const Plan &plan) {
+        PeerFixture peer;
+        Pool local(17, 0.001);
+        const auto h = peer.stage(plan);
+        check(peer.finish(h) == Status::Ok && submit(local, plan, f.planner) == h, "equivalent publication");
+        const auto b = boundary(plan);
+        auto blocked = b;
+        blocked.occupied = Pool::ROUTE_EVENTS;
+        check(peer.pool.admit(blocked) == Status::EventPressure && !peer.pool.returned(h), "peer event backpressure");
+        check(peer.pool.admit(b) == Status::Ok && local.admit(b) == Status::Ok, "equivalent admission");
+        const auto &a = *peer.pool.readyDescriptor();
+        const auto &d = *local.readyDescriptor();
+        const auto range = [](Pool::Range x, Pool::Range y) {
+            return x.chunks == y.chunks && x.markers == y.markers && x.duration == y.duration;
+        };
+        const auto work = [](Pool::Work x, Pool::Work y) {
+            return x.intervals == y.intervals && x.markers == y.markers && x.transitions == y.transitions && x.outputs == y.outputs;
+        };
+        const auto state = [](const MotionState &x, const MotionState &y) {
+            return (x.position - y.position).length() == 0 && (x.velocity - y.velocity).length() == 0
+                && (x.acceleration - y.acceleration).length() == 0;
+        };
+        check(a.handle == d.handle && a.id == d.id && range(a.normal, d.normal) && range(a.alternative, d.alternative)
+            && state(a.entry, d.entry) && state(a.normalExit, d.normalExit) && state(a.rest, d.rest)
+            && a.predecessor == d.predecessor && a.normalBranch == d.normalBranch
+            && work(a.prefix, d.prefix) && work(a.normalSuffix, d.normalSuffix), "identical executable descriptors");
+        check(local.revoke(h) && peer.pool.revoke(h), "revoke both descriptors");
+        peer.acknowledge(h);
+        peer.reply(h, Status::Ok);
+        check(peer.pool.hasTickets(), "peer ticket through final disposition");
+        peer.reply(h, Status::Revoked);
+        check(!peer.pool.hasTickets(), "release peer ticket");
+    }
+
+    void peerOwnership(const Fixture &f) {
+        PeerFixture peer;
+        auto &pool = peer.pool;
+        auto plan = timed(f, 1, 1, 1);
+        const auto request = reservation(plan);
+        const auto b = boundary(plan);
+        const auto first = pool.reservePeer(request).value();
+        const auto &normal = std::get<PlanChunk>(plan->items.front());
+        const auto &stop = plan->window->alternative->chunks.front();
+        check(pool.hasTickets() && pool.reservePeer(request).error().status == Status::Busy, "one peer upload");
+        check(!pool.reserve(plan, request.id) && pool.stage(first, 0) == Status::Stale && pool.cancel(first) == Status::Stale
+            && pool.commit(first, f.planner) == Status::Stale, "peer excludes local writer");
+        check(peer.write(first, 1, stop) == Status::Ok && peer.write(first, 1, normal) == Status::Duplicate
+            && peer.write(first, 2, normal) == Status::Invalid, "indexed write checks");
+        check(peer.finish(first) == Status::Incomplete && !pool.admit(b), "partial upload stays private");
+        check(pool.finishPeer({first, peer.consumed + 1, true}, peer.consumed) == Status::Busy && !pool.returned(first),
+            "cancel waits for pending packet");
+        check(peer.write(first, 0, normal) == Status::Ok && peer.finish(first, true) == Status::Ok
+            && pool.returned(first) && !pool.hasTickets() && !pool.admit(b), "cancel after drain");
+        const auto other = pool.reservePeer(request).value();
+        check(other.slot != first.slot && peer.finish(other, true) == Status::Ok
+            && pool.reservePeer(request).error().status == Status::Busy, "unacknowledged generations block both slots");
+        peer.acknowledge(first);
+        const auto next = pool.reservePeer(request).value();
+        check(next.slot == first.slot && next.generation == first.generation + 1, "reuse acknowledged generation");
+        check(peer.write(first, 0, normal) == Status::Stale && peer.finish(first, true) == Status::Stale
+            && peer.write({18, next.slot, next.generation}, 0, normal) == Status::Stale
+            && peer.write({17, Pool::SLOTS, next.generation}, 0, normal) == Status::Stale, "reject delayed peer accesses");
+        check(peer.write(next, 1, stop) == Status::Ok && peer.finish(next) == Status::Incomplete, "no stale packet credit");
+        check(peer.write(next, 0, normal) == Status::Ok && peer.write(next, 0, stop) == Status::Duplicate, "no overwrite");
+        std::weak_ptr<PlannedExecution> source = plan;
+        plan.reset();
+        peer.upload.reset();
+        check(source.expired() && pool.finishPeer({next, peer.consumed, false}, peer.consumed - 1) == Status::Busy
+            && !pool.admit(b) && peer.finish(next) == Status::Ok && peer.finish(next) == Status::Stale, "resident bytes only");
+        check(pool.admit(b) == Status::Ok && pool.activate(next, b) == Status::Ok && pool.chunk(next, 0)->id == 1
+            && pool.chunk(next, 1)->id == 2 && pool.retire(next, {}), "immutable peer payload");
+        peer.acknowledge(next);
+        peer.acknowledge(other);
+        check(pool.reservePeer(request).error().status == Status::Stale, "no replay");
+        peer.reply(next, Status::Ok);
+        peer.reply(next, Status::Activated);
+        peer.reply(next, Status::Retired);
+    }
+
+    void peerValidation(const Fixture &f) {
+        PeerFixture peer;
+        auto request = reservation(f.first);
+        request.alternative = UINT32_MAX;
+        check(peer.pool.reservePeer(request).error().status == Status::ChunkCapacity, "overflowing peer count");
+        request.normal = 0;
+        check(peer.pool.reservePeer(request).error().status == Status::Invalid, "empty normal route");
+        const auto reject = [](PeerFixture &writer, const Plan &plan, Status expected) {
+            const auto h = writer.stage(plan);
+            check(writer.finish(h) == expected && !writer.pool.admit(boundary(plan)) && !writer.pool.returned(h),
+                "rejected peer upload stays private");
+            check(writer.finish(h, true) == Status::Ok, "cancel rejected peer upload");
+            writer.acknowledge(h);
+        };
+        for (unsigned i = 0; i < 14; ++i) {
+            auto plan = timed(f, 1, 1, 1);
+            auto &chunk = plan->window->alternative->chunks.front();
+            switch (i) {
+                case 0: chunk.normalMotion.size = MAX_NORMAL_SPANS_PER_CHUNK + 1; break;
+                case 1: chunk.stopTail.size = 0; break;
+                case 2: chunk.normalMotion[0].duration = std::numeric_limits<double>::quiet_NaN(); break;
+                case 3: chunk.stopTail[0].origin.x += 1; break;
+                case 4: chunk.events.push({0, SpindleEvent{}}); break;
+                case 5: chunk.markers[0].span = 1; break;
+                case 6: chunk.markers[0].id = 1; break;
+                case 7: chunk.stopTail[0].id = 1; break;
+                case 8: ++chunk.predecessorBranch; break;
+                case 9: ++chunk.epoch; break;
+                case 10: chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+                case 11: plan->window->normalExit.position.x += 1; break;
+                case 12: plan->window->alternative->rest.velocity.x = 1e-8; break;
+                case 13:
+                    chunk.normalMotion[0].origin.x = chunk.branchState.position.x = 1;
+                    chunk.stopTail[0].origin.x = chunk.stopState.position.x = plan->window->alternative->rest.position.x = 1;
+                    break;
+            }
+            reject(peer, plan, Status::Invalid);
+        }
+        reject(peer, packets(f, 33, 4097), Status::MarkerCapacity);
+        reject(peer, timed(f, 4, 5, 0.00001), Status::WorkCapacity);
+        TrajectoryLimits limits;
+        limits.axisPosition.maximum.x = 0.1;
+        PeerFixture limited(limits);
+        reject(limited, f.first, Status::Invalid);
+
+        // Keep the normal route at zero. Only the independent cubic tail
+        // travels outside the peer's local soft limit.
+        auto tailOnly = packets(f, 1, 0);
+        auto &packet = std::get<PlanChunk>(tailOnly->items.front());
+        auto interval = packet.stopTail[0];
+        packet.stopTail.size = 0;
+        for (double jerk : {1.0, -1.0, -1.0, 1.0}) {
+            interval.id = 2 + packet.stopTail.size;
+            interval.origin = packet.stopState.position;
+            interval.coefficients[0] = packet.stopState.velocity;
+            interval.coefficients[1].x = packet.stopState.acceleration.x / 2;
+            interval.coefficients[2].x = jerk / 6;
+            check(packet.stopTail.push(interval), "independent tail fixture");
+            packet.stopState = executionSpanEnd(interval);
+        }
+        check(f.planner.verifiedContinuousPacket(packet) && packet.stopState.position.x > 0.1, "valid unrestricted tail");
+        reject(limited, tailOnly, Status::Invalid);
+        limits.axisPosition.maximum.x = 3;
+        limits.axisJerk.x = 0.5;
+        PeerFixture dynamic(limits);
+        reject(dynamic, tailOnly, Status::Invalid);
+
+        const auto first = timed(f, 4, 1, 0.00001);
+        const auto h = peer.stage(first);
+        const auto b = boundary(first);
+        check(peer.finish(h) == Status::Ok && peer.pool.admit(b) == Status::Ok && peer.pool.activate(h, b) == Status::Ok,
+            "failed uploads consume no physical identifiers");
+        for (unsigned i = 0; i < 3; ++i) {
+            auto plan = timed(f, 1, 0, 1, 5);
+            auto &chunk = std::get<PlanChunk>(plan->items.front());
+            switch (i) {
+                case 0: chunk.id = chunk.branch = 5; break;
+                case 1: chunk.normalMotion[0].id = 10; break;
+                case 2: chunk.markers[0].id = 10; break;
+            }
+            reject(peer, plan, Status::Invalid);
+        }
+        auto successor = timed(f, 5, 0, 0.00001, 5);
+        const auto next = peer.stage(successor);
+        check(peer.finish(next) == Status::Ok && peer.pool.admit(boundary(successor)) == Status::WorkCapacity,
+            "combined moving seam work");
+        peer.acknowledge(next);
+        check(peer.pool.retire(h, {}), "peer active return");
+        peer.acknowledge(h);
+        successor->window->id = 3;
+        check(peer.pool.reservePeer(reservation(successor)).error().status == Status::Busy, "peer reply tickets exhausted");
+        peer.reply(h, Status::Ok);
+        peer.reply(h, Status::Activated);
+        peer.reply(next, Status::WorkCapacity);
+        const auto writing = peer.pool.reservePeer(reservation(successor)).value();
+        peer.pool.closeWriter();
+        check(peer.pool.returned(writing) && peer.pool.reservePeer(reservation(successor)).error().status == Status::Closed,
+            "peer shutdown releases private upload");
+        peer.reply(h, Status::Retired);
+        check(!peer.pool.hasTickets(), "all peer dispositions drained");
+    }
+
     void delayed(const Fixture &f) {
         Pool pool(1, 0.001);
         const auto a = submit(pool, f.first, f.planner);
@@ -2360,6 +2597,10 @@ int main() {
         ownership(fixture);
         rejection(fixture);
         capacity(fixture);
+        peerEquivalent(fixture, fixture.first);
+        peerEquivalent(fixture, packets(fixture, 33, 2100));
+        peerOwnership(fixture);
+        peerValidation(fixture);
         diagnosticReclamation(fixture);
         delayed(fixture);
         malformed(fixture);

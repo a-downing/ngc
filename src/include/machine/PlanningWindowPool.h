@@ -12,6 +12,15 @@
 #include "machine/SpscChannel.h"
 
 namespace ngc {
+    namespace window_transport {
+        struct Reserve;
+        struct Upload;
+        struct Finish;
+        struct Returns;
+    }
+
+    struct PacketVerificationPolicy;
+    struct TrajectoryLimits;
     struct PlannedExecution;
     class TrajectoryPlanner;
 
@@ -116,6 +125,16 @@ namespace ngc {
         double referencePeriod() const noexcept { return m_tick; }
         static std::size_t slotBytes() noexcept;
         explicit PlanningWindowPool(std::uint64_t session, double maximumReferenceSecondsPerTick);
+        ~PlanningWindowPool();
+
+        // Bind a fresh pool once, on the sole NRT publisher. The connection's
+        // return cells must outlive publication. Only Finish can close a peer
+        // upload while the transport is live.
+        Status bindPeer(window_transport::Returns &returns, const TrajectoryLimits &limits);
+        std::expected<Handle, Failure> reservePeer(const window_transport::Reserve &request);
+        Status stagePeer(const window_transport::Upload &upload);
+        Status finishPeer(const window_transport::Finish &request, std::uint64_t consumed);
+        bool pollPeer(Disposition &result) noexcept;
 
         // Single NRT writer. Retain immutable associations independently of the
         // slot until the ordered disposition is consumed. Cancellation is
@@ -162,6 +181,8 @@ namespace ngc {
         struct Ticket {
             Handle handle;
             std::shared_ptr<const PlannedExecution> plan;
+
+            bool occupied() const noexcept { return handle.generation != 0; }
         };
 
         const std::uint64_t m_session;
@@ -173,6 +194,13 @@ namespace ngc {
         SpscChannel<Disposition, 8> m_replies;
 
         // Writer only.
+        struct Peer;
+        std::unique_ptr<Peer> m_peer;
+        std::expected<Handle, Failure> reserveSlot(const window_transport::Reserve &request, std::shared_ptr<const PlannedExecution> plan);
+        Status publish(Handle handle, const PacketVerificationPolicy &policy);
+        void discardWriter() noexcept;
+        bool popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations) noexcept;
+
         std::array<Ticket, SLOTS> m_tickets{};
         std::array<std::uint64_t, SLOTS> m_issued{};
         std::optional<Handle> m_pending;

@@ -197,7 +197,7 @@ namespace ngc::window_transport {
             return Pool::Status::Ok;
         }
 
-        Pool::Status finish(const Finish &request, Sequence consumed) noexcept {
+        Pool::Status checkFinish(const Finish &request, Sequence consumed) const noexcept {
             if (!m_count || m_handle != request.handle) {
                 return Pool::Status::Stale;
             }
@@ -210,9 +210,17 @@ namespace ngc::window_transport {
             if (!request.cancel && m_written.count() != m_count) {
                 return Pool::Status::Incomplete;
             }
-            m_count = 0;
 
             return Pool::Status::Ok;
+        }
+
+        Pool::Status finish(const Finish &request, Sequence consumed) noexcept {
+            const auto status = checkFinish(request, consumed);
+            if (status == Pool::Status::Ok) {
+                m_count = 0;
+            }
+
+            return status;
         }
     };
 
