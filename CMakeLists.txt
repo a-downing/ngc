@@ -188,6 +188,11 @@ target_link_libraries(ngc_window_pool_tests PRIVATE ngc_core PathTempo::PathTemp
 ngc_target_defaults(ngc_window_pool_tests)
 add_test(NAME ngc_window_pool_tests COMMAND ngc_window_pool_tests)
 
+add_executable(ngc_window_transport_tests src/WindowTransportTests.cpp)
+target_link_libraries(ngc_window_transport_tests PRIVATE ngc_core)
+ngc_target_defaults(ngc_window_transport_tests)
+add_test(NAME ngc_window_transport_tests COMMAND ngc_window_transport_tests)
+
 add_executable(ngc_tests
     src/BackendConformanceTests.cpp
     src/test.cpp
