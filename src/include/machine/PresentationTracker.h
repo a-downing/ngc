@@ -90,6 +90,8 @@ namespace ngc {
         void observeChunkAccepted(const ChunkAccepted &accepted);
         void observeMarkerReached(const ExecutionMarkerReached &marker);
         void observeChunkRetired(const ChunkRetired &retired);
+        bool orderedCommandsComplete() const { return m_orderedClosures.empty(); }
+        void finishOrderedProgram();
         void completeDeferredBlocks();
         std::optional<position_t> toolOffsetForChunk(EpochId epoch, ChunkId chunk) const;
         std::optional<PresentationExecutionSpanDiagnostic> executionSpanDiagnostic(

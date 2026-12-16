@@ -332,7 +332,8 @@ namespace ngc {
     PublishResult ProductionExecutorCore::tryPublish(
         const ExecutionItem &item) noexcept {
         if (!legacyPublicationAllowed() || !execution_item::valid(item)
-                || (m_sharedWindows && m_windowStorage->failedEpoch == execution_item::epoch(item))) {
+                || (m_sharedWindows && (!m_windowStorage->publicationAllowed(execution_item::epoch(item))
+                    || m_windowStorage->failedEpoch == execution_item::epoch(item)))) {
             return PublishResult::Invalid;
         }
 
@@ -376,6 +377,11 @@ namespace ngc {
             return DemandPublishResult::Invalid;
         }
 
+        if (m_sharedWindows && demand.epoch && demand.epoch == m_windowStorage->closing.load(std::memory_order_acquire)
+                && !m_windowStorage->closed(demand.epoch) && demand.mode != ExecutorDemandMode::Disabled && demand.mode != ExecutorDemandMode::Stop) {
+            return DemandPublishResult::Invalid;
+        }
+
         auto previous = m_lastPublishedDemandGeneration.load(
             std::memory_order_relaxed);
         if (demand.generation <= previous) {
@@ -391,7 +397,8 @@ namespace ngc {
     SubmitResult ProductionExecutorCore::trySubmit(
         const ControlRequest &request) noexcept {
         // Window mode has no service motion or ordered lifecycle requests.
-        if (!legacyPublicationAllowed() && !std::holds_alternative<FaultResetRequest>(request)) {
+        if ((!legacyPublicationAllowed() || (m_sharedWindows && m_windowStorage->registered.load(std::memory_order_acquire)))
+                && !std::holds_alternative<FaultResetRequest>(request)) {
             return SubmitResult::Full;
         }
         const auto previous = m_queuedControls.fetch_add(
@@ -703,6 +710,11 @@ namespace ngc {
         IngressRecord record;
         for (unsigned i = 0; i < INGRESS_CAPACITY && m_ingress.tryPop(record); ++i) {
             if (record.kind == IngressKind::PublishedPlan) {
+                if (m_sharedWindows && m_windowStorage->closed(execution_item::epoch(m_planSlots[record.planSlot].item))) {
+                    accountForDequeued(record.planSlot);
+                    release(record.planSlot);
+                    continue;
+                }
                 if (!m_plans.tryPush(record.planSlot)) {
                     accountForDequeued(record.planSlot);
                     release(record.planSlot);
@@ -723,6 +735,19 @@ namespace ngc {
             return;
         }
 
+        if (m_sharedWindows) {
+            auto &w = *m_windowStorage;
+            const auto live = w.registered.load(std::memory_order_acquire);
+            if (live && !w.closed(live) && demand.generation > w.precedingDemand.load(std::memory_order_relaxed)) {
+                if (demand.mode == ExecutorDemandMode::Disabled || (demand.epoch == live && demand.mode == ExecutorDemandMode::Stop)) {
+                    w.closing.store(live, std::memory_order_release);
+                } else if (w.closing.load(std::memory_order_relaxed) == live) {
+                    // A consumed protective demand owns convergence through
+                    // rest. A racing Run cannot replace it while braking.
+                    return;
+                }
+            }
+        }
         m_demand = demand;
         m_demandEstablished = true;
         m_snapshot.acknowledgedDemandGeneration = demand.generation;
@@ -742,7 +767,8 @@ namespace ngc {
         return !m_demandEstablished
             || (m_demand.mode == ExecutorDemandMode::Run
                 && m_demand.epoch == m_snapshot.epoch
-                && m_demand.epoch != m_controlledStoppedEpoch);
+                && m_demand.epoch != m_controlledStoppedEpoch
+                && (!m_sharedWindows || !m_windowStorage->closed(m_demand.epoch)));
     }
 
     bool ProductionExecutorCore::beginDemandStop() noexcept {
@@ -781,6 +807,20 @@ namespace ngc {
         const auto reject = [&] {
             m_snapshot.demandAccepted = false;
         };
+        if (m_sharedWindows && m_demand.mode != ExecutorDemandMode::Disabled) {
+            const auto live = m_windowStorage->registered.load(std::memory_order_acquire);
+            // Keep the terminal acknowledgement stable across repeated
+            // convergence, particularly Run at a protected failed rest.
+            if (m_windowStorage->closed(m_demand.epoch) && m_demand.generation == m_windowStorage->sealedGeneration) {
+                return;
+            }
+            if ((live && m_demand.generation > m_windowStorage->precedingDemand.load(std::memory_order_relaxed) && m_demand.epoch != live)
+                    || (m_windowStorage->closed(m_demand.epoch) && m_demand.mode != ExecutorDemandMode::Stop && m_demand.mode != ExecutorDemandMode::Idle)) {
+                reject();
+
+                return;
+            }
+        }
         // A different epoch cannot reset a selected route, including its
         // stationary supply boundary. Disable remains independent of ownership.
         if (m_sharedWindows && m_windows && m_demand.mode != ExecutorDemandMode::Disabled
@@ -1410,6 +1450,7 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::beginPlanStop() noexcept {
+        rememberPartial();
         if (m_planStop.has_value()) {
             return true;
         }
@@ -1524,7 +1565,9 @@ namespace ngc {
             discardWindows();
             m_outputState = {};
         } else {
-            emit(ChunkRetired{epoch, activeChunk().id});
+            if (!registeredProgram()) {
+                emit(ChunkRetired{epoch, activeChunk().id});
+            }
             release(*m_active);
             m_active.reset();
         }
@@ -1532,10 +1575,12 @@ namespace ngc {
         std::uint8_t index = 0;
         while (m_plans.tryPop(index)) {
             accountForDequeued(index);
-            emit(ChunkRetired{
-                execution_item::epoch(m_planSlots[index].item),
-                execution_item::id(m_planSlots[index].item),
-            });
+            if (!registeredProgram()) {
+                emit(ChunkRetired{
+                    execution_item::epoch(m_planSlots[index].item),
+                    execution_item::id(m_planSlots[index].item),
+                });
+            }
             release(index);
         }
 
@@ -1868,7 +1913,11 @@ namespace ngc {
         emit(BranchSelected{
             move.epoch, move.branch, BranchChoice::Stop, 0,
         });
-        emit(ChunkRetired{move.epoch, move.id});
+        if ((status == TriggeredMoveStatus::Aborted || status == TriggeredMoveStatus::Fault) && registeredProgram()) {
+            rememberPartial();
+        } else {
+            emit(ChunkRetired{move.epoch, move.id});
+        }
         m_snapshot.state = BackendState::Held;
         m_snapshot.lastBranch = move.branch;
         emit(BackendHeld{
@@ -2693,7 +2742,7 @@ namespace ngc {
         m_snapshot.lastBranch = chunk.branch;
         if (m_stopTailFaultCode != 0) {
             const auto faultCode = m_stopTailFaultCode;
-            if (!m_windows) {
+            if (!m_windows && !registeredProgram()) {
                 emit(ChunkRetired{chunk.epoch, chunk.id});
             }
             discardExecution();
@@ -2936,6 +2985,7 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::discardExecution() noexcept {
+        rememberPartial();
         if (m_windows) {
             discardWindows();
         }
@@ -2990,6 +3040,9 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::publishSnapshot() noexcept {
+        if (m_sharedWindows) {
+            sealProgram();
+        }
         refreshSnapshot();
         m_snapshots.publish(m_snapshot);
         if (m_windows) {

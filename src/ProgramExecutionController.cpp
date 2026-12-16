@@ -17,6 +17,8 @@ namespace ngc {
         std::scoped_lock lock(m_mutex);
         m_state = ProgramExecutionState::Running;
         m_epoch = epoch;
+        m_stationaryGeneration = 0;
+        m_backendTerminated = false;
         m_stopRequested = false;
         clearPause();
         m_stoppedPosition.reset();
@@ -32,13 +34,24 @@ namespace ngc {
 
         if (snapshot.state == BackendState::Faulted) {
             m_error = m_error.value_or(std::format("motion backend fault {}", snapshot.faultCode));
-            m_state = ProgramExecutionState::Error;
+            m_backendTerminated = true;
+            m_state = m_driver.windowEnabled() ? ProgramExecutionState::Holding : ProgramExecutionState::Error;
 
             return;
         }
 
-        if (snapshot.acknowledgedDemandGeneration
-                == m_demand.lastGeneration()
+        if (m_driver.windowEnabled() && snapshot.state == BackendState::Disabled && snapshot.demandAccepted
+                && snapshot.demandedMode == ExecutorDemandMode::Disabled && snapshot.acknowledgedDemandGeneration >= m_demand.lastGeneration()) {
+            m_backendTerminated = true;
+            m_error = "motion backend disabled during program";
+            m_state = ProgramExecutionState::Holding;
+        }
+        if (m_backendTerminated) {
+            return;
+        }
+
+        if ((!m_driver.windowEnabled() || !m_stopRequested)
+                && snapshot.acknowledgedDemandGeneration == m_demand.lastGeneration()
             && !snapshot.demandAccepted) {
             fail(std::format(
                 "motion backend rejected executor demand generation {} mode {} epoch {} while backend state {} epoch {} active chunk {} joints {} velocity {} acceleration {}",
@@ -97,9 +110,17 @@ namespace ngc {
         } else if (snapshot.queuedExecutionItems == 0) {
             if (m_stopRequested && snapshot.demandedMode == ExecutorDemandMode::Stop) {
                 m_stoppedPosition = snapshot.commanded.position;
-                m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
+                if (m_driver.windowEnabled()) {
+                    m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
+                } else {
+                    m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
+                }
             } else if (snapshot.demandedMode == ExecutorDemandMode::Idle && m_driver.state() == PreparedDriverState::Completed) {
-                m_state = ProgramExecutionState::Completed;
+                if (m_driver.windowEnabled()) {
+                    m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
+                } else {
+                    m_state = ProgramExecutionState::Completed;
+                }
             }
         }
     }
@@ -109,6 +130,9 @@ namespace ngc {
             if (std::holds_alternative<Stop>(*command)) {
                 requestStop();
                 return;
+            }
+            if (m_driver.windowEnabled() && (m_driver.epochFence() || m_demand.mode() == ExecutorDemandMode::Idle)) {
+                continue;
             }
             if (std::holds_alternative<FeedHold>(*command) && m_state == ProgramExecutionState::Running
                 && !m_feedResumeInProgress) {
@@ -173,14 +197,51 @@ namespace ngc {
         }
         if (const auto *fault = std::get_if<BackendFault>(&event)) {
             m_error = m_error.value_or(std::format("motion backend fault {}", fault->code));
-            m_state = ProgramExecutionState::Error;
+            m_backendTerminated = true;
+            m_state = m_driver.windowEnabled() ? ProgramExecutionState::Holding : ProgramExecutionState::Error;
         }
     }
 
-    void ProgramExecutionController::observeDriverState() {
+    void ProgramExecutionController::observeDriverState(bool orderedComplete) {
         std::scoped_lock lock(m_mutex);
 
         observeDriverStateUnlocked();
+        if (!activeUnlocked() || !m_driver.epochDrained()) {
+            return;
+        }
+
+        const auto &fence = *m_driver.epochFence();
+        if (m_backendTerminated) {
+            m_state = ProgramExecutionState::Error;
+        } else if (m_stopRequested) {
+            // A later protective Stop can supersede an already sealed Idle
+            // or failed rest. It still needs its own stationary acknowledgement.
+            const bool stopped = fence.result == EpochResult::Stopped && fence.generation == m_stationaryGeneration;
+            const bool superseded = (fence.result == EpochResult::Completed || fence.result == EpochResult::PlanningFailed)
+                && fence.generation < m_stationaryGeneration;
+            if ((stopped || superseded) && m_demand.mode() == ExecutorDemandMode::Stop && m_stationaryGeneration == m_demand.lastGeneration()) {
+                if (!m_error && m_driver.error()) {
+                    m_error = m_driver.error();
+                }
+                m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
+            }
+        } else if (fence.result == EpochResult::PlanningFailed) {
+            if (m_driver.failedPosition() && fence.failureRequest && fence.failureRequest == m_driver.failedRequest()) {
+                m_stoppedPosition = m_driver.failedPosition();
+                m_error = m_driver.error();
+            } else {
+                m_error = "execution fence does not match protected failed rest";
+            }
+            m_state = ProgramExecutionState::Error;
+        } else if (fence.result == EpochResult::Completed && m_demand.mode() == ExecutorDemandMode::Idle
+                && m_stationaryGeneration == m_demand.lastGeneration() && fence.generation == m_stationaryGeneration) {
+            if (orderedComplete && m_driver.state() == PreparedDriverState::Completed) {
+                m_state = ProgramExecutionState::Completed;
+            } else {
+                m_error = m_driver.error().value_or("execution fence has unresolved command obligations");
+                m_state = ProgramExecutionState::Error;
+            }
+        }
     }
 
     void ProgramExecutionController::observeDriverStateUnlocked() {
@@ -188,10 +249,17 @@ namespace ngc {
             return;
         }
 
+        if (m_backendTerminated) {
+            return;
+        }
+        if (m_driver.epochFence()) {
+            m_state = ProgramExecutionState::Holding;
+            return;
+        }
         const auto state = m_driver.state();
         if (state == PreparedDriverState::Error && m_driver.error()) {
             if (m_driver.failedPosition()) {
-                if (!m_stopRequested) {
+                if (!m_stopRequested && !m_driver.windowEnabled()) {
                     m_stoppedPosition = m_driver.failedPosition();
                     m_error = *m_driver.error();
                     m_state = ProgramExecutionState::Error;
@@ -327,6 +395,10 @@ namespace ngc {
         if (!m_error) {
             m_error = std::move(error);
         }
-        m_state = ProgramExecutionState::Error;
+        if (m_driver.windowEnabled() && !m_stopRequested) {
+            requestStop();
+        } else {
+            m_state = ProgramExecutionState::Error;
+        }
     }
 }

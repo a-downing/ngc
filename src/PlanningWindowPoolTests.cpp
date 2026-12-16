@@ -150,6 +150,114 @@ namespace {
         }
     };
 
+    void sessionFenceOrder() {
+        MachineConfiguration configuration;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
+        check(session.powerOn(), "power fence session");
+        const auto service = [&](const ExecutionSnapshot &snapshot, bool allowed) {
+            return session.serviceProgramOperation(snapshot, false, 64, [=] { return allowed; },
+                [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) {});
+        };
+
+        position_t origin{};
+        for (unsigned i = 0; i < 8; ++i) {
+            const bool stopping = i >= 2;
+            const bool snapshotFirst = i % 2 == 0;
+            session.presentationTracker().reset();
+            const auto program = i < 4 ? "M2\n" : i < 6 ? "G20 G90 G1 X1 F60\nX2\nM2\n" : "G20 G90 G38.3 X1 F60\nM2\n";
+            const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{program, "fence.ngc"}}}, origin);
+            check(epoch.has_value(), "fresh program registration");
+            ExecutionSnapshot before{};
+            if (!stopping || i >= 4) {
+                for (unsigned step = 0; step < 10000; ++step) {
+                    runtime.advanceImmediate(0.001);
+                    runtime.endpoint().tryTakeSnapshot(before);
+                    const auto result = service(before, true);
+                    check(result.update.state == ProgramOperationState::Running, "no completion before terminal demand");
+                    if (stopping ? before.state == BackendState::Running : session.driver().state() == PreparedDriverState::Completed) {
+                        break;
+                    }
+                }
+            }
+            if (stopping) {
+                check(session.coordinator().commands().tryPush(Stop{}), "queue fence Stop");
+                check(service(before, false).update.state == ProgramOperationState::Holding, "Stop awaits stationary observation");
+            }
+            ExecutionSnapshot terminal{};
+            for (unsigned step = 0; step < 10000; ++step) {
+                runtime.advanceImmediate(0.001);
+                runtime.endpoint().tryTakeSnapshot(terminal);
+                if (terminal.state == BackendState::Held && terminal.epoch == *epoch
+                        && terminal.demandedMode == (stopping ? ExecutorDemandMode::Stop : ExecutorDemandMode::Idle)) {
+                    break;
+                }
+            }
+            check(terminal.epoch == *epoch && terminal.state == BackendState::Held, "stationary terminal snapshot");
+            origin = terminal.commanded.position;
+            const auto first = service(snapshotFirst ? terminal : before, !snapshotFirst);
+            check(first.update.state != ProgramOperationState::Completed && first.update.state != ProgramOperationState::StopComplete
+                && !first.update.error && session.executionEpochActive() && session.programExecution().active()
+                && session.driver().epochDrained() != snapshotFirst, "one observation cannot finalize the session");
+            const auto final = service(snapshotFirst ? before : terminal, true);
+            check(final.update.state == (stopping ? ProgramOperationState::StopComplete : ProgramOperationState::Completed)
+                && session.driver().epochDrained() && session.driver().epochFence()->epoch == *epoch
+                && session.driver().epochFence()->generation == terminal.acknowledgedDemandGeneration,
+                "join exact acknowledgement and fence in either order");
+            if (i >= 6) {
+                const auto &events = snapshotFirst ? final.effects.backendEvents : first.effects.backendEvents;
+                check(std::ranges::any_of(events, [](const ExecutionEvent &event) {
+                    const auto *move = std::get_if<TriggeredMoveCompleted>(&event);
+                    return move && move->status == TriggeredMoveStatus::Aborted;
+                }), "aborted probe drained without command completion");
+            }
+            if (i >= 4) {
+                check(session.driver().epochFence()->partial.chunk && session.presentationTracker().snapshot().completedBlocks.empty(),
+                    "partial and queued commands stay incomplete");
+            }
+            (void)session.finishExecutionEpoch(stopping ? ExecutionEpochOutcome::Stopped : ExecutionEpochOutcome::Completed);
+        }
+        check(session.powerOff(), "power off fenced session");
+    }
+
+    void overrideSealedIdle(bool emergency) {
+        MachineConfiguration configuration;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
+        check(session.powerOn() && session.beginExecutionEpoch(StartProgram{.programs = {{"M2\n", "idle.ngc"}}}, {}),
+            "start final Idle race");
+        const auto service = [&](const ExecutionSnapshot &snapshot) {
+            return session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) {});
+        };
+        ExecutionSnapshot before{};
+        for (unsigned step = 0; step < 10000 && session.driver().state() != PreparedDriverState::Completed; ++step) {
+            runtime.advanceImmediate(0.001);
+            runtime.endpoint().tryTakeSnapshot(before);
+            service(before);
+        }
+        runtime.advanceImmediate(0.001);
+        ExecutionSnapshot idle{};
+        runtime.endpoint().tryTakeSnapshot(idle);
+        check(idle.demandedMode == ExecutorDemandMode::Idle && service(before).update.state == ProgramOperationState::Holding
+            && session.driver().epochDrained(), "fence first waits for final Idle");
+        if (emergency) {
+            runtime.requestEmergencyStop(EmergencyStopSource::Gui);
+        } else {
+            check(session.coordinator().commands().tryPush(Stop{}), "Stop during Idle drain");
+            check(service(idle).update.state == ProgramOperationState::Holding, "old Idle cannot acknowledge Stop");
+        }
+        runtime.advanceImmediate(0.001);
+        ExecutionSnapshot latest{};
+        runtime.endpoint().tryTakeSnapshot(latest);
+        const auto final = service(latest);
+        check(final.update.state == (emergency ? ProgramOperationState::Error : ProgramOperationState::StopComplete)
+            && session.driver().epochFence()->result == EpochResult::Completed, "protection overrides pending completion");
+        ExecutionEpochFence extra;
+        check(!runtime.endpoint().planningWindows()->pollFence(extra), "protective override cannot duplicate the fence");
+        (void)session.finishExecutionEpoch(emergency ? ExecutionEpochOutcome::Failed : ExecutionEpochOutcome::Stopped);
+    }
+
     void sessionWindows() {
         MachineConfiguration configuration;
         InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
@@ -339,6 +447,8 @@ namespace {
         }
         check(!f.entered.empty() && f.entered.front() > 2, "fresh identifiers after initial rejection");
         check(f.demand.request(1, ExecutorDemandMode::Stop), "stop moving window");
+        f.sim.serviceImmediate();
+        check(!f.demand.request(1, ExecutorDemandMode::Run), "Run cannot replace consumed Stop while closing");
         for (unsigned i = 0; i < 2000 && f.driver.windowOutstanding(); ++i) {
             f.sim.advanceTick();
             f.service(false);
@@ -1092,6 +1202,55 @@ namespace {
         return plan;
     }
 
+    void epochFences(const Fixture &f) {
+        auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+        auto &writer = *core->planningWindows();
+        ExecutionEpochFence fence;
+        demand(*core, 1, ExecutorDemandMode::Idle);
+        core->serviceImmediate();
+        check(writer.registerEpoch(1, 1) == 123 && !writer.registerEpoch(2, 1), "single registered program");
+        core->serviceImmediate();
+        check(!writer.pollFence(fence), "power Idle cannot seal the first program");
+        demand(*core, 2, ExecutorDemandMode::Run);
+        core->serviceImmediate();
+        const auto plan = timed(f, 3, 0, 0.002);
+        for (const auto &item : plan->items) {
+            check(core->tryPublish(item) == PublishResult::Published, "queued legacy packet");
+        }
+        for (unsigned tick = 0; tick < 3; ++tick) {
+            core->servoTick();
+        }
+        demand(*core, 3, ExecutorDemandMode::Stop);
+        for (unsigned tick = 0; tick < 5; ++tick) {
+            core->servoTick();
+        }
+        check(!writer.registerEpoch(2, 3) && writer.pollFence(fence) && fence.session == 123 && fence.epoch == 1
+            && fence.result == EpochResult::Stopped && fence.generation == 3 && fence.partial.chunk == 2
+            && fence.partial.parameter == 0.5 && !writer.pollFence(fence), "single Stop fence with the last executed cursor");
+        ExecutionEvent event;
+        unsigned markers = 0;
+        unsigned retired = 0;
+        while (core->tryTakeEvent(event)) {
+            markers += std::holds_alternative<ExecutionMarkerReached>(event);
+            if (const auto *completion = std::get_if<ChunkRetired>(&event)) {
+                check(completion->chunk == 1, "partial or queued work cannot retire as completed");
+                ++retired;
+            }
+        }
+        check(markers == 3 && retired == 1, "post-fence drain preserves earned prefix effects");
+        check(!writer.requestWindows(1) && !writer.registerEpoch(1, 3)
+            && core->tryPublish(plan->items.front()) == PublishResult::Invalid, "reject sealed publication");
+        demand(*core, 4, ExecutorDemandMode::Run);
+        core->servoTick();
+        check(!core->currentSnapshot().demandAccepted && !writer.pollFence(fence), "no restart after seal");
+        check(writer.registerEpoch(2, 4) == 123, "register fresh epoch");
+        demand(*core, 5, ExecutorDemandMode::Run, 2);
+        demand(*core, 6, ExecutorDemandMode::Idle, 2);
+        core->serviceImmediate();
+        check(writer.pollFence(fence) && fence.epoch == 2 && fence.result == EpochResult::Completed
+            && fence.generation == 6 && !fence.partial.chunk, "Idle supersedes Run in an empty program");
+    }
+
     void sharedExecution(const Fixture &f) {
         using Owner = WindowOwnership;
         const MachineConfiguration config;
@@ -1171,6 +1330,37 @@ namespace {
         check(sim.tryTakeEvent(result) && std::get<RequestCompleted>(result).succeeded, "service control executed");
     }
 
+    void sealedUpload(const Fixture &f) {
+        for (bool committed : {false, true}) {
+            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+            auto &writer = *core->planningWindows();
+            check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "register upload epoch");
+            demand(*core, 1, ExecutorDemandMode::Run);
+            core->serviceImmediate();
+            const auto plan = timed(f, 1, 0, 0.002);
+            const auto handle = writer.reserve(plan, identity(plan)).value();
+            check(writer.stage(handle, 0) == Status::Ok, "stage initial window");
+            if (committed) {
+                check(writer.commit(handle, f.planner) == Status::Ok, "commit before Stop");
+            }
+            demand(*core, 2, ExecutorDemandMode::Stop);
+            core->servoTick();
+            ExecutionEpochFence fence;
+            check(writer.pollFence(fence) && fence.result == EpochResult::Stopped && !writer.requestFailure({1, WindowFailureScope::Epoch})
+                && !writer.reserve(plan, identity(plan)) && !writer.requestLegacy(1), "sealed ownership still drains");
+            if (committed) {
+                reply(writer, handle, Status::Stale, plan);
+            } else {
+                check(writer.commit(handle, f.planner) == Status::Stale && writer.cancel(handle) == Status::Ok,
+                    "seal denies private commit but permits cancellation");
+            }
+            WindowEvent event;
+            check(writer.returned(handle) && !writer.tryTakeWindowEvent(event) && writer.requestLegacy(1), "unentered upload has no effects");
+            core->serviceImmediate();
+            check(writer.ownership() == WindowOwnership::Legacy && !writer.pollFence(fence), "handoff does not repeat the fence");
+        }
+    }
+
     void sharedShutdown(const Fixture &f) {
         std::weak_ptr<const PlannedExecution> resident;
         std::weak_ptr<const PlannedExecution> uploading;
@@ -1200,7 +1390,7 @@ namespace {
             auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
             auto &writer = *core->planningWindows();
             demand(*core, 1, ExecutorDemandMode::Run);
-            check(writer.requestWindows(1), "protective fixture ownership");
+            check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "protective fixture ownership");
             core->serviceImmediate();
             const auto handle = submit(writer, timed(f, 3, 1, 0.001), f.planner);
             core->servoTick();
@@ -1216,6 +1406,10 @@ namespace {
             for (unsigned i = 0; i < 8; ++i) {
                 core->servoTick();
             }
+            ExecutionEpochFence fence;
+            const auto outcome = !action ? EpochResult::PlanningFailed : action == 3 ? EpochResult::Disabled : EpochResult::Faulted;
+            check(writer.pollFence(fence) && fence.result == outcome && fence.failureRequest == (action ? 0 : request)
+                && !writer.pollFence(fence), "one protected fence independent of blocked reply and route drains");
             WindowFailureReply result;
             check(writer.returned(handle) && core->outputState().safeOutputsRequired && writer.pollFailure(result)
                 && result.status == WindowFailureStatus::Latched && writer.pollFailure(result)
@@ -1286,7 +1480,7 @@ namespace {
         SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
         auto &writer = *sim.planningWindows();
         check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
-            && writer.requestWindows(1), "initial request");
+            && writer.registerEpoch(1, 0) && writer.requestWindows(1), "initial request");
         sim.serviceImmediate();
         const auto plan = timed(f, 1, 1, 0.001);
         const auto h = submit(writer, plan, f.planner);
@@ -1297,6 +1491,8 @@ namespace {
         reply(writer, h, Status::Retired, plan);
         WindowEvent event;
         while (writer.tryTakeWindowEvent(event)) { }
+        ExecutionEpochFence fence;
+        check(!writer.pollFence(fence), "supply rest never seals");
         check(writer.requestLegacy(1), "request release at supply rest");
         sim.serviceImmediate();
         WindowSnapshot snapshot;
@@ -1311,6 +1507,7 @@ namespace {
             && !snapshot.execution.demandAccepted && snapshot.execution.epoch == 1, "epoch cannot bypass supply hold");
         check(sim.publishDemand({3, 1, ExecutorDemandMode::Stop}) == DemandPublishResult::Published, "Stop supply hold");
         sim.advanceTick();
+        check(writer.pollFence(fence) && fence.result == EpochResult::Stopped && fence.generation == 3, "Stop seals supply wait");
         check(writer.requestLegacy(1), "release after Stop");
         sim.serviceImmediate();
         check(writer.ownership() == WindowOwnership::Legacy, "Stop closes supply hold");
@@ -1856,6 +2053,9 @@ namespace {
 
 int main() {
     try {
+        sessionFenceOrder();
+        overrideSealedIdle(false);
+        overrideSealedIdle(true);
         sessionWindows();
         sessionRecovery(false);
         sessionRecovery(true);
@@ -1900,10 +2100,12 @@ int main() {
         restartProtection(fixture, ExecutorDemandMode::Stop, true);
         restartProtection(fixture, ExecutorDemandMode::Disabled, false);
         reuse(fixture);
+        epochFences(fixture);
         sharedExecution(fixture);
         sharedSupplyHold(fixture);
         protectedRoutes(fixture);
         protectedOverride(fixture);
+        sealedUpload(fixture);
         sharedShutdown(fixture);
         denseMotion();
         resident(fixture);

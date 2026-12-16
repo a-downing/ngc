@@ -113,6 +113,9 @@ namespace ngc {
         const std::string *latchedFailure() const {
             return m_protection && m_protection->latched ? &m_protection->failure.message : nullptr;
         }
+        std::uint64_t failedRequest() const {
+            return m_protection && m_protection->rest ? m_protection->rest->request : 0;
+        }
         std::optional<position_t> failedPosition() const {
             if (m_abandoning || m_error || !m_protection || !m_protection->rest) {
                 return std::nullopt;

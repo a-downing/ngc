@@ -1862,6 +1862,8 @@ private:
                 ~PlanningProgressReset() { driver.setPlanningProgressCallback({}); }
             } planningProgressReset{m_machineSession.driver()};
 
+            // A fault event can precede the final drain and ownership handoff.
+            bool backendFaulted = false;
             for(;;) {
                 lock.lock();
                 applyLatestTimedBackendSnapshot();
@@ -1872,8 +1874,7 @@ private:
                     backendObservation.state = m_snapshot.trajectoryBackendState;
                     backendObservation.commanded.position = m_snapshot.machinePosition;
                 }
-                auto backendFaulted = backendObservation.state
-                    == ngc::BackendState::Faulted;
+                backendFaulted |= backendObservation.state == ngc::BackendState::Faulted;
                 auto backendUnavailable = false;
                 const auto joining = m_join;
                 const auto backendWorkAllowed = !m_runtime.executorBatchActive();

@@ -291,7 +291,7 @@ namespace ngc {
             auto &update = result.update;
             const bool terminating = update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Error;
-            if ((terminating && !m_driver.windowOutstanding()) || update.state == ProgramOperationState::Completed) {
+            if (!m_driver.windowEnabled() && (terminating || update.state == ProgramOperationState::Completed)) {
                 return result;
             }
             if (!backendWorkAllowed()) {
@@ -319,7 +319,7 @@ namespace ngc {
                 });
             }, [&](const SelectedExecutionEffect &effect) {
                 withPresentationLock([&] { m_presentationTracker.observeSelected(effect); });
-            }, terminating || m_programExecution.stopRequested());
+            }, terminating || m_programExecution.stopRequested() || snapshot.state == BackendState::Faulted);
             if (!alreadyReported && m_driver.protectedFailure()) {
                 const auto &cause = *m_driver.protectedFailure();
                 if (!m_driver.failureAlreadyReported()) {
@@ -327,15 +327,23 @@ namespace ngc {
                 }
                 result.effects.statusMessages.push_back({InterpreterStatusKind::Error, cause});
             }
+            bool orderedComplete = true;
             withPresentationLock([&] {
                 (void)applyProgramPresentationUpdate();
+                if (m_driver.epochDrained()) {
+                    orderedComplete = m_presentationTracker.orderedCommandsComplete();
+                }
             });
-            m_programExecution.observeDriverState();
+            m_programExecution.observeDriverState(orderedComplete);
             update = programOperationUpdate();
             if (m_driver.windowOutstanding() && (update.state == ProgramOperationState::StopComplete
                     || update.state == ProgramOperationState::Error)) {
                 update.state = ProgramOperationState::Holding;
                 return result;
+            }
+            if (m_driver.windowEnabled() && (update.state == ProgramOperationState::Completed
+                    || update.state == ProgramOperationState::StopComplete || update.state == ProgramOperationState::Error)) {
+                withPresentationLock([&] { m_presentationTracker.finishOrderedProgram(); });
             }
             if (update.state == ProgramOperationState::Paused
                 || update.state == ProgramOperationState::StopComplete
@@ -348,7 +356,7 @@ namespace ngc {
 
                 return result;
             }
-            if (m_programExecution.stopRequested() || m_driver.state() == PreparedDriverState::Completed) {
+            if (m_programExecution.stopRequested() || m_driver.epochFence() || m_driver.state() == PreparedDriverState::Completed) {
                 return result;
             }
             for (std::size_t fill = 0; fill < pumpLimit; ++fill) {

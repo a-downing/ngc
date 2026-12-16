@@ -280,6 +280,24 @@ namespace ngc {
         m_retiredChunks.insert(key);
     }
 
+    void PresentationTracker::finishOrderedProgram() {
+        // Keep earned flags and diagnostic history. Command IDs start over
+        // even when the next MDI preserves the current presentation.
+        m_completedThrough = 0;
+        m_orderedClosures.clear();
+        m_markerPresentations.clear();
+        m_blockChunks.clear();
+        m_deferredCompletedBlocks.clear();
+        m_completionOrder.clear();
+        m_nextCompletion = 0;
+        m_retiredChunks.clear();
+        m_interpretedBlocks.clear();
+        for (auto &[key, chunk] : m_chunks) {
+            chunk.completedBlocks.clear();
+            chunk.command.reset();
+        }
+    }
+
     void PresentationTracker::completeDeferredBlocks() {
         for (const auto &[order, block] : m_deferredCompletedBlocks) {
             completeBlock(block);

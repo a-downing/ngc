@@ -31,7 +31,7 @@ namespace ngc {
         void begin(EpochId epoch);
         void service(const ExecutionSnapshot &snapshot, bool shutdownRequested);
         void observeBackendEvent(const ExecutionEvent &event);
-        void observeDriverState();
+        void observeDriverState(bool orderedComplete = true);
         void finish();
 
         [[nodiscard]] ProgramExecutionState state() const;
@@ -61,6 +61,9 @@ namespace ngc {
         mutable std::mutex m_mutex;
         ProgramExecutionState m_state = ProgramExecutionState::Inactive;
         EpochId m_epoch = 0;
+        // A matching latest-value acknowledgement survives delayed event drains.
+        DemandGeneration m_stationaryGeneration = 0;
+        bool m_backendTerminated = false;
         bool m_stopRequested = false;
         bool m_programPaused = false;
         bool m_feedHoldInProgress = false;

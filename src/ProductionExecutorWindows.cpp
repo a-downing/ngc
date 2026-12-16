@@ -45,12 +45,96 @@ namespace ngc {
         return m_sharedWindows ? m_windowStorage.get() : nullptr;
     }
 
+    std::uint64_t ProductionExecutorCore::WindowRuntime::registerEpoch(EpochId epoch, DemandGeneration previous) noexcept {
+        if (!epoch || registered.load(std::memory_order_acquire) || !fences.empty() || closed(epoch) || ownership() != WindowOwnership::Legacy) {
+            return 0;
+        }
+        precedingDemand.store(previous, std::memory_order_relaxed);
+        registered.store(epoch, std::memory_order_release);
+
+        return sessionId;
+    }
+
+    void ProductionExecutorCore::WindowRuntime::cancelRegistration(EpochId epoch) noexcept {
+        registered.compare_exchange_strong(epoch, 0);
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::pollFence(ExecutionEpochFence &fence) noexcept {
+        if (!fences.tryPop(fence)) {
+            return false;
+        }
+        registered.store(0, std::memory_order_release);
+
+        return true;
+    }
+
+    bool ProductionExecutorCore::registeredProgram() const noexcept {
+        return m_sharedWindows && m_snapshot.epoch && m_windowStorage->registered.load(std::memory_order_acquire) == m_snapshot.epoch;
+    }
+
+    void ProductionExecutorCore::rememberPartial() noexcept {
+        if (m_active && registeredProgram() && !m_windowStorage->partial.chunk) {
+            if (executingPlan() && !m_snapshot.activeSpan) {
+                m_windowStorage->partial = {m_snapshot.activeChunk, activeChunk().normalMotion[0].id, 0};
+            } else {
+                m_windowStorage->partial = {m_snapshot.activeChunk, m_snapshot.activeSpan, m_snapshot.spanProgress};
+            }
+        }
+    }
+
+    void ProductionExecutorCore::sealProgram() noexcept {
+        auto &w = *m_windowStorage;
+        const auto epoch = w.registered.load(std::memory_order_acquire);
+        if (!epoch || w.closed(epoch)) {
+            return;
+        }
+
+        EpochResult result;
+        if (m_snapshot.state == BackendState::Faulted) {
+            result = EpochResult::Faulted;
+            discardExecution();
+        } else if (!m_demandEstablished || m_demand.generation <= w.precedingDemand.load(std::memory_order_relaxed)
+                || !m_snapshot.demandAccepted || hasExecution()) {
+            return;
+        } else if (m_demand.mode == ExecutorDemandMode::Disabled && m_snapshot.state == BackendState::Disabled) {
+            result = EpochResult::Disabled;
+        } else if (m_snapshot.epoch != epoch || m_demand.epoch != epoch || !stationary() || m_snapshot.state != BackendState::Held) {
+            return;
+        } else if (m_demand.mode == ExecutorDemandMode::Stop) {
+            result = EpochResult::Stopped;
+            discardExecution();
+        } else if (w.phase == WindowPhase::FailedRest && w.failedEpoch == epoch) {
+            result = EpochResult::PlanningFailed;
+        } else if (m_demand.mode == ExecutorDemandMode::Idle && !m_windows && !m_queuedExecutionItems.load(std::memory_order_acquire)) {
+            result = EpochResult::Completed;
+        } else {
+            return;
+        }
+
+        // Close admission before returning any last submitted work. The
+        // release of the fence orders every channel, including fault paths
+        // that bypass ordinary servo ingress.
+        w.sealedGeneration = m_demand.generation;
+        w.sealed.store(epoch, std::memory_order_release);
+        if (m_windows) {
+            serviceWindowFailure();
+            w.pool.admit({});
+        }
+        if (result != EpochResult::Completed) {
+            discardIngress();
+        }
+        const auto request = result == EpochResult::PlanningFailed ? w.failedRequest : 0;
+        if (!w.fences.tryPush({w.sessionId, epoch, result, m_demand.generation, request, std::exchange(w.partial, {})})) {
+            std::terminate();
+        }
+    }
+
     bool ProductionExecutorCore::legacyPublicationAllowed() const noexcept {
         return !m_windowStorage || m_windowStorage->ownership() == WindowOwnership::Legacy;
     }
 
     std::uint64_t ProductionExecutorCore::WindowRuntime::requestFailure(WindowFailureTarget target) noexcept {
-        if (ownership() != WindowOwnership::Windows || target.epoch != ownedEpoch || outstandingFailure
+        if (ownership() != WindowOwnership::Windows || target.epoch != ownedEpoch || !publicationAllowed(target.epoch) || outstandingFailure
                 || lastRequest == UINT64_MAX || !requests.tryPush({target, lastRequest + 1})) {
             return 0;
         }
@@ -69,7 +153,7 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::WindowRuntime::requestWindows(const EpochId epoch) noexcept {
-        if (!epoch || ownership() != WindowOwnership::Legacy || epoch == failedEpoch) {
+        if (!epoch || ownership() != WindowOwnership::Legacy || epoch == failedEpoch || !publicationAllowed(epoch)) {
             return false;
         }
         requestedEpoch = epoch;
@@ -90,7 +174,7 @@ namespace ngc {
 
     std::expected<PlanningWindowPool::Handle, PlanningWindowPool::Failure> ProductionExecutorCore::WindowRuntime::reserve(
             std::shared_ptr<const PlannedExecution> plan, const Pool::Identity id) {
-        if (ownership() != WindowOwnership::Windows || id.epoch != ownedEpoch) {
+        if (ownership() != WindowOwnership::Windows || id.epoch != ownedEpoch || !publicationAllowed(id.epoch)) {
             return std::unexpected(Pool::Failure{Pool::Status::Stale});
         }
 
@@ -183,6 +267,7 @@ namespace ngc {
         w.supply.reset();
         w.phase = WindowPhase::FailedRest;
         m_outputState = {};
+        w.failedRequest = w.failure->request;
         reportWindowFailure(WindowFailureStatus::AtRest);
     }
 
@@ -225,7 +310,7 @@ namespace ngc {
     void ProductionExecutorCore::serviceWindows() noexcept {
         auto &w = *m_windows;
         serviceWindowFailure();
-        if (w.failedEpoch && w.failedEpoch == w.ownedEpoch) {
+        if (w.closed(w.ownedEpoch) || (w.failedEpoch && w.failedEpoch == w.ownedEpoch)) {
             if (const auto ready = w.pool.ready()) {
                 w.pool.revoke(*ready);
             }

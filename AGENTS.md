@@ -601,6 +601,16 @@ ownership handoff before terminal cleanup. Reconcile the interpreter to
 the acknowledged stationary position. Producer cancellation alone must
 never abandon protected motion.
 
+In opt-in shared Simulation, one executor fence covers the entire Program
+or MDI epoch, including legacy items and every window ownership transition.
+Request final Idle before waiting for normal closure. Acquire the matching
+fence before the final drain of ordered effects and dispositions. Join that
+drain and ownership handoff with the matching terminal acknowledgement in
+either observation order before releasing the operation. Supply rest never
+seals an epoch. Reject sealed work and discard abandoned obligations without
+crediting partial or unentered commands. Keep protective actions independent
+of reader progress.
+
 PathTempo owns continuous scalar timing. NGC supplies ordered timing pieces with differential stations and boundary PVA, then materializes the scalar law into axis-space execution polynomials. Continuous timing must enforce programmed feed, aggregate path limits, per-axis limits, coupled acceleration `q' a + q'' v^2`, and coupled jerk `q' j + 3 q'' v a + q''' v^3`. PathTempo always applies its sampled differential-station corrections during the initial timing passes using the configured limits without caller-side derating. NGC then adaptively constructs local-coordinate endpoint-PVA quintics for all normal continuous motion, certifies their derivative-control bounds and ordered geometry, returns unresolved per-piece corrections to PathTempo in one batch, and emits the complete verified quintic sequence only after the corrected solve converges. NGC's materializer and final packet gates allow a one-percent verification tolerance above configured aggregate and per-axis acceleration and jerk limits; velocity uses only a `1e-7` relative numerical ratio tolerance. A sub-servo quintic that exceeds the tolerated pointwise jerk limit may pass only when its complete acceleration-control hull proves that the resulting acceleration excursion fits within the same tolerated servo-period jerk budget. NGC's emitted-polynomial extrema, C2 continuity, capacity, activation ownership, and stop safety remain final gates. Exact-stop normal motion and every stop tail remain cubics padded into the same degree-aware representation and use the same one-percent dynamic-limit verification tolerance. Bounded planning resource exhaustion is a detailed fatal error, not permission to publish partial or unproved work.
 
 Production `PlanChunk` values carry a fixed-capacity ordered array of generic execution markers. Each marker contains only an opaque ID, normal-span ordinal, and normalized span parameter. `MotionBackend` emits the opaque marker event when its actual normal-trajectory cursor crosses that parameter, including every ordered marker crossed in one servo tick. Feed hold and resume preserve the marker cursor, so they neither emit a marker early nor repeat it. The NRT execution driver maps marker IDs to presentation state; G-code commands, presentation objects, and UI state never enter the backend. Marker capacity exhaustion is fatal planning evidence, not permission to activate early or drop an event. Production activation does not require polynomial splitting.

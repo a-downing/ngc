@@ -3,6 +3,18 @@
 #include "machine/PlanningWindowPool.h"
 
 namespace ngc {
+    enum class EpochResult { Completed, Stopped, PlanningFailed, Disabled, Faulted };
+
+    struct ExecutionEpochFence {
+        std::uint64_t session;
+        EpochId epoch;
+        EpochResult result;
+        DemandGeneration generation;
+        std::uint64_t failureRequest;
+        // Remaining legacy items are abandoned. Only this one may have entered.
+        PlanningWindowPool::Cursor partial;
+    };
+
     enum class WindowPhase { None, Normal, Alternative, Terminal, SupplyHeld, FailedRest };
 
     enum class WindowFailureScope { Initial, Moving, Restart, Epoch };
@@ -56,6 +68,10 @@ namespace ngc {
         using Pool = PlanningWindowPool;
 
         virtual ~PlanningWindowBackend() = default;
+        // One reserved fence per shared program, independent of chain ownership.
+        virtual std::uint64_t registerEpoch(EpochId epoch, DemandGeneration previous) noexcept = 0;
+        virtual void cancelRegistration(EpochId epoch) noexcept = 0;
+        virtual bool pollFence(ExecutionEpochFence &fence) noexcept = 0;
         virtual WindowOwnership ownership() const noexcept = 0;
         // One outstanding request. Zero means the request was not submitted.
         virtual std::uint64_t requestFailure(WindowFailureTarget target) noexcept = 0;

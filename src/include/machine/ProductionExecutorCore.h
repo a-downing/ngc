@@ -179,9 +179,30 @@ namespace ngc {
     private:
         using Pool = PlanningWindowPool;
         struct WindowRuntime final : PlanningWindowBackend {
-            WindowRuntime(std::uint64_t session, double period) : pool(session, period) {}
+            WindowRuntime(std::uint64_t session, double period) : sessionId(session), pool(session, period) {}
 
             ~WindowRuntime() override;
+
+            const std::uint64_t sessionId;
+            std::atomic<EpochId> registered{0};
+            std::atomic<DemandGeneration> precedingDemand{0};
+            std::atomic<EpochId> closing{0};
+            std::atomic<EpochId> sealed{0};
+            SpscChannel<ExecutionEpochFence, 1> fences;
+            DemandGeneration sealedGeneration = 0;
+            std::uint64_t failedRequest = 0;
+            Pool::Cursor partial{};
+
+            std::uint64_t registerEpoch(EpochId epoch, DemandGeneration previous) noexcept override;
+            void cancelRegistration(EpochId epoch) noexcept override;
+            bool pollFence(ExecutionEpochFence &fence) noexcept override;
+            bool closed(EpochId epoch) const noexcept { return epoch && epoch <= sealed.load(std::memory_order_acquire); }
+
+            bool publicationAllowed(EpochId epoch) const noexcept {
+                const auto live = registered.load(std::memory_order_acquire);
+
+                return (!live || live == epoch) && epoch != closing.load(std::memory_order_acquire) && !closed(epoch);
+            }
 
             WindowOwnership ownership() const noexcept override { return owner.load(std::memory_order_acquire); }
             std::uint64_t requestFailure(WindowFailureTarget target) noexcept override;
@@ -190,7 +211,9 @@ namespace ngc {
             bool requestLegacy(EpochId epoch, std::uint64_t completedSupply) noexcept override;
             std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) override;
             Pool::Status stage(Pool::Handle handle, unsigned index) override { return pool.stage(handle, index); }
-            Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) override { return pool.commit(handle, planner); }
+            Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) override {
+                return publicationAllowed(ownedEpoch) ? pool.commit(handle, planner) : Pool::Status::Stale;
+            }
             Pool::Status cancel(Pool::Handle handle) noexcept override { return pool.cancel(handle); }
             bool returned(Pool::Handle handle) const noexcept override { return pool.returned(handle); }
             bool poll(Pool::Disposition &result, std::shared_ptr<const PlannedExecution> &associations) noexcept override {
@@ -229,6 +252,9 @@ namespace ngc {
         WindowRuntime *m_windows = nullptr;
         bool m_sharedWindows = false;
 
+        bool registeredProgram() const noexcept;
+        void rememberPartial() noexcept;
+        void sealProgram() noexcept;
         bool legacyPublicationAllowed() const noexcept;
         void serviceWindowOwnership() noexcept;
 

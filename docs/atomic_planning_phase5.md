@@ -1,4 +1,4 @@
-# Phase 5 implementation through Stage 5.5
+# Phase 5 implementation through Stage 5.6
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Coordinator](../src/WindowPlanningCoordinator.cpp) / [Tests](../src/PlanningWindowPoolTests.cpp)
 
@@ -16,7 +16,7 @@ Physical associations borrow both routes from a pinned immutable plan before com
 
 Prepared command IDs increase in interpreter order within the epoch. Block closures carry the latest issued ID, including when the corresponding geometry has yet to be published. A retained final section completes its source. A junction blend or cluster spline completes the represented sources through the penultimate source at its endpoint, leaving the outgoing anchor open. An interior partition transfers that endpoint to the right piece. The compiler maps completion to the packet containing the last execution span of the owning timing piece. This conservative rule can delay a cluster's block closures until its final packet. The presentation tracker applies activation at the selected marker and drains eligible closures in interpreter return order.
 
-The driver releases the chain after terminal rest or confirmed exhaustion at supply rest, once selected effects and tickets drain and the servo acknowledges legacy ownership. The session still requires the final Idle acknowledgement. Epoch fencing and Machine transport remain deferred.
+The driver releases the chain after terminal rest or confirmed exhaustion at supply rest, once selected effects and tickets drain and the servo acknowledges legacy ownership. The session still requires the final Idle acknowledgement. Machine transport remains deferred.
 
 ## Stage 5.4 stationary recovery
 
@@ -39,6 +39,16 @@ The shared [window endpoint](../src/include/machine/PlanningWindowBackend.h) ass
 A current request produces `Latched`, then `AtRest` or `Interrupted`. The latch inhibits admission, activation and restart. The executor returns unentered work and continues the selected normal route through its own alternative or terminal endpoint. Feed Hold suspends this cursor until explicit Resume. Stop, disable, emergency stop and backend faults retain priority. The commanded spindle output remains in force while completing trusted motion. Failed rest establishes safe outputs even if the failure arrives during a supply wait.
 
 The [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) stops the producer on confirmed failure and continues draining selected effects. A failed rest reply carries the epoch, request, window, final physical branch and commanded PVA. For entered work it must agree with ordered route completion. Before initial activation there are no selected effects. Return to legacy ownership requires all tickets and effects drained and the failure transaction settled. No barrier is released by failure. The session reports the cause when latched, retains control while moving or paused and reconciles the canonical pose after joining the producer. A failed operation can leave the backend powered and stationary. The failure reply does not provide a general epoch fence.
+
+## Stage 5.6 epoch fencing
+
+The shared Simulation [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) registers a Program or MDI epoch before requesting Run. Registration records the preceding demand generation because the power-on Idle can have the first program's epoch number. One epoch can include several window chains, exact stops, probes or no motion. Window ownership changes do not end it.
+
+The [executor](../src/ProductionExecutorWindows.cpp) seals the epoch once. Normal completion requests Idle after the driver completes. A consumed Stop or disable closes publication while protective motion continues. A latched planning failure retains its protected route and seals at failed rest. Faults and emergency stop take priority. Feed Hold, M0, supply rest and terminal window rest produce no fence. The executor rejects fresh Run for a sealed epoch and preserves the original acknowledgement across repeated demand convergence.
+
+One dedicated SPSC entry carries the session, epoch, outcome, demand generation, applicable failure request and any partially executed legacy cursor. The executor publishes it after final effects and dispositions, independently of ordinary ring capacity. Window tickets retain their own route cursors. During shared execution a controlled Stop returns partial and unentered legacy items without successful retirement. The remaining associations after the executed prefix are abandoned. An aborted probe cannot release its barrier. The ordinary executor retains its original retirement contract.
+
+The driver acquires the fence before its final drain. This orders earlier writes across the independent channels. A poll that found a channel empty before acquisition cannot serve as the final drain. Continue polling failure replies, dispositions and route effects through acknowledged return to legacy ownership. Preserve earned completion, discard unresolved closures without completing them and require the matching terminal observation before returning the operation result. The [controller](../src/ProgramExecutionController.cpp) can retain the acknowledgement first or wait for it after the drain. Protected failure still needs the matched AtRest transaction and verified selected endpoint. A later Stop needs its own stationary acknowledgement even if Idle or failed rest has already sealed the epoch.
 
 ## Using the coordinator
 
@@ -66,3 +76,5 @@ The same target drives shared Simulation through uninterrupted rolling execution
 Deterministic restart tests cover observed and coalesced Hold/Run changes, private cancellation, ready revocation, renewed authorization, replay rejection, invalid rest evidence, Stop on either side of activation and disable. Driver tests force repeated starvation with delayed drains, check ordered logical markers and nested completion, and deliver either more geometry or an end after an empty open remainder.
 
 Protected failure tests step the executor before and after B, during the alternative, at supply rest, before initial activation and during terminal execution. They withhold reply and route drains, revoke a ready successor, exercise protective overrides and check safe outputs. Driver tests force an infeasible continuation with a soft limit and exercise Feed Hold and Resume during protected motion. Stream failure at S cancels a private restart or revokes an admitted restart without adding execution credit. Session tests run a real interpreter error during motion through failed rest or operator Stop, check chronological reporting and canonical reconciliation, and admit a subsequent epoch.
+
+Epoch tests deliver the terminal snapshot and drain in both orders across repeated empty, stopped, exact-stop and probe programs. Core tests withhold event and disposition drains, check the executed prefix and partial cursor against queued work, reject late commits and Run, and verify one fence for protected failure, disable, faults and emergency stop. Supply hold retains its epoch until explicit closure.
