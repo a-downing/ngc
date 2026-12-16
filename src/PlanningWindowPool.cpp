@@ -5,6 +5,7 @@
 #include <deque>
 #include <exception>
 #include <limits>
+#include <ranges>
 #include <unordered_set>
 
 #include "ExecutionItemOperations.h"
@@ -109,14 +110,17 @@ namespace ngc {
         };
 
         template<typename Records>
-        bool associationsMatch(const PlanChunk *chunks, const unsigned count, const Records &records,
+        bool associationsMatch(const auto &chunks, const unsigned count, const Records &records,
                 const std::vector<TimedCommandActivation> &activations) {
             std::size_t next = 0;
             std::vector<bool> seen(records.size());
             for (unsigned i = 0; i < count; ++i) {
                 const auto &chunk = chunks[i];
+                if (!chunk.markers.validSize() || !chunk.normalMotion.validSize()) {
+                    return false;
+                }
                 for (const auto &marker : chunk.markers) {
-                    if (next == activations.size()) {
+                    if (next == activations.size() || marker.span >= chunk.normalMotion.size) {
                         return false;
                     }
                     const auto &a = activations[next++];
@@ -344,26 +348,26 @@ namespace ngc {
         : m_session(session), m_tick(maximumReferenceSecondsPerTick), m_slots(std::make_unique<Slot[]>(SLOTS)) {
     }
 
-    std::expected<Pool::Handle, Pool::Failure> Pool::reserve(std::shared_ptr<const PlannedExecution> plan, const Identity id) {
-        if (m_closed) {
-            return std::unexpected(Failure{Status::Closed});
-        }
-        if (m_peer || !plan || !plan->window || plan->items.empty()) {
+    static std::expected<window_transport::Reserve, Pool::Failure> describePlan(const PlannedExecution &plan, const Pool::Identity id) {
+        using Failure = Pool::Failure;
+        using Status = Pool::Status;
+        using Entry = Pool::Entry;
+        if (!plan.window || plan.items.empty()) {
             return std::unexpected(Failure{Status::Invalid});
         }
-        const auto &window = *plan->window;
+        const auto &window = *plan.window;
         const auto &stop = window.alternative;
         if (window.epoch != id.epoch || window.id != id.window || (stop && stop->chunks.empty())
                 || (id.entry == Entry::Moving && window.predecessor != id.predecessor)
                 || (id.entry != Entry::Moving && window.predecessor)) {
             return std::unexpected(Failure{Status::Invalid});
         }
-        const auto count = plan->items.size() + (stop ? stop->chunks.size() : 0);
-        if (count > CHUNKS) {
-            return std::unexpected(Failure{Status::ChunkCapacity, count, CHUNKS});
+        const auto count = plan.items.size() + (stop ? stop->chunks.size() : 0);
+        if (count > Pool::CHUNKS) {
+            return std::unexpected(Failure{Status::ChunkCapacity, count, Pool::CHUNKS});
         }
         std::size_t markers = 0;
-        for (const auto &item : plan->items) {
+        for (const auto &item : plan.items) {
             const auto *chunk = std::get_if<PlanChunk>(&item);
             if (!chunk) {
                 return std::unexpected(Failure{Status::Invalid});
@@ -375,15 +379,46 @@ namespace ngc {
                 markers += chunk.markers.size;
             }
         }
-        if (markers > MARKERS) {
-            return std::unexpected(Failure{Status::MarkerCapacity, markers, MARKERS});
+        if (markers > Pool::MARKERS) {
+            return std::unexpected(Failure{Status::MarkerCapacity, markers, Pool::MARKERS});
         }
-        const window_transport::Reserve request{
-            id, static_cast<unsigned>(plan->items.size()), static_cast<unsigned>(count - plan->items.size()),
-            window.entry, window.normalExit, stop ? stop->rest : window.normalExit,
-            std::get<PlanChunk>(plan->items.front()).predecessorBranch};
 
-        return reserveSlot(request, std::move(plan));
+        return window_transport::Reserve{
+            id, static_cast<unsigned>(plan.items.size()), static_cast<unsigned>(count - plan.items.size()),
+            window.entry, window.normalExit, stop ? stop->rest : window.normalExit,
+            std::get<PlanChunk>(plan.items.front()).predecessorBranch};
+    }
+
+    std::expected<Pool::Handle, Pool::Failure> Pool::reserve(std::shared_ptr<const PlannedExecution> plan, const Identity id) {
+        if (m_closed) {
+            return std::unexpected(Failure{Status::Closed});
+        }
+        if (m_peer || !plan) {
+            return std::unexpected(Failure{Status::Invalid});
+        }
+        const auto request = describePlan(*plan, id);
+        if (!request) {
+            return std::unexpected(request.error());
+        }
+
+        return reserveSlot(*request, std::move(plan));
+    }
+
+    std::expected<window_transport::Reserve, Pool::Failure> window_transport::describe(const PlannedExecution &plan, const Pool::Identity id) {
+        auto request = describePlan(plan, id);
+        if (!request) {
+            return request;
+        }
+        const auto normal = plan.items | std::views::transform([](const auto &item) -> const PlanChunk & {
+            return std::get<PlanChunk>(item);
+        });
+        const auto &stop = plan.window->alternative;
+        if (!associationsMatch(normal, request->normal, plan.inputs, plan.activations)
+                || (stop && !associationsMatch(stop->chunks, request->alternative, stop->geometry.commands, stop->activations))) {
+            return std::unexpected(Pool::Failure{Pool::Status::Invalid});
+        }
+
+        return request;
     }
 
     std::expected<Pool::Handle, Pool::Failure> Pool::reserveSlot(const window_transport::Reserve &request,

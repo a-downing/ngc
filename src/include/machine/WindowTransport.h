@@ -58,6 +58,9 @@ namespace ngc::window_transport {
         MotionState rest;
         BranchSequence predecessor;
     };
+    // NRT only. Both publication paths describe the same immutable plan.
+    std::expected<Reserve, Pool::Failure> describe(const PlannedExecution &plan, Pool::Identity id);
+
     struct Finish {
         Pool::Handle handle;
         // Commit and cancellation both follow all prior indexed writes.

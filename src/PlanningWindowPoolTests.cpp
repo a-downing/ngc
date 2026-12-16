@@ -1,6 +1,7 @@
 #include "machine/PlanningWindowPool.h"
 #include "machine/WindowTransport.h"
 #include "machine/WindowPeerBridge.h"
+#include "machine/WindowFrontendProxy.h"
 #include "machine/PreparedTrajectoryExecutionDriver.h"
 #include "machine/PresentationTracker.h"
 #include "machine/MachineSession.h"
@@ -2275,6 +2276,309 @@ namespace {
         }
     };
 
+    using Proxy = transport::FrontendProxy;
+    struct ProxyFixture {
+        static constexpr transport::Connection connection{17, transport::Mode::Shared, 0.001};
+        std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Shared);
+        transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
+        Proxy proxy{*channels, connection, {connection}};
+        transport::Sequence legacy = 0;
+
+        void pump(unsigned passes = 1) {
+            for (unsigned i = 0; i < passes; ++i) {
+                check(bridge.service({1, 1}), "proxy peer service");
+            }
+        }
+
+        template<typename T>
+        T take() {
+            const auto delivery = proxy.service(legacy);
+            check(delivery && std::holds_alternative<T>(*delivery), "unexpected proxy delivery");
+
+            return std::get<T>(*delivery);
+        }
+
+        transport::Reply reply(Status status = Status::Ok) {
+            const auto result = take<transport::Reply>();
+            check(result.status == status, "proxy reply status");
+
+            return result;
+        }
+
+        void drainLegacy() {
+            ExecutionEvent event;
+            while (core->tryTakeEvent(event)) {
+                ++legacy;
+            }
+        }
+
+        explicit ProxyFixture(bool windows = true) {
+            check(proxy.registerEpoch(1, 0, {}) == Status::Ok && proxy.enter({}) != Status::Ok, "registration pending");
+            pump();
+            reply();
+            demand(*core, 1, ExecutorDemandMode::Run);
+            if (windows) {
+                check(proxy.enter({1, 1}) == Status::Ok && bridge.service({1, 0}), "post frontend entry");
+                core->serviceImmediate();
+                take<std::monostate>();
+                pump();
+                core->serviceImmediate();
+                pump();
+                check(reply().owner == WindowOwnership::Windows, "proxy ownership");
+            }
+        }
+
+        Pool::Handle reserve(const Plan &plan) {
+            check(proxy.reserve(plan, identity(plan)).status == Status::Ok, "proxy reserve");
+            pump();
+
+            return reply().handle;
+        }
+
+        Pool::Handle upload(const Plan &plan) {
+            const auto handle = reserve(plan);
+            for (unsigned i = 0; i < size(plan); ++i) {
+                check(proxy.stage(handle, i) == Status::Ok, "proxy stage");
+                pump();
+            }
+            check(proxy.finish(handle, false) == Status::Ok && proxy.finish(handle, true) == Status::Busy, "one pending Finish");
+            pump();
+
+            return handle;
+        }
+
+        void leave(transport::Sequence completedSupply = 0) {
+            check(proxy.leave(completedSupply) == Status::Ok, "proxy leave");
+            pump();
+            core->serviceImmediate();
+            pump();
+            drainLegacy();
+            check(reply().owner == WindowOwnership::Legacy, "proxy legacy acknowledgement");
+        }
+    };
+
+    void proxyHandoff(const Fixture &f) {
+        ProxyFixture b(false);
+        auto &proxy = b.proxy;
+        b.core->serviceImmediate();
+        const auto plan = timed(f, 1, 0, 0.002);
+        check(b.core->tryPublish(plan->items.front()) == PublishResult::Published, "proxy legacy publication");
+        // Include the one-second legacy stop tail.
+        for (unsigned i = 0; i < 1003; ++i) {
+            b.core->servoTick();
+        }
+        ExecutionEvent event;
+        unsigned held = 0;
+        while (b.core->tryTakeEvent(event)) {
+            ++held;
+        }
+        check(held && proxy.enter({1, 0}) == Status::Ok, "entry with outstanding legacy effects");
+        b.pump();
+        b.core->serviceImmediate();
+        b.pump();
+        b.legacy = held - 1;
+        b.take<std::monostate>();
+        check(proxy.reserve(f.first, identity(f.first)).status != Status::Ok, "handoff crossed legacy effect");
+        b.legacy = held;
+        check(b.reply().owner == WindowOwnership::Windows, "missing frontend entry");
+
+        check(proxy.requestFailure({1, WindowFailureScope::Moving, 9}).value() == 1, "obsolete failure");
+        b.pump();
+        b.core->servoTick();
+        b.pump();
+        check(b.take<WindowFailureReply>().status == WindowFailureStatus::Stale, "stale failure blocked publication");
+        check(proxy.requestFailure({1, WindowFailureScope::Epoch}).value() == 2, "fresh failure");
+        b.pump();
+        b.bridge.quiesce();
+        b.pump();
+        check(b.take<WindowFailureReply>().status == WindowFailureStatus::Interrupted && !proxy.drained(),
+            "quiescence manufactured protected rest");
+        b.take<std::monostate>();
+        check(!proxy.service(held - 1), "accepted regressing delivery count");
+    }
+
+    void proxySelection(const Fixture &f) {
+        for (const bool late : {false, true}) {
+            ProxyFixture b;
+            const auto first = timed(f, 1, 1, 0.002);
+            const auto next = timed(f, 1, 0, 0.002, 2);
+            const auto a = b.upload(first);
+            b.reply();
+            b.core->servoTick();
+            b.pump(2);
+            check(b.take<Proxy::Disposition>().value.status == Status::Ok
+                && b.proxy.reserve(next, identity(next)).status == Status::Busy, "admission allowed speculation");
+            check(b.take<Proxy::Disposition>().value.status == Status::Activated, "missing initial activation");
+            const auto n = b.reserve(next);
+            check(b.proxy.stage(n, 0) == Status::Ok, "stage successor");
+            b.pump();
+            if (late) {
+                for (unsigned i = 0; i < 3; ++i) {
+                    b.core->servoTick();
+                }
+            }
+            check(b.proxy.finish(n, false) == Status::Ok, "post moving Finish");
+            b.pump();
+            b.reply();
+            for (unsigned i = 0; i < 4; ++i) {
+                b.core->servoTick();
+            }
+            b.pump(16);
+            for (unsigned i = 0; i < 11; ++i) {
+                if (!late && i == 2) {
+                    check(b.take<Proxy::Disposition>().value.status == Status::Ok, "successor admission order");
+                }
+                if (!late && i == 5) {
+                    check(b.take<Proxy::Disposition>().value.status == Status::Retired
+                        && b.take<Proxy::Disposition>().value.status == Status::Activated, "moving activation dependencies");
+                }
+                const auto event = b.take<WindowEvent>();
+                check(event.window == (late || i < 5 ? 1 : 2), "effects from unselected window");
+                if (i == 3) {
+                    check(std::get<WindowDecision>(event.effect).choice == (late ? WindowChoice::Alternative : WindowChoice::Successor),
+                        "frontend moving decision");
+                }
+            }
+            check(b.take<Proxy::Disposition>().value.status == Status::Retired, "missing selected retirement");
+            if (late) {
+                const auto stale = b.take<Proxy::Disposition>();
+                check(stale.value.status == Status::Stale && stale.associations == next, "late work earned credit");
+            }
+            check(b.proxy.returned(a) && b.proxy.returned(n) && !b.proxy.drained(), "storage return sealed epoch");
+            b.take<std::monostate>();
+            b.leave(late ? 1 : 0);
+            demand(*b.core, 2, ExecutorDemandMode::Idle);
+            b.core->serviceImmediate();
+            b.pump();
+            b.drainLegacy();
+            check(b.take<ExecutionEpochFence>().result == EpochResult::Completed && b.proxy.drained(), "proxy normal drain");
+        }
+    }
+
+    void proxyPressure(const Fixture &f) {
+        ProxyFixture b;
+        auto &proxy = b.proxy;
+        auto plan = timed(f, 32, 1, 0.001);
+        std::weak_ptr<const PlannedExecution> retained = plan;
+        const auto handle = b.upload(plan);
+        plan.reset();
+        BridgeFixture::OrderedReply delayed;
+        check(ipcTryPop(b.channels->replies, delayed), "delay Finish");
+        for (unsigned i = 0; i < 16; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(70);
+        b.take<std::monostate>();
+        check(proxy.requestFailure({1, WindowFailureScope::Moving, 1}).value() == 1
+            && !proxy.requestFailure({1, WindowFailureScope::Epoch}), "independent failure ticket");
+        b.pump();
+        for (unsigned i = 0; i < 20; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(3);
+        b.take<std::monostate>();
+        WindowSnapshot snapshot;
+        check(proxy.snapshot(snapshot) && snapshot.phase == WindowPhase::FailedRest && proxy.returned(handle)
+            && !retained.expired() && !proxy.drained() && b.core->outputState().safeOutputsRequired,
+            "snapshot or return settled undelivered plan");
+        check(ipcTryPush(b.channels->replies, delayed), "release Finish");
+        b.reply();
+        for (auto status : {Status::Ok, Status::Activated}) {
+            const auto d = b.take<Proxy::Disposition>();
+            check(d.value.status == status && d.associations == retained.lock(), "admission before activation");
+        }
+        for (unsigned i = 0; i < 166; ++i) {
+            b.pump();
+            if (i == 82) {
+                check(b.take<WindowFailureReply>().status == WindowFailureStatus::Latched, "latch dependencies");
+            }
+            check(b.take<WindowEvent>().window == 1 && !retained.expired(), "premature association release");
+        }
+        check(b.take<Proxy::Disposition>().value.status == Status::Retired, "retirement dependencies");
+        check(retained.expired() && b.take<WindowFailureReply>().status == WindowFailureStatus::AtRest, "failed rest dependencies");
+        const auto fence = b.take<ExecutionEpochFence>();
+        check(fence.result == EpochResult::PlanningFailed && fence.failureRequest == 1 && !proxy.drained(), "seal before ownership return");
+        b.leave();
+        check(proxy.drained(), "proxy failed drain");
+        b.take<std::monostate>();
+    }
+
+    void proxyInterrupted(const Fixture &f) {
+        ProxyFixture b;
+        auto &proxy = b.proxy;
+        const auto plan = timed(f, 10, 0, 0.001);
+        const auto handle = b.reserve(plan);
+        for (unsigned i = 0; i < 8; ++i) {
+            check(proxy.stage(handle, i) == Status::Ok, "fill upload ring");
+        }
+        check(proxy.stage(handle, 8) == Status::Busy && proxy.stage(handle, 0) == Status::Duplicate
+            && proxy.finish(handle, false) == Status::Incomplete, "upload backpressure");
+        b.pump();
+        check(proxy.stage(handle, 8) == Status::Ok, "retry upload");
+        b.pump();
+        check(proxy.stage(handle, 9) == Status::Ok && proxy.finish(handle, false) == Status::Ok, "pending commit");
+        b.pump();
+        b.take<std::monostate>();
+        demand(*b.core, 2, ExecutorDemandMode::Stop);
+        b.core->servoTick();
+        b.pump(7);
+        b.reply(Status::Stale);
+        b.take<std::monostate>();
+        check(proxy.finish(handle, true) == Status::Ok, "cancel sealed upload");
+        b.pump();
+        b.reply();
+        check(proxy.returned(handle) && !proxy.drained(), "private cancellation without completion");
+        b.drainLegacy();
+        check(b.take<ExecutionEpochFence>().result == EpochResult::Stopped, "Stop fence passed held legacy event");
+        b.leave();
+        check(proxy.drained() && proxy.registerEpoch(1, 2, {1, 1}) == Status::Stale
+            && proxy.registerEpoch(2, 2, {1, 1}) == Status::Ok, "proxy epoch rollover");
+        b.pump();
+        b.reply();
+        check(proxy.cancelRegistration() == Status::Ok, "cancel unstarted epoch");
+        b.pump();
+        b.reply();
+        b.take<std::monostate>();
+    }
+
+    void proxyValidation(const Fixture &f) {
+        ProxyFixture b;
+        auto &proxy = b.proxy;
+        auto plan = timed(f, 1, 1, 0.002);
+        auto &activation = plan->window->alternative->activations.front();
+        ++activation.marker;
+        check(proxy.reserve(plan, identity(plan)).status == Status::Invalid, "alternative association mismatch");
+        --activation.marker;
+        auto &chunk = std::get<PlanChunk>(plan->items.front());
+        chunk.normalMotion[0].duration = 0;
+        const auto handle = b.upload(plan);
+        b.reply(Status::Invalid);
+        check(!proxy.returned(handle) && proxy.finish(handle, true) == Status::Ok, "failed peer verification lost writer");
+        b.pump();
+        b.reply();
+        check(proxy.returned(handle) && proxy.reserve(plan, identity(plan)).status == Status::Stale, "private ID replay");
+        auto next = timed(f, 1, 0, 0.001);
+        next->window->id = 2;
+        const auto fresh = b.reserve(next);
+        check(fresh.slot == handle.slot && fresh.generation == handle.generation + 1
+            && proxy.stage(handle, 0) == Status::Stale && proxy.stage(fresh, 0) == Status::Ok, "proxy stale generation");
+        std::weak_ptr<const PlannedExecution> retained = next;
+        next.reset();
+        check(!retained.expired(), "private plan lifetime");
+        proxy.disconnect();
+        b.bridge.quiesce();
+        check(retained.expired() && !proxy.service(0) && !proxy.drained() && !proxy.returned(fresh), "loss manufactured drain");
+
+        ProxyFixture bad;
+        check(bad.proxy.reserve(f.first, identity(f.first)).status == Status::Ok, "stale reply setup");
+        bad.pump();
+        BridgeFixture::OrderedReply reply;
+        check(ipcTryPop(bad.channels->replies, reply), "intercept reservation");
+        ++reply.value.session;
+        check(ipcTryPush(bad.channels->replies, reply) && !bad.proxy.service(0) && !bad.proxy.service(0), "foreign reply accepted");
+    }
+
     void bridgeInterruptions(const Fixture &f) {
         BridgeFixture b;
         const auto plan = timed(f, 1, 1, 0.002);
@@ -3281,6 +3585,11 @@ int main() {
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
         peerOwnership(fixture);
+        proxyHandoff(fixture);
+        proxySelection(fixture);
+        proxyPressure(fixture);
+        proxyInterrupted(fixture);
+        proxyValidation(fixture);
         bridgeInterruptions(fixture);
         bridgeOrdering(fixture);
         bridgePressure(fixture);

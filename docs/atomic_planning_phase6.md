@@ -137,3 +137,36 @@ The [portable tests](../src/PlanningWindowPoolTests.cpp) manually step a shared 
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.55 s and 29.20 s).
 
 Window execution remains opt-in. Live Machine IPC stays at ABI 12. Frontend proxy integration and coordinated Linux endpoint adoption remain separate. Windows in-process tests do not validate Linux hosted execution, hardware-free cross-process Machine IPC, process loss, realtime deadlines or physical hardware. Simulation provides no Machine validation.
+
+## Stage 6.6 portable asynchronous frontend proxy
+
+[FrontendProxy](../src/include/machine/WindowFrontendProxy.h) is the sole frontend publisher and window reader for one explicitly shared connection. The [implementation](../src/WindowFrontendProxy.cpp) uses the proposed channels with [PeerBridge](../src/WindowPeerBridge.cpp) in process. It ends at ordered delivery to an NRT caller. No application selects the proxy. Live Machine IPC remains ABI 12.
+
+### Publication and interruption
+
+- Construct the proxy with the independently expected connection and peer handshake. Keep the initialized mapping alive until the last call. Register before Run and wait for the matching successful reply. Supply cumulative legacy item and control counts at registration and entry, including ingress still pending at the peer. Stop legacy publication during handoff. Keep demand, emergency stop, legacy event delivery and the ordinary snapshot reader independent.
+- A successful post queues one request. Wait for its reply before issuing another ordinary request. A full ring leaves the operation unposted. The independent failure ticket can progress during a transfer or a delayed Finish. Continue servicing while blocked.
+- Reserve pins the immutable candidate in one of two tickets. The frontend shares the [pool's](../src/PlanningWindowPool.cpp) plan description and checks both physical marker association sets before posting. The peer assigns the storage generation. Stage one indexed packet per call and count successful writes across the connection. A full upload ring permits retry at the same index. Finish freezes the writer at the exact count.
+- If Stop or failure intervenes, resolve any pending reservation or Finish. Cancel a remaining private writer even after sealing. Successful non-cancelling Finish means peer verification and submission. Only a subsequent admission and activation permit entry. A committed writer must settle by disposition. Cancellation consumes its reserved window ID. Preserve the planner's independent physical ID allocator.
+
+### Delivery and cleanup
+
+Call `service` with the cumulative number of legacy events already delivered by the host. Apply each returned observation before calling again. Each pass checks the seal first, services both return cells and holds at most one record per ordered channel. It delivers at most one observation. A monostate means no delivery this pass. A missing optional signals terminal connection failure.
+
+Acquiring a fence closes publication immediately. Delivery waits for its source counts. Handoffs, dispositions and protected failure replies also wait for their own prerequisites. The proxy counts records only as it hands them to the caller. Early dispositions wait for Finish, and route effects wait for the corresponding activation. Retirement can depend on a failure latch while failed rest depends on that retirement. A disposition carries the original plan through delivery even when the peer has already returned storage. Only the caller's selected execution accounting can award logical credit.
+
+`drained` requires fence delivery, settled requests and tickets, acquired returns and acknowledged legacy ownership. The session must separately join the matching terminal observation and reconcile any partial work. On loss call `disconnect`, abandon unresolved work without credit and preserve terminal Unavailable. Disconnect never reports a successful drain.
+
+### Remaining portable boundary
+
+The [prepared driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) currently registers and requests Run in one call. [WindowExecution](../src/WindowExecutionAccounting.cpp) treats cancellation as synchronous and handles commit immediately. A pending Finish may already have transferred ownership when cancellation arrives. Treating enqueue as success or waiting inside those calls would break ownership or control servicing.
+
+A separate portable integration step must adapt the driver and session to pending transactions, connect ordered delivery to existing branch accounting and recovery, and join drain with terminal acknowledgement. Exercise that path against the portable peer before coordinating both Linux endpoints. Keep the exact prepared cursor, matched stationary evidence and current Run generation with the existing recovery authorities. The proxy grants no restart permission.
+
+### Verification boundary
+
+The [portable pool tests](../src/PlanningWindowPoolTests.cpp) manually step a shared production core and both transport endpoints. They cover delayed legacy delivery, on-time and late successors, upload pressure, stale identities, rejected executables, Stop during Finish, cancellation, epoch rollover, interrupted failure, connection invalidation and plan lifetime. With Finish delayed and the route ring full, the proxy observes storage return independently, delivers the latch after 82 effects and waits for all 166 effects before retirement, failed rest and the fence.
+
+The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (28.88 s and 28.60 s).
+
+Windows exercises the platform-independent code in process. Linux hosted execution, hardware-free cross-process Machine IPC, process loss, realtime deadlines and physical hardware remain unverified. Simulation provides no Machine validation.
