@@ -33,19 +33,7 @@ namespace ngc::window_transport {
         return true;
     }
 
-    // Absolute counts within one connection. Ring indices can wrap independently.
-    // A bridge must acquire the source boundary before sampling these counts.
-    struct Progress {
-        Sequence legacy;
-        Sequence routes;
-        Sequence dispositions;
-        Sequence failures;
-
-        bool covers(const Progress &required) const noexcept {
-            return legacy >= required.legacy && routes >= required.routes
-                && dispositions >= required.dispositions && failures >= required.failures;
-        }
-    };
+    using Progress = Pool::Progress;
 
     template<typename T>
     struct Ordered {

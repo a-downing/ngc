@@ -190,7 +190,13 @@ namespace ngc {
             std::atomic<DemandGeneration> precedingDemand{0};
             std::atomic<EpochId> closing{0};
             std::atomic<EpochId> sealed{0};
-            SpscChannel<ExecutionEpochFence, 1> fences;
+            struct FenceReport {
+                ExecutionEpochFence fence;
+                Pool::Progress through;
+            };
+            SpscChannel<FenceReport, 1> fences;
+            bool pollFenceReport(FenceReport &report) noexcept;
+            Pool::Progress handoff{};
             DemandGeneration sealedGeneration = 0;
             std::uint64_t failedRequest = 0;
             Pool::Cursor partial{};
@@ -231,8 +237,7 @@ namespace ngc {
             SpscChannel<WindowFailureRequest, 1> requests;
             struct FailureReport {
                 WindowFailureReply reply;
-                std::uint64_t routes;
-                std::uint64_t dispositions;
+                Pool::Progress through;
             };
             bool submitFailure(WindowFailureRequest request) noexcept;
             bool pollFailureReport(FailureReport &report) noexcept;

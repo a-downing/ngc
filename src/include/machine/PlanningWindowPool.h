@@ -33,6 +33,23 @@ namespace ngc {
         static constexpr unsigned MARKERS = 4096;
         static constexpr unsigned ROUTE_EVENTS = 8192 - 64;
 
+        // Cumulative source publications before an ordered observation.
+        struct Progress {
+            std::uint64_t legacy;
+            std::uint64_t routes;
+            std::uint64_t dispositions;
+            std::uint64_t failures;
+
+            bool exhausted() const noexcept {
+                return legacy == UINT64_MAX || routes == UINT64_MAX || dispositions == UINT64_MAX || failures == UINT64_MAX;
+            }
+
+            bool covers(const Progress &required) const noexcept {
+                return legacy >= required.legacy && routes >= required.routes
+                    && dispositions >= required.dispositions && failures >= required.failures;
+            }
+        };
+
         struct Handle {
             std::uint64_t session = 0;
             unsigned slot = 0;
@@ -135,7 +152,7 @@ namespace ngc {
         std::expected<Handle, Failure> reservePeer(const window_transport::Reserve &request);
         Status stagePeer(const window_transport::Upload &upload);
         Status finishPeer(const window_transport::Finish &request, std::uint64_t consumed);
-        bool pollPeer(Disposition &result, std::uint64_t *routesThrough = nullptr) noexcept;
+        bool pollPeer(Disposition &result, Progress *through = nullptr) noexcept;
 
         // Single NRT writer. Retain immutable associations independently of the
         // slot until the ordered disposition is consumed. Cancellation is
@@ -194,7 +211,7 @@ namespace ngc {
         // reserved before submission. No return depends on draining replies.
         struct Report {
             Disposition disposition;
-            std::uint64_t routesThrough;
+            Progress through;
         };
         SpscChannel<Report, 8> m_replies;
 
@@ -204,7 +221,7 @@ namespace ngc {
         std::expected<Handle, Failure> reserveSlot(const window_transport::Reserve &request, std::shared_ptr<const PlannedExecution> plan);
         Status publish(Handle handle, const PacketVerificationPolicy &policy);
         void discardWriter() noexcept;
-        bool popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations, std::uint64_t *routesThrough = nullptr) noexcept;
+        bool popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations, Progress *through = nullptr) noexcept;
 
         std::array<Ticket, SLOTS> m_tickets{};
         std::array<std::uint64_t, SLOTS> m_issued{};
@@ -218,11 +235,21 @@ namespace ngc {
         ExecutionMarkerId m_lastMarker = 0;
         std::atomic<bool> m_closed{false};
 
-        // Consumer only. Capture the route boundary at report production,
-        // even when the publisher cannot forward any of the earlier effects.
         friend class ProductionExecutorCore;
+        friend class window_transport::PeerBridge;
+        // The peer may reject a failure only while it owns the failure
+        // ticket. The servo can sample that sequence during other reports.
+        std::atomic<std::uint64_t> m_failures{0};
+
+        // Consumer only. Capture dependencies before publishing each record.
+        std::uint64_t m_legacy = 0;
         std::uint64_t m_routes = 0;
         std::uint64_t m_dispositions = 0;
+
+        Progress progress() const noexcept {
+            return {m_legacy, m_routes, m_dispositions, m_failures.load(std::memory_order_acquire)};
+        }
+
         std::optional<Handle> m_deferred;
         std::optional<Handle> m_ready;
         std::optional<Handle> m_active;

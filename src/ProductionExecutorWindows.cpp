@@ -60,7 +60,17 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::WindowRuntime::pollFence(ExecutionEpochFence &fence) noexcept {
-        if (!fences.tryPop(fence)) {
+        FenceReport report;
+        if (!pollFenceReport(report)) {
+            return false;
+        }
+        fence = report.fence;
+
+        return true;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::pollFenceReport(FenceReport &report) noexcept {
+        if (!fences.tryPop(report)) {
             return false;
         }
         registered.store(0, std::memory_order_release);
@@ -124,7 +134,8 @@ namespace ngc {
             discardIngress();
         }
         const auto request = result == EpochResult::PlanningFailed ? w.failedRequest : 0;
-        if (!w.fences.tryPush({w.sessionId, epoch, result, m_demand.generation, request, std::exchange(w.partial, {})})) {
+        const ExecutionEpochFence fence{w.sessionId, epoch, result, m_demand.generation, request, std::exchange(w.partial, {})};
+        if (!w.fences.tryPush({fence, w.pool.progress()})) {
             std::terminate();
         }
     }
@@ -222,6 +233,7 @@ namespace ngc {
                 w.ownedEpoch = w.requestedEpoch;
                 m_windows = &w;
             }
+            w.handoff = w.pool.progress();
             w.owner.store(allowed ? WindowOwnership::Windows : WindowOwnership::Legacy, std::memory_order_release);
         } else if (owner == WindowOwnership::Leaving) {
             // The publisher has drained all tickets and route effects. A
@@ -238,6 +250,7 @@ namespace ngc {
                 discardWindows();
                 m_windows = nullptr;
             }
+            w.handoff = w.pool.progress();
             w.owner.store(allowed ? WindowOwnership::Legacy : WindowOwnership::Windows, std::memory_order_release);
         }
     }
@@ -282,7 +295,12 @@ namespace ngc {
     void ProductionExecutorCore::reportWindowFailure(WindowFailureStatus status) noexcept {
         auto &w = *m_windows;
         const WindowFailureReply reply{w.failure->target.epoch, w.failure->request, status, w.id, m_snapshot.lastBranch, m_snapshot.commanded};
-        if (!w.replies.tryPush({reply, w.pool.m_routes, w.pool.m_dispositions})) {
+        const auto through = w.pool.progress();
+        // Advance before releasing the ticket back to the publisher.
+        if (through.failures != UINT64_MAX) {
+            w.pool.m_failures.store(through.failures + 1, std::memory_order_release);
+        }
+        if (!w.replies.tryPush({reply, through})) {
             std::terminate();
         }
         if (status != WindowFailureStatus::Latched) {

@@ -2190,9 +2190,28 @@ namespace {
             return receive(status);
         }
 
-        BridgeFixture() {
+        using Fence = transport::Ordered<ExecutionEpochFence>;
+
+        Fence fence(EpochResult result, DemandGeneration generation, EpochId epoch = 1) {
+            Fence record;
+            check(ipcTryPop(channels->fences, record) && record.value.session == 17 && record.value.epoch == epoch
+                && record.value.result == result && record.value.generation == generation, "missing or mismatched peer fence");
+
+            return record;
+        }
+
+        void noFence() {
+            Fence record;
+            check(!ipcTryPop(channels->fences, record), "premature or repeated peer fence");
+        }
+
+        explicit BridgeFixture(bool enter = true) {
             exchange(transport::Registration{0});
             demand(*core, 1, ExecutorDemandMode::Run);
+            if (!enter) {
+                core->serviceImmediate();
+                return;
+            }
             check(ipcTryPush(channels->requests, {17, ++request, 1, 1, 1, transport::Enter{}}), "enqueue handoff");
             pump();
             ingress.legacyItems = 1;
@@ -2422,6 +2441,7 @@ namespace {
                 }
             }
             check(std::get<WindowRest>(event.effect).supply == late, "wrong stationary boundary");
+            b.noFence();
         }
     }
 
@@ -2504,9 +2524,9 @@ namespace {
         check(latch.through.routes == 7 && latch.through.dispositions == 2 && rest.through.routes == 11
             && rest.through.dispositions == 3 && rest.value.window == 1 && rest.value.branch == 2, "selected failure boundaries");
         b.acknowledge(handle);
-        ExecutionEpochFence fence;
-        check(b.core->planningWindows()->pollFence(fence) && fence.result == EpochResult::PlanningFailed && fence.failureRequest == 12,
-            "failure identity changed at core fence");
+        const auto fence = b.fence(EpochResult::PlanningFailed, 1);
+        check(fence.value.failureRequest == 12 && fence.through.failures == 6 && fence.through.routes == 11
+            && fence.through.dispositions == 3, "failed rest lost prior transport rejections or effects");
         b.post(transport::Leave{});
         b.pump();
         b.core->serviceImmediate();
@@ -2557,6 +2577,9 @@ namespace {
         }
         b.pump(3);
         b.acknowledge(handle);
+        const auto fence = b.fence(EpochResult::PlanningFailed, 1);
+        check(fence.value.failureRequest == 9 && fence.through.routes == 166 && fence.through.dispositions == 3
+            && fence.through.failures == 2, "fence sampled forwarded counts under pressure");
         const auto latch = b.failure(9, Result::Latched, 0);
         const auto rest = b.failure(9, Result::AtRest, 1);
         check(latch.through.routes == 82 && latch.through.dispositions == 2 && rest.through.routes == 166
@@ -2615,6 +2638,9 @@ namespace {
         }
         b.pump(12);
         b.acknowledge(h);
+        const auto stopped = b.fence(EpochResult::Stopped, 2);
+        check(stopped.through.failures == 4 && stopped.through.dispositions == 3 && stopped.through.legacy
+            && !stopped.value.failureRequest, "Stop omitted blocked Interrupted or legacy acknowledgement");
         b.exchange(transport::Leave{}, Status::Busy);
         b.failure(1, Result::Stale, 0);
         b.failure(2, Result::Stale, 1);
@@ -2622,9 +2648,130 @@ namespace {
         b.failure(3, Result::Latched, 2);
         b.failure(3, Result::Interrupted, 3);
         BridgeFixture::Failure extra;
-        ExecutionEpochFence fence;
-        check(!ipcTryPop(b.channels->failureReplies, extra) && b.core->planningWindows()->pollFence(fence)
-            && fence.result == EpochResult::Stopped, "blocked failure interfered with Stop");
+        check(!ipcTryPop(b.channels->failureReplies, extra), "duplicate failure reply");
+        b.noFence();
+    }
+
+    void bridgeMixedDelivery(const Fixture &f) {
+        BridgeFixture b(false);
+        const auto item = timed(f, 1, 0, 0.002);
+        auto &tail = std::get<PlanChunk>(item->items.front()).stopTail[0];
+        tail.duration = 0.001;
+        tail.inverseDuration = 1000;
+        tail.inverseDurationSquared = 1e6;
+        tail.inverseDurationCubed = 1e9;
+        check(b.core->tryPublish(item->items.front()) == PublishResult::Published, "legacy before handoff");
+        for (unsigned i = 0; i < 3; ++i) {
+            b.core->servoTick();
+        }
+        auto enter = [&](Status expected) {
+            b.post(transport::Enter{});
+            b.pump();
+            b.core->serviceImmediate();
+            b.pump();
+
+            return b.receive(expected).through.legacy;
+        };
+        const auto unread = enter(Status::Busy);
+        ExecutionEvent event;
+        unsigned count = 0;
+        while (b.core->tryTakeEvent(event)) {
+            ++count;
+        }
+        check(count && unread == count && enter(Status::Ok) == count, "handoff missed legacy effects");
+
+        const auto plan = timed(f, 1, 0, 0.002, 2);
+        plan->window->predecessor.reset();
+        const auto handle = b.publish(plan);
+        b.core->servoTick();
+        b.protect(1, {1, WindowFailureScope::Epoch});
+        b.core->servoTick();
+        b.pump(8);
+        b.acknowledge(handle);
+        const auto latch = b.failure(1, WindowFailureStatus::Latched, 0);
+        const auto rest = b.failure(1, WindowFailureStatus::AtRest, 1);
+        check(latch.through.legacy == count && latch.through.dispositions == 2 && rest.through.legacy == count
+            && rest.through.dispositions == 3, "failure omitted earlier legacy or window effects");
+        for (unsigned i = 0; i < 3; ++i) {
+            BridgeFixture::OrderedDisposition disposition;
+            check(ipcTryPop(b.channels->dispositions, disposition) && disposition.value.handle == handle
+                && disposition.through.dispositions == i && disposition.through.legacy == count
+                && disposition.through.failures == (i == 2 ? 1 : 0), "disposition crossed latch or depends on later rest");
+        }
+        const auto fence = b.fence(EpochResult::PlanningFailed, 1);
+        check(fence.through.legacy == count && fence.through.routes == 6 && fence.through.dispositions == 3
+            && fence.through.failures == 2, "mixed epoch fence omitted prior effects");
+    }
+
+    void bridgeLegacyFence(const Fixture &f) {
+        BridgeFixture b(false);
+        const auto plan = timed(f, 3, 0, 0.002);
+        for (const auto &item : plan->items) {
+            check(b.core->tryPublish(item) == PublishResult::Published, "legacy packet");
+        }
+        for (unsigned i = 0; i < 3; ++i) {
+            b.core->servoTick();
+        }
+        ExecutionEvent pending;
+        check(b.core->tryTakeEvent(pending), "hold one legacy event outside core");
+        demand(*b.core, 2, ExecutorDemandMode::Stop);
+        for (unsigned i = 0; i < 5; ++i) {
+            b.core->servoTick();
+        }
+        b.pump();
+        const auto stopped = b.fence(EpochResult::Stopped, 2);
+        check(stopped.value.partial.chunk == 2 && stopped.value.partial.parameter == 0.5
+            && !stopped.through.routes && !stopped.through.dispositions && !stopped.through.failures, "legacy partial cursor");
+        unsigned count = 1;
+        while (b.core->tryTakeEvent(pending)) {
+            ++count;
+        }
+        check(count > 1 && stopped.through.legacy == count, "fence omitted held or unread legacy events");
+        b.exchange(transport::Registration{2}, Status::Busy);
+        b.post(transport::Registration{1}, 2);
+        b.pump();
+        b.receive(Status::Stale);
+        b.post(transport::Registration{2}, 2);
+        b.pump();
+        b.receive();
+        demand(*b.core, 3, ExecutorDemandMode::Run, 2);
+        demand(*b.core, 4, ExecutorDemandMode::Idle, 2);
+        b.core->serviceImmediate();
+        b.pump(3);
+        const auto completed = b.fence(EpochResult::Completed, 4, 2);
+        check(completed.through.legacy == count && !completed.value.partial.chunk, "new epoch reset delivery or inherited partial");
+        b.noFence();
+    }
+
+    void bridgeFencePressure() {
+        BridgeFixture b(false);
+        check(ipcTryPush(b.channels->fences, {}), "occupy fence ring");
+        demand(*b.core, 2, ExecutorDemandMode::Idle);
+        b.core->serviceImmediate();
+        b.pump(2);
+        b.post(transport::Registration{2}, 2);
+        b.pump();
+        b.receive(Status::Busy);
+        b.protect(4, {1, WindowFailureScope::Epoch});
+        b.failure(4, WindowFailureStatus::Stale, 0);
+        b.core->latchEmergencyStop();
+        b.bridge.quiesce();
+        b.pump();
+        check(!b.bridge.drained() && b.core->outputState().safeOutputsRequired, "blocked fence lost or protection delayed");
+        BridgeFixture::Fence occupied;
+        check(ipcTryPop(b.channels->fences, occupied) && !occupied.value.session, "overwrote blocked fence");
+        b.pump(3);
+        const auto completed = b.fence(EpochResult::Completed, 2);
+        check(!completed.through.legacy && !completed.through.failures && b.bridge.drained(), "post-seal observations changed fence");
+        b.noFence();
+
+        BridgeFixture fault;
+        fault.core->reportHostFault(42);
+        fault.bridge.quiesce();
+        check(!fault.bridge.drained(), "unacquired core fence lost on close");
+        fault.pump();
+        check(fault.fence(EpochResult::Faulted, 1).through.legacy == 1 && fault.bridge.drained(), "direct fault missing at seal");
+        fault.noFence();
     }
 
     void bridgeProtection(const Fixture &f) {
@@ -2647,10 +2794,10 @@ namespace {
         b.waiting();
         demand(*b.core, 2, ExecutorDemandMode::Stop);
         b.core->servoTick();
-        ExecutionEpochFence fence;
-        check(b.core->planningWindows()->pollFence(fence) && fence.result == EpochResult::Stopped,
-            "pending transfer delayed protective demand");
         b.pump();
+        const auto stopped = b.fence(EpochResult::Stopped, 2);
+        check(!stopped.through.routes && !stopped.through.dispositions && stopped.through.legacy == 1,
+            "pending transfer delayed protection or earned execution credit");
         b.receive(Status::Stale);
         b.exchange(transport::Finish{handle, b.sent, true});
         b.acknowledge(handle);
@@ -3138,6 +3285,9 @@ int main() {
         bridgeOrdering(fixture);
         bridgePressure(fixture);
         bridgeSelection(fixture);
+        bridgeMixedDelivery(fixture);
+        bridgeLegacyFence(fixture);
+        bridgeFencePressure();
         bridgeProtection(fixture);
         bridgeFailureOrder(fixture);
         bridgeInitialFailure(fixture);

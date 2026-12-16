@@ -2923,6 +2923,8 @@ namespace ngc {
         const ExecutionEvent &event) noexcept {
         if (!m_events.tryPush(event)) {
             fault(EVENT_OVERFLOW_FAULT);
+        } else if (m_sharedWindows && m_windowStorage->pool.m_legacy != UINT64_MAX) {
+            ++m_windowStorage->pool.m_legacy;
         }
     }
 
@@ -2950,6 +2952,9 @@ namespace ngc {
         m_outputState = {};
         if (!m_faultEventEmitted) {
             m_faultEventEmitted = m_events.tryPush(BackendFault{code});
+            if (m_faultEventEmitted && m_sharedWindows && m_windowStorage->pool.m_legacy != UINT64_MAX) {
+                ++m_windowStorage->pool.m_legacy;
+            }
         }
     }
 

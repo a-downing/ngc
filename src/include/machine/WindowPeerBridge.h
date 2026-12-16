@@ -11,7 +11,6 @@ namespace ngc::window_transport {
         struct Ingress {
             Sequence legacyItems = 0;
             Sequence controls = 0;
-            Sequence legacyEvents = 0;
         };
 
         PeerBridge(ProductionExecutorCore &core, Channels &channels, const Handshake &offer, const TrajectoryLimits &limits);
@@ -45,6 +44,7 @@ namespace ngc::window_transport {
         EpochId m_latchedEpoch = 0;
         std::optional<Ordered<WindowFailureReply>> m_failureReply;
         Progress m_sent{};
+        std::optional<Ordered<ExecutionEpochFence>> m_fence;
         std::optional<Request> m_request;
         std::optional<Ordered<Reply>> m_reply;
         std::optional<WindowEvent> m_route;
@@ -55,6 +55,7 @@ namespace ngc::window_transport {
         bool m_failed = false;
 
         bool mirror() noexcept;
+        bool forwardFence() noexcept;
         bool forward() noexcept;
         bool serviceFailure() noexcept;
         void dispatch(Ingress ingress);

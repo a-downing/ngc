@@ -71,7 +71,7 @@ These tests use an in-process pool and explicit transfer counts on Windows. No l
 
 Call `service` from the sole peer publisher. Each pass handles at most one upload, one request, one reply, one route effect, one disposition, one snapshot and both return cells. Finish can run the full bounded NRT verification of a resident window. A full output ring retains one pending value for that channel. A blocked reply prevents the next request from taking effect. It never repeats a reservation, publication or cancellation. False signals a terminal transport error. Ordinary backpressure requires another service pass.
 
-The host still owns demand, emergency stop, legacy ingress and legacy events. Keep protective demand independent of publication and reply progress. Register before Run using the core's preceding published demand generation. Cancellation of registration is available only before demand advances. Supply absolute counts of legacy items and controls accepted by the core, excluding pending ingress. Include any legacy event already removed from the core but awaiting forwarding in the legacy event count. Enter and Leave wait for prior ingress and the servo's actual ownership decision. Leave also checks pending route and disposition delivery. The frontend must still drain through the acknowledged counts.
+The host still owns demand, emergency stop, legacy ingress and legacy events. Keep protective demand independent of publication and reply progress. Register before Run using the core's preceding published demand generation. Cancellation of registration is available only before demand advances. Supply absolute counts of legacy items and controls accepted by the core, excluding pending ingress. Stage 6.5 counts legacy events at publication in the core, including any record pending at the host. Enter and Leave wait for prior ingress and the servo's actual ownership decision. Leave also checks pending route and disposition delivery. The frontend must still drain through the acknowledged counts.
 
 ### Transfers and delivery
 
@@ -108,8 +108,32 @@ AtRest carries the core's commanded state and branch. Match them to the selected
 
 ### Verification boundary
 
-The [portable pool tests](../src/PlanningWindowPoolTests.cpp) step the shared production core in process. They cover stale identities, the moving decision and selected restart, initial failure under ordinary reply pressure, private cancellation during a pending Finish, blocked failure replies through Stop, and teardown before and after latch. With route and disposition forwarding blocked, the latch covers 82 effects and two dispositions. Failed rest covers 166 effects and three dispositions. The tests inspect the local core fence directly.
+The [portable pool tests](../src/PlanningWindowPoolTests.cpp) step the shared production core in process. They cover stale identities, the moving decision and selected restart, initial failure under ordinary reply pressure, private cancellation during a pending Finish, blocked failure replies through Stop, and teardown before and after latch. With route and disposition forwarding blocked, the latch covers 82 effects and two dispositions. Failed rest covers 166 effects and three dispositions. Stage 6.5 extends these tests to inspect the forwarded fence.
 
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.83 s and 28.82 s).
 
 Window execution remains opt-in and live Machine IPC remains ABI 12. Windows verification does not exercise Linux hosted execution, the hardware-free cross-process IPC peer, process loss, realtime deadlines or physical hardware. Simulation provides no Machine validation.
+
+## Stage 6.5 portable peer epoch fences and delivery dependencies
+
+The [peer bridge](../src/WindowPeerBridge.cpp) forwards the [core](../src/ProductionExecutorWindows.cpp) seal through the proposed one-entry fence ring. This completes the peer side of ordered publication in the portable harness. The frontend must still consume these dependencies, retain associations and join the terminal observation. The host retains the sole legacy event reader and services demand independently.
+
+### Source ordering
+
+- The core captures cumulative legacy event, route effect, disposition and failure reply counts at each ownership decision, disposition, executor failure reply and fence. Counts cover the connection across handoffs and epochs. Count successful legacy publications including direct fault events. The host must forward each event once in order, including one held outside the core. The bridge takes only accepted item and control counts from the host.
+- Each report excludes itself and later effects. For example, a retirement during protected completion can depend on the latch. AtRest can then depend on retirement. Activation never depends on the effects of the route it starts. The servo publishes the ownership counts before releasing its handoff decision.
+- Rejected transport failures share the failure sequence with executor replies. Only the holder of the single failure ticket advances it. The peer records a rejection before forwarding it. The servo can sample the atomic count while producing other reports. A transport rejection itself depends only on preceding failure replies. Saturation invalidates delivery without wrapping or interrupting protection.
+
+### Seal and teardown
+
+Acquire a core fence before the pass drains effects. Forward its session, epoch, result, generation, failure request and partial legacy cursor unchanged. Keep one pending copy under ring pressure and refuse new registration while it is pending. Continue servicing the other channels, private cancellation and independent storage returns. A later Stop or fault cannot rewrite an earlier seal. Supply and terminal window rests alone produce no seal.
+
+A fence can arrive before any of its prerequisites. Continue draining through the captured counts and settle outstanding transactions and ownership. Require the matching terminal acknowledgement before releasing the operation. Neither the seal nor transport delivery earns logical credit. After quiescence, bridge drain includes both an unread core fence and a pending wire fence. The host must drain its own legacy path separately. Interrupted teardown cannot manufacture a missing seal. Discard undelivered state on connection loss.
+
+### Verification boundary
+
+The [portable tests](../src/PlanningWindowPoolTests.cpp) manually step a shared production core. They cover mixed legacy and window ownership, a held legacy event and partial Stop cursor, repeated registration and stale identities, blocked route, disposition, failure and fence rings, interrupted Finish and protected motion, direct host fault and quiescence. Under pressure the failed-rest fence covers 166 effects, three dispositions and two failure replies before full delivery.
+
+The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.55 s and 29.20 s).
+
+Window execution remains opt-in. Live Machine IPC stays at ABI 12. Frontend proxy integration and coordinated Linux endpoint adoption remain separate. Windows in-process tests do not validate Linux hosted execution, hardware-free cross-process Machine IPC, process loss, realtime deadlines or physical hardware. Simulation provides no Machine validation.

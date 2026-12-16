@@ -26,6 +26,23 @@ namespace ngc::window_transport {
         return true;
     }
 
+    bool PeerBridge::forwardFence() noexcept {
+        // Acquire before draining. Keep the exact seal even when other
+        // channels are blocked or later protective demand changes state.
+        ProductionExecutorCore::WindowRuntime::FenceReport report;
+        if (!m_fence && m_windows.pollFenceReport(report)) {
+            if (report.through.exhausted() || report.fence.session != m_windows.sessionId || !report.fence.epoch) {
+                return false;
+            }
+            m_fence = Ordered<ExecutionEpochFence>{report.through, report.fence};
+        }
+        if (m_fence && ipcTryPush(m_channels.fences, *m_fence)) {
+            m_fence.reset();
+        }
+
+        return true;
+    }
+
     bool PeerBridge::forward() noexcept {
         WindowSnapshot snapshot;
         if (m_windows.tryTakeWindowSnapshot(snapshot)) {
@@ -47,12 +64,11 @@ namespace ngc::window_transport {
         }
 
         Ordered<Pool::Disposition> record{};
-        if (!m_disposition && m_windows.pool.pollPeer(record.value, &record.through.routes)) {
-            record.through.dispositions = m_sent.dispositions;
+        if (!m_disposition && m_windows.pool.pollPeer(record.value, &record.through)) {
             m_disposition = record;
         }
         if (m_disposition) {
-            if (m_disposition->through.routes == UINT64_MAX || m_sent.dispositions == UINT64_MAX) {
+            if (m_disposition->through.exhausted() || m_disposition->through.dispositions != m_sent.dispositions || m_sent.dispositions >= UINT64_MAX - 1) {
                 return false;
             }
             if (ipcTryPush(m_channels.dispositions, *m_disposition)) {
@@ -81,6 +97,10 @@ namespace ngc::window_transport {
                 if (!fresh || malformed || !authorized(epoch) || !m_windows.submitFailure(request)) {
                     const WindowFailureReply rejected{epoch, request.request, WindowFailureStatus::Stale, 0, 0, {}};
                     // A transport rejection has no selected execution effects.
+                    if (m_sent.failures >= UINT64_MAX - 1) {
+                        return false;
+                    }
+                    m_windows.pool.m_failures.store(m_sent.failures + 1, std::memory_order_release);
                     m_failureReply = Ordered<WindowFailureReply>{{0, 0, 0, m_sent.failures}, rejected};
                 }
             }
@@ -88,16 +108,16 @@ namespace ngc::window_transport {
 
         ProductionExecutorCore::WindowRuntime::FailureReport report;
         if (!m_failureReply && m_windows.pollFailureReport(report)) {
-            if (report.routes == UINT64_MAX || report.dispositions == UINT64_MAX) {
+            if (report.through.exhausted() || report.through.failures != m_sent.failures) {
                 return false;
             }
             if (report.reply.status == WindowFailureStatus::Latched) {
                 m_latchedEpoch = report.reply.epoch;
             }
-            m_failureReply = Ordered<WindowFailureReply>{{0, report.routes, report.dispositions, m_sent.failures}, report.reply};
+            m_failureReply = Ordered<WindowFailureReply>{report.through, report.reply};
         }
         if (m_failureReply) {
-            if (m_sent.failures == UINT64_MAX) {
+            if (m_sent.failures >= UINT64_MAX - 1) {
                 return false;
             }
             if (ipcTryPush(m_channels.failureReplies, *m_failureReply)) {
@@ -146,6 +166,10 @@ namespace ngc::window_transport {
         if (const auto *registration = std::get_if<Registration>(&r.operation)) {
             if (registration->previous != m_core.m_lastPublishedDemandGeneration.load(std::memory_order_acquire)) {
                 return respond(Status::Stale);
+            }
+
+            if (m_fence) {
+                return respond(Status::Busy);
             }
 
             return respond(m_windows.registerEpoch(epoch, registration->previous) ? Status::Ok : Status::Busy);
@@ -218,15 +242,18 @@ namespace ngc::window_transport {
         if (owner == WindowOwnership::Entering || owner == WindowOwnership::Leaving) {
             return;
         }
-        auto through = m_sent;
-        through.legacy = ingress.legacyEvents;
+        const auto through = m_windows.handoff;
+        if (through.exhausted()) {
+            m_failed = true;
+            return;
+        }
         const auto expected = entering ? WindowOwnership::Windows : WindowOwnership::Legacy;
 
         respond(owner == expected ? Status::Ok : Status::Busy, {}, through);
     }
 
     bool PeerBridge::service(Ingress ingress) {
-        if (m_failed || !forward() || !serviceFailure()) {
+        if (m_failed || !forwardFence() || !forward() || !serviceFailure()) {
             m_failed = true;
             return false;
         }
@@ -245,7 +272,7 @@ namespace ngc::window_transport {
                 dispatch(ingress);
             }
         }
-        if (!mirror()) {
+        if (m_failed || !mirror()) {
             m_failed = true;
             return false;
         }
@@ -284,7 +311,7 @@ namespace ngc::window_transport {
     }
 
     bool PeerBridge::drained() const noexcept {
-        return m_quiescent && !m_failed && !m_reply && !m_route && !m_disposition
+        return m_quiescent && !m_failed && !m_fence && m_windows.fences.empty() && !m_reply && !m_route && !m_disposition
             && !m_failureReply && !m_windows.outstandingFailure
             && !m_windows.pool.hasTickets() && m_windows.events.empty();
     }
