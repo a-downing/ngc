@@ -586,6 +586,18 @@ and activation. Only activation consumes the boundary. Hold requires explicit
 Resume. Retry a revoked restart with fresh physical IDs. Preserve logical
 activation and completion progress through every restart. Healthy supply
 waits retain spindle output and can restart automatically under Run.
+A matched Feed Hold may close an exhausted supply boundary after the
+matching chain end. Inspect only ordered closure records while held.
+Defer further geometry and commands until Run. Stationary closure grants
+no restart authority.
+
+In shared Simulation, preflight intrinsic packet, marker and traversal
+limits before upload. Retry an oversized rolling result from the same
+prepared entry with bounded earlier legal moving cuts and fresh physical
+IDs. Whole-chain mode never switches to rolling. Recheck resource limits
+at publication and admission. Keep NRT diagnostics separate for attempted
+solves, entered routes and completely executed chunks. Derive selection
+from validated effects and retain no plan solely for diagnostics.
 
 In shared window execution, ordinary planning failure uses a separate
 bounded transaction. The executor checks the failed entry against the

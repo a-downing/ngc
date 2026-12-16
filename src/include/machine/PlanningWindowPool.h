@@ -6,6 +6,7 @@
 #include <expected>
 #include <memory>
 #include <optional>
+#include <string>
 
 #include "machine/MotionBackend.h"
 #include "machine/SpscChannel.h"
@@ -47,6 +48,7 @@ namespace ngc {
             unsigned markers = 0;
             unsigned outputs = 0;
 
+            static constexpr Work limits() noexcept { return {64, 8, 256, 32}; }
             bool fits() const noexcept;
             Work operator+(Work other) const noexcept;
         };
@@ -111,6 +113,7 @@ namespace ngc {
             Cursor cursor;
         };
 
+        double referencePeriod() const noexcept { return m_tick; }
         static std::size_t slotBytes() noexcept;
         explicit PlanningWindowPool(std::uint64_t session, double maximumReferenceSecondsPerTick);
 
@@ -144,6 +147,12 @@ namespace ngc {
         void drainAfterWriterClosed(Cursor cursor) noexcept;
 
     private:
+        friend class WindowPlanningCoordinator;
+        // NRT preflight on an immutable verified candidate. The result is
+        // the normal suffix needed to check the next moving seam.
+        static std::expected<Work, std::string> measure(const PlannedExecution &plan, double tick,
+            Work predecessor, unsigned chunks, unsigned markers);
+
         struct Slot {
             std::array<PlanChunk, CHUNKS> chunks;
             Descriptor descriptor{};

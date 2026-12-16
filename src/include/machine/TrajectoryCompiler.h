@@ -385,13 +385,17 @@ namespace ngc {
         EndpointFeasibilityDiagnostics endpointFeasibility;
         std::vector<CorrectionPassLocalityDiagnostic> correctionPassLocality;
 
-        TimeLawDiagnostics &operator+=(const TimeLawDiagnostics &other) {
+        void addTotals(const TimeLawDiagnostics &other) {
             compilation += other.compilation;
             spatialAccepted += other.spatialAccepted;
             spatialFixed += other.spatialFixed;
             exactStop+=other.exactStop;
             continuousSeed+=other.continuousSeed;
             endpointFeasibility+=other.endpointFeasibility;
+        }
+
+        TimeLawDiagnostics &operator+=(const TimeLawDiagnostics &other) {
+            addTotals(other);
             correctionPassLocality.insert(correctionPassLocality.end(),
                 other.correctionPassLocality.begin(),other.correctionPassLocality.end());
             return *this;

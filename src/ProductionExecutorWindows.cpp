@@ -208,7 +208,9 @@ namespace ngc {
             // supply hold still owns the path even after the slot returned.
             const bool exhausted = w.completedSupply && w.supply && w.completedSupply == w.id
                 && w.phase == WindowPhase::SupplyHeld && m_snapshot.epoch == w.ownedEpoch
-                && m_snapshot.state == BackendState::Held && demandAllowsActivation() && m_snapshot.demandAccepted;
+                && m_snapshot.state == BackendState::Held && m_snapshot.demandAccepted
+                && (demandAllowsActivation() || (m_demandEstablished && m_demand.epoch == w.ownedEpoch
+                    && m_demand.mode == ExecutorDemandMode::FeedHold && w.publicationAllowed(w.ownedEpoch)));
             const bool allowed = (stationary() || m_snapshot.state == BackendState::Faulted)
                 && !hasExecution() && !w.pool.ready()
                 && (exhausted || (!w.completedSupply && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal || w.phase == WindowPhase::FailedRest)));

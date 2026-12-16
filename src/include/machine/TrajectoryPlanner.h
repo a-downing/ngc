@@ -19,6 +19,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "machine/PlanningWindowBackend.h"
 #include "machine/TrajectoryCompiler.h"
 #include "machine/ArcInterpolation.h"
 #include "machine/PreparedGeometry.h"
@@ -52,6 +53,20 @@ namespace ngc {
 
     using SingleCommandDiagnostic = std::function<void(const TrajectoryPlannerInput &, double)>;
 
+    struct WindowRouteDiagnostics {
+        ContinuousCompilationTiming compilation;
+        SpatialPlanningDiagnostics spatial;
+        std::uint64_t correctionPasses = 0;
+
+        WindowRouteDiagnostics &operator+=(const WindowRouteDiagnostics &other) {
+            compilation += other.compilation;
+            spatial += other.spatial;
+            correctionPasses += other.correctionPasses;
+
+            return *this;
+        }
+    };
+
     // The geometry from B to S and the remainder from S together describe
     // the moving cursor at B. Both partitions own their activation records.
     struct OnPathStop {
@@ -61,6 +76,7 @@ namespace ngc {
         PreparedContinuousGeometry geometry;
         PreparedContinuousGeometry remainder;
         MotionState rest;
+        WindowRouteDiagnostics diagnostics;
     };
 
     using WindowId = std::uint64_t;
@@ -76,6 +92,7 @@ namespace ngc {
         MotionState entry;
         MotionState normalExit;
         std::optional<OnPathStop> alternative;
+        WindowRouteDiagnostics diagnostics;
     };
 
     struct PlannedExecution {
@@ -118,7 +135,75 @@ namespace ngc {
 
     };
 
+    // NRT observations for a shared epoch. No plan or presentation ownership.
+    struct WindowExecutionDiagnostics {
+        EpochId epoch = 0;
+        ContinuousChainId chain = 0;
+        WindowId selected = 0;
+        WindowId candidate = 0;
+        WindowPhase phase = WindowPhase::None;
+        std::optional<EpochResult> fence;
+        bool operatorHold = false;
+        bool protecting = false;
+        bool restartPending = false;
+        // Latest matched snapshot, in reference seconds. The independent
+        // tail, alternative and successor describe mutually exclusive paths.
+        ChunkId sampledChunk = 0;
+        double remainingNormal = 0;
+        double remainingAlternative = 0;
+        double readySuccessor = 0;
+        double independentTail = 0;
+        std::uint64_t capacityRejections = 0;
+        std::uint64_t capacityRetries = 0;
+
+        std::uint64_t solves = 0;
+        std::uint64_t recoverySolves = 0;
+        std::uint64_t verifiedCandidates = 0;
+        std::uint64_t unsuccessfulSearches = 0;
+        std::uint64_t obsoleteCandidates = 0;
+        std::uint64_t obsoleteFailures = 0;
+        double solveSeconds = 0;
+        double maximumSolveSeconds = 0;
+
+        std::uint64_t reservations = 0;
+        std::uint64_t commits = 0;
+        std::uint64_t admissions = 0;
+        std::uint64_t activations = 0;
+        std::uint64_t cancellations = 0;
+        std::uint64_t rejections = 0;
+        std::uint64_t revocations = 0;
+        std::uint64_t successors = 0;
+        std::uint64_t alternatives = 0;
+        std::uint64_t terminalRests = 0;
+        std::uint64_t supplyRests = 0;
+        std::uint64_t restartCommits = 0;
+        std::uint64_t restartActivations = 0;
+        std::uint64_t exhaustedClosures = 0;
+
+        WindowRouteDiagnostics enteredNormal;
+        WindowRouteDiagnostics enteredAlternative;
+        std::uint64_t enteredChunks = 0;
+        std::uint64_t completedChunks = 0;
+        std::uint64_t markers = 0;
+        std::uint64_t normalSpans = 0;
+        std::uint64_t alternativeSpans = 0;
+        double normalSeconds = 0;
+        double alternativeSeconds = 0;
+
+        std::uint64_t staleFailures = 0;
+        std::uint64_t latchedFailures = 0;
+        std::uint64_t failedRests = 0;
+        std::uint64_t interruptedFailures = 0;
+        std::size_t peakBytes = 0;
+        std::size_t peakTimingPieces = 0;
+        std::size_t peakCommands = 0;
+        std::size_t peakMessages = 0;
+        std::size_t peakTickets = 0;
+        std::size_t liveTickets = 0;
+    };
+
     struct TrajectoryPlanningDiagnostics {
+        WindowExecutionDiagnostics windows;
         std::uint64_t commandsPlanned = 0;
         std::uint64_t planChunks = 0;
         std::uint64_t continuousModeInputs = 0;
@@ -171,6 +256,16 @@ namespace ngc {
         // Keep the emitted seam separate from the analytic PVA used by the solver.
         std::optional<MotionState> m_emittedExit;
         TrajectoryPlanningDiagnostics m_diagnostics;
+
+        void accumulate(TimeLawDiagnostics &total, const TimeLawDiagnostics &attempt) {
+            if (m_diagnostics.windows.epoch) {
+                // Repeated speculation cannot retain every correction pass.
+                total.addTotals(attempt);
+            } else {
+                total += attempt;
+            }
+        }
+
         MotionState m_continuousBoundary{};
         std::optional<double> m_lastRollingVelocityFraction;
         std::string m_planningActivity;
@@ -517,8 +612,8 @@ namespace ngc {
             probe.reset(1, boundary.position);
             auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
             const auto &stats = probe.lastTimeLawDiagnostics();
-            m_diagnostics.timeLaw += stats;
-            m_diagnostics.rollingSuffixProbeTimeLaw += stats;
+            accumulate(m_diagnostics.timeLaw, stats);
+            accumulate(m_diagnostics.rollingSuffixProbeTimeLaw, stats);
             if (plan && *plan) {
                 if (auto verified = verifyRoute(**plan, proof, boundary, true); verified) {
                     return std::move(*plan);
@@ -1056,7 +1151,9 @@ namespace ngc {
         bool enqueue(TrajectoryPlannerInput input) {
             if(isContinuousMotion(input.command,input.metadata.pathMode)) {
                 if(!m_preparedWindow) return false;
-                ++m_diagnostics.continuousModeInputs;
+                if (!m_diagnostics.windows.epoch) {
+                    ++m_diagnostics.continuousModeInputs;
+                }
             }
             m_window.push_back(std::move(input));
             m_diagnostics.maximumWindowCommands = std::max(
@@ -1256,12 +1353,15 @@ namespace ngc {
 
     private:
         friend class WindowPlanningCoordinator;
+        friend class WindowExecution;
+        friend class PreparedTrajectoryExecutionDriver;
 
-        std::expected<std::unique_ptr<PlannedExecution>, std::string> planPreparedCandidate(bool ended) {
-            return planWindowImpl(ended, true);
+        std::expected<std::unique_ptr<PlannedExecution>, std::string> planPreparedCandidate(bool ended, std::size_t retryTarget, std::size_t upper) {
+            return planWindowImpl(ended, true, retryTarget, upper);
         }
 
-        std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindowImpl(bool allowTerminalStop, bool speculative) {
+        std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindowImpl(bool allowTerminalStop, bool speculative,
+                std::size_t retryTarget = 0, std::size_t upper = 0) {
             if(!m_preparedWindow&&m_window.empty())
                 return std::unique_ptr<PlannedExecution>{};
             if(m_preparedWindow&&(m_preparedWindow->commands.empty()
@@ -1301,6 +1401,7 @@ namespace ngc {
                     .entry = executionSpanStart(continuous->chunks.front().normalMotion[0]),
                     .normalExit = continuous->chunks.back().branchState,
                     .alternative = std::move(alternative),
+                    .diagnostics = {continuous->timeLaw.compilation, continuous->spatial, continuous->correctionPasses},
                 };
                 auto representativeCommand=inputs.front().command;
                 auto representativeMetadata=inputs.front().metadata;
@@ -1421,9 +1522,10 @@ namespace ngc {
                 // Prefer the first legal cuts at or beyond the target. A line split
                 // contributes one timing piece to each side. A cluster split partitions
                 // its existing knot intervals. Leave small terminal remainders intact.
+                const auto targetPieces = retryTarget ? retryTarget : m_rollingTarget;
                 std::size_t preceding = 0;
                 for (std::size_t index = 0; index < m_preparedWindow->pieces.size(); ++index) {
-                    if (m_windowTimingPieces <= m_rollingTarget) {
+                    if (m_windowTimingPieces <= targetPieces) {
                         break;
                     }
                     const auto &piece = m_preparedWindow->pieces[index];
@@ -1431,7 +1533,8 @@ namespace ngc {
                         break;
                     }
                     const auto consider = [&](const std::size_t count, const double distance) {
-                        if (count < m_rollingTarget || (!allowTerminalStop && m_windowTimingPieces - count < m_rollingTarget)) {
+                        if (count < targetPieces || (!allowTerminalStop && m_windowTimingPieces - count < targetPieces)
+                                || (retryTarget && count >= upper)) {
                             return;
                         }
 
@@ -1533,8 +1636,8 @@ namespace ngc {
                                 candidate.piece, attempt, prefix->commands.size(), prefix->pieces.size(), prefix->diagnostics.nominalDuration));
                             auto result = prefixPlanner.compileContinuous(*prefix, blendScale, m_continuousBoundary, boundary);
                             const auto &stats = prefixPlanner.lastTimeLawDiagnostics();
-                            m_diagnostics.timeLaw += stats;
-                            m_diagnostics.rollingPrefixProbeTimeLaw += stats;
+                            accumulate(m_diagnostics.timeLaw, stats);
+                            accumulate(m_diagnostics.rollingPrefixProbeTimeLaw, stats);
                             if (result && *result) {
                                 auto checked = verifyRoute(**result, *prefix, routeEntry, false);
                                 if (!checked) {
@@ -1612,6 +1715,7 @@ namespace ngc {
                         }
 
                         OnPathStop alternative;
+                        alternative.diagnostics = {stop->timeLaw.compilation, stop->spatial, stop->correctionPasses};
                         alternative.rest = stop->chunks.back().branchState;
                         alternative.remainder = winningProof->remainder(*suffix);
                         alternative.geometry = std::move(winningProof->geometry);
@@ -1635,7 +1739,7 @@ namespace ngc {
                     }
                 }
 
-                if(!allowTerminalStop) {
+                if (!allowTerminalStop || retryTarget) {
                     const auto planningSeconds=std::chrono::duration<double>(
                         std::chrono::steady_clock::now()-started).count();
                     m_diagnostics.totalPlanningSeconds+=planningSeconds;
@@ -1652,7 +1756,7 @@ namespace ngc {
                 auto terminalPlanner = m_compiler;
                 auto continuous = terminalPlanner.compileContinuous(*m_preparedWindow, blendScale,
                     m_continuousBoundary,std::nullopt);
-                m_diagnostics.timeLaw += terminalPlanner.lastTimeLawDiagnostics();
+                accumulate(m_diagnostics.timeLaw, terminalPlanner.lastTimeLawDiagnostics());
                 if(!continuous) return std::unexpected(std::format(
                     "fatal prepared continuous-motion compilation failure: {}; cause: {}",
                     context,continuous.error()));

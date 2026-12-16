@@ -1,4 +1,4 @@
-# Phase 5 implementation through Stage 5.6
+# Phase 5 implementation through Stage 5.7
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Coordinator](../src/WindowPlanningCoordinator.cpp) / [Tests](../src/PlanningWindowPoolTests.cpp)
 
@@ -49,6 +49,51 @@ The [executor](../src/ProductionExecutorWindows.cpp) seals the epoch once. Norma
 One dedicated SPSC entry carries the session, epoch, outcome, demand generation, applicable failure request and any partially executed legacy cursor. The executor publishes it after final effects and dispositions, independently of ordinary ring capacity. Window tickets retain their own route cursors. During shared execution a controlled Stop returns partial and unentered legacy items without successful retirement. The remaining associations after the executed prefix are abandoned. An aborted probe cannot release its barrier. The ordinary executor retains its original retirement contract.
 
 The driver acquires the fence before its final drain. This orders earlier writes across the independent channels. A poll that found a channel empty before acquisition cannot serve as the final drain. Continue polling failure replies, dispositions and route effects through acknowledged return to legacy ownership. Preserve earned completion, discard unresolved closures without completing them and require the matching terminal observation before returning the operation result. The [controller](../src/ProgramExecutionController.cpp) can retain the acknowledgement first or wait for it after the drain. Protected failure still needs the matched AtRest transaction and verified selected endpoint. A later Stop needs its own stationary acknowledgement even if Idle or failed rest has already sealed the epoch.
+
+## Stage 5.7 diagnostics and Simulation acceptance
+
+Construct `MachineSessionManager(configuration, SimulationWindowMode::Shared)` for an explicit in-process Simulation test. The default is `Legacy`. The selection only reaches the Simulation host. The application configuration, Machine transport and physical executor remain unchanged.
+
+### Reading the diagnostics
+
+The Simulation snapshot exposes `trajectoryPlanning.windows`. A zero epoch means shared execution was not registered. The prepared driver resets the counters at registration and preserves them across chains, including intervening legacy items. The fence field is populated after acquisition, drain and ownership return. It describes the executor seal. The session still joins the corresponding acknowledgement, including a later Stop.
+
+| Observation | Meaning |
+| --- | --- |
+| Solves and solve seconds | Calls to private candidate planning and their steady-clock elapsed time, including obsolete work and retries. Input collection and publication are separate. |
+| Verified candidates | Complete verified plans before resource selection. A plan can consume IDs and still be discarded. |
+| Admissions and activations | Distinct pool replies. Only restart activation consumes the acknowledged boundary. |
+| Successors and alternatives | Validated moving decisions. An alternative can also protect a planning failure. |
+| Supply and terminal rests | Ordered stationary effects. Consult failure dispositions to distinguish protected completion. An exhausted closure needs no restart. |
+| Entered normal and alternative diagnostics | Compilation, Spatial and correction totals charged once on first chunk entry for that route. An entered route can be interrupted. |
+| Markers, completed chunks, execution spans and seconds | Markers count on their selected crossings. Execution spans and reference seconds count only fully retired selected chunks. A partial chunk does not earn full duration. Use Simulation servo diagnostics for elapsed motion and executed jerk. |
+| Remaining motion | Match the latest window snapshot to the selected physical chunk. Show remaining normal, on-path alternative, admitted successor normal and independent tail durations separately. An unmatched sample has zero sampled chunk. |
+| Peaks | Retained prepared payload under the coordinator's charging rules and live accounting tickets. These exclude temporary solver allocations and the separately bounded presentation history. |
+
+Legacy publication counters and callbacks retain their original purpose. Shared solves accumulate scalar timing totals without retaining an epoch of speculative correction-pass records. Continuous inputs count activation-bearing records at accepted append, avoiding repeated counts when reloading a cursor. The diagnostic observations consume no additional executor channel and grant no authority.
+
+### Closing an exhausted chain while held
+
+An acknowledged Feed Hold at S may inspect the ordered chain end when the exact stopped cursor and later input are empty. Keep the first intervening motion record in the validated inspection slot. Require matched stationary evidence, completed obligations, drained tickets and effects, and the executor's check of the stopped window before returning ownership. At stationary closure, consume lifecycle, status, failure, M0 or program-end records only. An established M0 and operator hold can share one fresh Resume. A prior Resume cannot release a future M0. Program end can request Idle directly. A nonempty restart continues to require the exact acknowledged Run generation.
+
+### Intrinsic capacity
+
+The coordinator checks combined chunk and marker counts and the pool's per-tick traversal calculation using the endpoint's reference period. Include each independent tail and the predecessor's normal suffix at a moving seam. The original commit and servo admission checks remain authoritative. Event pressure and busy tickets still wait for ordinary service.
+
+After a demonstrated excess, classify the result after ordered observations. For rolling mode, retry at most five progressively smaller workload ranges, halving the lower target down to two timing pieces. Each range uses the existing legal cuts, bounded speed attempts and full proof gates. A retry can split an ended chain below the ordinary target. Each pass yields to session service. Reload the original immutable entry and later slices, retaining consumed physical IDs. An obsolete result loses its retry state on alternative selection. Failure reports the measured resource, required and allowed counts and distinguishes bounded search exhaustion. Infinite lookahead reports the original excess immediately. These provisional search bounds do not establish that every feasible partition can be found.
+
+### Acceptance coverage
+
+| Area | Windows Release regression |
+| --- | --- |
+| Selected route totals and restart revocation | `driverTerminal`, `driverStarvation`, `driverRestartHold`, `driverProofFailure` |
+| Repeated positions and mixed geometry | `mixedRecovery` compares forced starvation and uninterrupted execution on the same prepared full circle, junction blends, short-entity cluster and mixed feeds. The planner tests check exact line and cluster partitions. |
+| Overlapping pauses | `driverExhaustion` tests M0, program end, deferred geometry, a Resume before M0 and a fresh Resume after visibility. |
+| Pressure and reclamation | `boundedSearch` uses tighter test-only marker limits. `diagnosticReclamation` alternates private cancellations and stale dispositions for 2,000 iterations and checks eviction of normal and tail detail. |
+| Scheduler | `acceleratedSupply` steps actual scheduler refill boundaries at ticks 2, 4 and 6, including cancellation and delayed drain. `testSharedWindowPlayback` checks the facade at 1x and 1000x across successive epochs. |
+| Protection and cleanup | Existing protected-route, delayed fence, soft-limit, probe, emergency-stop and legacy underrun regressions remain enabled. |
+
+These are functional tests. Host deadline certification, capacity sizing, performance comparisons and Machine IPC validation remain separate.
 
 ## Using the coordinator
 

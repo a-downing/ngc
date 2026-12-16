@@ -2564,7 +2564,11 @@ public:
             ImGui::TextUnformatted("Spindle: Stopped");
         }
         if (simulation.supplyHeld) {
-            ImGui::TextWrapped("Waiting for planned motion. Motion can restart automatically under Run.");
+            if (simulation.trajectoryPlanning.windows.operatorHold) {
+                ImGui::TextWrapped("Waiting for planned motion. Feed Hold requires Resume.");
+            } else {
+                ImGui::TextWrapped("Waiting for planned motion. Motion can restart automatically under Run.");
+            }
         }
         ImGui::Text("Owner: %s    Homed: %zu/%zu joints",
                     ngc::gui::machineActivityName(dro.motionOwner).data(),
@@ -3063,6 +3067,21 @@ public:
                         "Correction history: %s",
                         simulation.trajectoryContinuousCorrectionHistory.c_str());
                 }
+                const auto &windows = planning.windows;
+                if (windows.epoch) {
+                    ImGui::TextUnformatted(std::format("Window {} | Candidate {} | Live tickets {}",
+                        windows.selected, windows.candidate, windows.liveTickets).c_str());
+                    ImGui::TextUnformatted(std::format("Solves {} ({:.4f} s) | Obsolete {} | Capacity retries {}",
+                        windows.solves, windows.solveSeconds, windows.obsoleteCandidates, windows.capacityRetries).c_str());
+                    ImGui::TextUnformatted(std::format("Continuations {} | Alternatives {} | Supply rests {} | Restarts {}",
+                        windows.successors, windows.alternatives, windows.supplyRests, windows.restartActivations).c_str());
+                    ImGui::TextUnformatted(std::format("Completed chunks {} | Normal {:.4f} s | Alternative {:.4f} s | Markers {}",
+                        windows.completedChunks, windows.normalSeconds, windows.alternativeSeconds, windows.markers).c_str());
+                    ImGui::TextUnformatted(std::format("Peak prepared history {} bytes | {} timing pieces | {} commands",
+                        windows.peakBytes, windows.peakTimingPieces, windows.peakCommands).c_str());
+                    ImGui::Separator();
+                    ImGui::TextUnformatted("Legacy item planning");
+                }
                 ImGui::Text(
                     "Commands: %llu | Chunks: %llu | Planned duration: %.6f s",
                     static_cast<unsigned long long>(planning.commandsPlanned),
@@ -3120,14 +3139,21 @@ public:
                     simulation.trajectoryBackendAcceleration,
                     simulation.trajectoryBackendExecutionRate,
                     simulation.trajectoryBackendExecutionRateAcceleration);
-                ImGui::Text(
-                    "Normal motion: %.6f s committed (%.6f active + %.6f queued, "
-                    "%u items) | Stop branch: %.6f s",
-                    simulation.trajectoryBackendCommittedNormalSeconds,
-                    simulation.trajectoryBackendActiveNormalRemainingSeconds,
-                    simulation.trajectoryBackendQueuedNormalSeconds,
-                    simulation.trajectoryBackendQueuedExecutionItems,
-                    simulation.trajectoryBackendStopBranchSeconds);
+                const auto &windows = simulation.trajectoryPlanning.windows;
+                if (windows.sampledChunk && windows.sampledChunk == simulation.trajectoryBackendChunk
+                        && windows.epoch == simulation.trajectoryBackendEpoch) {
+                    ImGui::Text("Remaining normal %.6f s | Alternative %.6f s | Ready successor %.6f s | Fault tail %.6f s",
+                        windows.remainingNormal, windows.remainingAlternative, windows.readySuccessor, windows.independentTail);
+                } else if (!windows.chain) {
+                    ImGui::Text(
+                        "Normal motion: %.6f s committed (%.6f active + %.6f queued, "
+                        "%u items) | Stop branch: %.6f s",
+                        simulation.trajectoryBackendCommittedNormalSeconds,
+                        simulation.trajectoryBackendActiveNormalRemainingSeconds,
+                        simulation.trajectoryBackendQueuedNormalSeconds,
+                        simulation.trajectoryBackendQueuedExecutionItems,
+                        simulation.trajectoryBackendStopBranchSeconds);
+                }
                 ImGui::Text(
                     "Last branch: %llu | Fault code: %u",
                     static_cast<unsigned long long>(

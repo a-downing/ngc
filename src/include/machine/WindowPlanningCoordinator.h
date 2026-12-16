@@ -21,6 +21,9 @@ namespace ngc {
             std::size_t commands = 16384;
             std::size_t bytes = 64 * 1024 * 1024;
             std::size_t messages = 64;
+            double referencePeriod = 0.001;
+            unsigned chunks = Pool::CHUNKS;
+            unsigned markers = Pool::MARKERS;
         };
 
         explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits);
@@ -46,6 +49,10 @@ namespace ngc {
         Plan candidate() const;
         Plan recovery() const;
         bool selectedAlternative() const { return m_alternative; }
+        bool emptyAtRest() const {
+            return m_acknowledged && m_alternative && m_active->stopped->geometry->pieces.empty()
+                && m_later.empty() && !m_next && !m_solving && !m_upload;
+        }
         bool observe(const WindowEvent &event);
         bool observe(const Pool::Disposition &reply);
         void close();
@@ -63,12 +70,14 @@ namespace ngc {
             Plan plan;
             std::optional<Cursor> moving;
             std::optional<Cursor> stopped;
+            Pool::Work normalSuffix;
             bool activated = false;
             bool selected = false;
             bool alternative = false;
         };
 
         TrajectoryPlanner &m_planner;
+        WindowExecutionDiagnostics &m_stats;
         Limits m_limits;
         EpochId m_epoch;
         std::optional<ContinuousChainId> m_chain;
@@ -80,6 +89,10 @@ namespace ngc {
         bool m_solving = false;
         WindowFailureTarget m_solveTarget{};
         bool m_obsolete = false;
+        std::size_t m_retryTarget = 0;
+        std::size_t m_attemptedTarget = 0;
+        unsigned m_retries = 0;
+        std::optional<std::string> m_excess;
         std::deque<PreparedGeometrySlice> m_later;
         std::optional<Pool::Handle> m_upload;
         DemandGeneration m_restartRun = 0;

@@ -474,6 +474,9 @@ namespace {
             f.sim.advanceTick();
         }
         const auto snapshot = f.sim.currentSnapshot();
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(stats.latchedFailures == 1 && stats.failedRests == 1 && !stats.liveTickets && !stats.restartActivations,
+            "protected failure diagnostics survive chain cleanup");
         check(f.driver.protectedFailure() && f.driver.error() == f.driver.protectedFailure() && f.driver.failedPosition()
             && snapshot.state == BackendState::Held && snapshot.demandedMode == ExecutorDemandMode::Run
             && snapshot.commanded.position.x <= 12.1 && f.feedback.size() == 0 && !f.driver.supplyHeld(),
@@ -533,9 +536,69 @@ namespace {
         }
     }
 
+    void mixedRecovery() {
+        std::vector<PreparedCommandRecord> records;
+        position_t from{};
+        const auto add = [&](position_t to, bool circle = false) {
+            auto &record = records.emplace_back();
+            record.id = records.size() + 1;
+            record.presentation.modalGCodes = {std::to_string(record.id)};
+            record.metadata.pathMode = ExecutablePathMode::Continuous;
+            record.metadata.pathTolerance = 0.01;
+            if (circle) {
+                record.command = MoveArc{from, to, {from.x, 1, 0}, {0, 0, 1}, 30};
+            } else {
+                record.command = MoveLine{from, to, record.id % 2 ? 45.0 : 60.0};
+            }
+            from = to;
+        };
+        add({1, 0, 0, 0, 0, 0});
+        add({2, 0, 0, 0, 0, 0});
+        add(from, true);
+        add({3, 0, 0, 0, 0, 0});
+        for (unsigned i = 1; i <= 50; ++i) {
+            add({3 + 0.02 * i, 0.00001 * i * i, 0, 0, 0, 0});
+        }
+        add({5, 0.075, 0, 0, 0, 0});
+        add({6, 0.125, 0, 0, 0, 0});
+        auto geometry = prepareContinuousGeometry(records, 0.01, {});
+        check(geometry.has_value(), "mixed recovery geometry");
+        for (auto kind : {PreparedPieceKind::JunctionBlend, PreparedPieceKind::RetainedArcSection, PreparedPieceKind::ClusterSpline}) {
+            check(std::ranges::find(geometry->pieces, kind, &PreparedPathPiece::kind) != geometry->pieces.end(), "mixed path piece");
+        }
+        const auto run = [&](bool starve) {
+            TrajectoryLimits limits;
+            limits.lookaheadDuration = 0.05;
+            DriverFixture f(limits);
+            check(f.driver.begin(), "mixed epoch");
+            f.send(PreparedGeometrySlice{.chain = 1, .commands = records, .pieces = geometry->pieces});
+            f.send(PreparedContinuousEnd{.chain = 1});
+            f.send(PreparedProgramEnd{});
+            const auto &stats = f.driver.planningDiagnostics().windows;
+            for (unsigned i = 0; i < 100000 && f.driver.state() != PreparedDriverState::Completed; ++i) {
+                f.sim.advanceTick();
+                const auto snapshot = f.sim.currentSnapshot();
+                check(!snapshot.faultCode, "mixed route backend fault");
+                if (!starve || snapshot.state != BackendState::Running) {
+                    f.service();
+                }
+            }
+            const auto endpoint = f.sim.currentSnapshot().commanded;
+            check(f.driver.state() == PreparedDriverState::Completed && (from - endpoint.position).length() <= 1e-8
+                && !endpoint.velocity.length() && !endpoint.acceleration.length() && stats.markers == records.size()
+                && f.completed == records.back().id && !stats.liveTickets && (starve ? stats.restartActivations > 0 : !stats.supplyRests),
+                "mixed path reaches selected endpoint");
+            return f.markers;
+        };
+        check(run(false) == run(true), "starvation preserves mixed feed and repeated-position activation order");
+    }
+
     void driverTerminal() {
         DriverFixture f;
         f.untilMoving();
+        const auto &moving = f.driver.planningDiagnostics().windows;
+        check(moving.sampledChunk == f.entered.back() && moving.remainingNormal > 0 && moving.remainingAlternative > 0
+            && moving.independentTail > 0, "normal horizon, resident alternative and independent tail are distinct");
         PreparedFeedbackMessage result;
         for (unsigned i = 0; i < 80000 && !f.feedback.tryPop(result); ++i) {
             f.sim.advanceTick();
@@ -545,6 +608,12 @@ namespace {
             && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "terminal stationary handoff releases fence");
         check(f.markers.size() == 8 && f.completed == 9 && f.entered.size() >= 3
             && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8, "uninterrupted execution");
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(stats.epoch == 1 && stats.successors + 1 == stats.activations && stats.activations == stats.admissions
+            && stats.admissions == stats.commits && stats.commits == stats.verifiedCandidates && !stats.supplyRests
+            && stats.terminalRests == 1 && stats.enteredChunks == f.entered.size() && stats.completedChunks == stats.enteredChunks
+            && stats.markers == f.markers.size() && stats.normalSeconds > 0 && !stats.alternativeSpans && stats.peakBytes
+            && stats.peakTickets == 2 && !stats.liveTickets && !stats.selected && !stats.candidate, "uninterrupted diagnostics");
         const auto &blocks = f.tracker.snapshot().completedBlocks;
         check(blocks.size() == 9 && blocks[7].id == 8 && blocks[8].id == 9, "nested closure order");
         f.send(PreparedProgramPause{.pause = 2});
@@ -562,7 +631,7 @@ namespace {
         check(f.driver.state() == PreparedDriverState::Completed && f.completed == 10, "legacy after terminal");
     }
 
-    void driverExhaustion(bool more) {
+    void driverExhaustion(bool more, bool hold = false, bool end = false) {
         TrajectoryLimits limits;
         limits.lookaheadDuration = 100;
         DriverFixture f(limits);
@@ -576,6 +645,17 @@ namespace {
         }
         check(f.driver.supplyHeld() && f.completed == 5 && !f.driver.hasPendingPublication(), "open exhausted chain waits");
         const auto entered = f.entered.size();
+        SessionCommandQueue commands;
+        ProgramExecutionController controller(f.demand, f.driver, commands);
+        controller.begin(1);
+        if (hold) {
+            check(commands.tryPush(FeedHold{}), "hold at exhausted S");
+            controller.service(f.sim.currentSnapshot(), false);
+            f.sim.advanceTick();
+            controller.service(f.sim.currentSnapshot(), false);
+            f.service();
+            check(controller.paused() && !controller.programPaused(), "operator hold before end inspection");
+        }
         if (more) {
             auto slice = lineSlice(5);
             auto &piece = slice.pieces.front();
@@ -586,15 +666,50 @@ namespace {
             f.send(std::move(slice));
         }
         f.send(PreparedContinuousEnd{.chain = 1});
-        f.send(PreparedProgramPause{.pause = 1});
-        for (unsigned i = 0; i < 15000 && f.driver.state() != PreparedDriverState::ProgramPaused; ++i) {
+        if (end) {
+            f.send(PreparedProgramEnd{});
+        } else {
+            f.send(PreparedProgramPause{.pause = 1});
+        }
+        if (hold && more) {
+            for (unsigned i = 0; i < 5; ++i) {
+                f.service();
+                f.sim.advanceTick();
+            }
+            check(f.driver.supplyHeld() && f.entered.size() == entered && commands.tryPush(Resume{}),
+                "held input inspection cannot skip or activate the next slice");
+            controller.service(f.sim.currentSnapshot(), false);
+        }
+        const auto expected = end ? PreparedDriverState::Completed : PreparedDriverState::ProgramPaused;
+        for (unsigned i = 0; i < 15000 && f.driver.state() != expected; ++i) {
             f.service();
             f.sim.advanceTick();
         }
-        check(f.driver.state() == PreparedDriverState::ProgramPaused && !f.driver.windowOutstanding()
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(stats.exhaustedClosures == !more && stats.restartActivations == more && !stats.liveTickets,
+            "empty supply closure must not restart");
+        check(f.driver.state() == expected && !f.driver.windowOutstanding()
             && (more ? f.entered.size() > entered : f.entered.size() == entered)
             && std::abs(f.sim.currentSnapshot().commanded.position.x - (more ? 40 : 32)) < 1e-8,
             "confirmed end releases M0 only after any later geometry executes");
+        controller.observeDriverState();
+        if (end) {
+            check(f.demand.mode() == ExecutorDemandMode::Idle, "exhausted end requests Idle without Run");
+            f.sim.advanceTick();
+            f.service();
+            controller.service(f.sim.currentSnapshot(), false);
+            controller.observeDriverState();
+            check(controller.state() == ProgramExecutionState::Completed && stats.fence == EpochResult::Completed,
+                "held program end seals and drains without movement");
+        } else if (hold) {
+            PreparedFeedbackMessage reply;
+            check(controller.programPaused() && !f.feedback.tryPop(reply) && commands.tryPush(Resume{}),
+                "a prior Resume cannot acknowledge a later M0");
+            controller.service(f.sim.currentSnapshot(), false);
+            check(!controller.paused() && f.demand.mode() == ExecutorDemandMode::Run && f.feedback.tryPop(reply)
+                && std::holds_alternative<ResumeProgram>(*reply) && !f.feedback.tryPop(reply),
+                "one fresh Resume clears established pauses exactly once");
+        }
     }
 
     void driverRestartFailure(bool submitted) {
@@ -651,6 +766,9 @@ namespace {
         }
         check(f.driver.supplyHeld() && !f.driver.hasPendingPublication() && f.entered.size() == entered
             && f.feedback.size() == 0, "Hold retains S without activation");
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(stats.operatorHold && !stats.restartActivations && !stats.restartPending && stats.restartCommits == submitted
+            && (submitted ? stats.revocations : stats.cancellations), "revoked or cancelled restart earns no activation");
         check(f.demand.request(1, ExecutorDemandMode::Run), "explicit resume at supply rest");
         f.service();
         check(!f.driver.hasPendingPublication(), "no publication before renewed acknowledgement");
@@ -697,6 +815,9 @@ namespace {
                 f.service(false);
             }
             check(!f.driver.windowOutstanding() && f.feedback.size() == 0 && f.driver.begin(2), "clean next epoch after Stop");
+            const auto &fresh = f.driver.planningDiagnostics().windows;
+            check(fresh.epoch == 2 && !fresh.solves && !fresh.markers && !fresh.fence && !fresh.peakBytes,
+                "new epoch clears prior window diagnostics");
 
             return;
         }
@@ -714,6 +835,14 @@ namespace {
                 waits += f.driver.supplyHeld();
             }
         }
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(stats.enteredNormal.compilation.calls == stats.activations && stats.enteredAlternative.compilation.calls == waits
+            && f.driver.planningDiagnostics().continuousModeInputs == 8 && f.driver.planningDiagnostics().timeLaw.correctionPassLocality.empty(),
+            "selected compilation diagnostics exclude abandoned candidates and repeated input loads");
+        check(stats.supplyRests == waits && stats.alternatives == waits && stats.restartActivations + stats.exhaustedClosures == waits
+            && stats.restartCommits == stats.restartActivations && stats.recoverySolves >= stats.restartActivations
+            && stats.alternativeSeconds > 0 && stats.normalSeconds > 0 && stats.markers == f.markers.size()
+            && stats.completedChunks == f.entered.size() && !stats.liveTickets, "starvation diagnostics");
         check(waits >= 2 && result && std::holds_alternative<ReleaseSynchronization>(*result)
             && !f.driver.windowOutstanding() && f.markers.size() == 8 && f.completed == 9
             && f.tracker.snapshot().completedBlocks.size() == 9 && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8,
@@ -820,6 +949,7 @@ namespace {
             }
         }
         check(owner.selectedAlternative() && !owner.candidate(), "executor selected alternative");
+        check(planner.diagnostics().windows.obsoleteCandidates == 1, "discarded speculation counted once");
         if (pending) {
             check(owner.finish().value() == Outcome::Obsolete, "discard late solve");
         } else {
@@ -906,7 +1036,8 @@ namespace {
         if (invalidInput) {
             check(!result && result.error().target.scope == WindowFailureScope::Epoch && result.error().message.contains("no curve"), "invalid input survives moving entry closure");
         } else if (obsolete) {
-            check(result && *result == Outcome::Obsolete, "discard obsolete capacity failure");
+            check(result && *result == Outcome::Obsolete && planner.diagnostics().windows.obsoleteFailures == 1,
+                "discard obsolete capacity failure");
         } else {
             check(!result && result.error().target.scope == WindowFailureScope::Moving
                 && result.error().target.predecessor == a->window->id && result.error().message.contains("command capacity"), "current capacity failure");
@@ -918,6 +1049,42 @@ namespace {
             check(recovered || recovered.error().target.scope == WindowFailureScope::Restart,
                 "recovery uses S after a stale moving failure");
         }
+    }
+
+    void boundedSearch(bool wholeChain, bool impossible) {
+        TrajectoryLimits limits;
+        if (wholeChain) {
+            limits.lookaheadDuration = std::numeric_limits<double>::infinity();
+        }
+        TrajectoryPlanner planner{limits, 16};
+        planner.reset(1);
+        Coordinator owner(planner, {.markers = impossible ? 0u : 5u});
+        for (unsigned i = 1; i <= 8; ++i) {
+            check(owner.append(lineSlice(i)).value(), "ended chain below rolling threshold");
+        }
+        check(owner.end({.epoch = 1, .sequence = 9, .chain = 1}).has_value(), "bounded chain end");
+        for (unsigned i = 0; i < 7; ++i) {
+            check(owner.solve() == Outcome::Pending, "capacity retry solves privately");
+            const auto result = owner.finish();
+            const auto &stats = planner.diagnostics().windows;
+            if (!result) {
+                check((wholeChain || impossible) && result.error().target.scope == WindowFailureScope::Initial
+                    && result.error().message.contains("required=") && result.error().message.contains("allowed=")
+                    && (wholeChain ? stats.capacityRetries == 0 : result.error().message.contains("search exhausted")),
+                    "intrinsic capacity failure and bounded search are distinct");
+                return;
+            }
+            if (*result == Outcome::Candidate) {
+                const auto &plan = owner.candidate();
+                check(!wholeChain && !impossible && plan->window->alternative && plan->window->id > 1
+                    && std::get<PlanChunk>(plan->items.front()).id > 1 && !plan->window->predecessor
+                    && !plan->window->entry.position.length() && stats.capacityRetries > 0
+                    && plan->activations.size() + plan->window->alternative->activations.size() <= 5,
+                    "smaller verified moving candidate has fresh physical identifiers at the original entry");
+                return;
+            }
+        }
+        throw std::runtime_error("capacity retries exceeded bound");
     }
 
     void historyLimits() {
@@ -1476,6 +1643,67 @@ namespace {
         }
     }
 
+    void acceleratedSupply(const Fixture &f, bool cancel) {
+        MachineConfiguration configuration;
+        configuration.simulation.servoPeriod = 0.001;
+        configuration.simulation.schedulerPeriod = 0.002;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        runtime.start();
+        auto &endpoint = runtime.endpoint();
+        auto &writer = *endpoint.planningWindows();
+        check(writer.registerEpoch(1, 0) && endpoint.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+            && writer.requestWindows(1), "accelerated entry");
+        runtime.serviceImmediate();
+        const auto plan = timed(f, 2, 1, 0.002);
+        const auto h = submit(writer, plan, f.planner);
+        runtime.setTickMultiplier(100);
+        check(runtime.beginTimedExecution(), "start accelerated scheduler");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto waitForRefill = [&](unsigned ticks) {
+            while (std::chrono::steady_clock::now() < deadline) {
+                if (runtime.snapshot().servoTicks == ticks && !runtime.executorBatchActive()) {
+                    return;
+                }
+                std::this_thread::yield();
+            }
+            throw std::runtime_error("missing accelerated chunk refill");
+        };
+        waitForRefill(2);
+        reply(writer, h, Status::Ok, plan);
+        reply(writer, h, Status::Activated, plan);
+        check(!writer.returned(h), "first refill has active resident work");
+        if (!cancel) {
+            runtime.releaseRefillOpportunity();
+            waitForRefill(4);
+            check(!writer.returned(h), "alternative retains slot");
+            runtime.releaseRefillOpportunity();
+            waitForRefill(6);
+            WindowSnapshot rest;
+            check(writer.returned(h) && writer.tryTakeWindowSnapshot(rest) && rest.phase == WindowPhase::SupplyHeld,
+                "mid-batch rest and return without route drain");
+        }
+        check(endpoint.publishDemand({2, 1, ExecutorDemandMode::Stop}) == DemandPublishResult::Published,
+            "accelerated Stop at refill");
+        ExecutionEpochFence fence;
+        while (!writer.pollFence(fence)) {
+            check(std::chrono::steady_clock::now() < deadline, "accelerated Stop awaits tick");
+            runtime.releaseRefillOpportunity();
+            std::this_thread::yield();
+        }
+        runtime.endTimedExecution();
+        check(fence.result == EpochResult::Stopped && writer.returned(h), "accelerated closure returns live ticket");
+        reply(writer, h, Status::Retired, plan);
+        WindowEvent event;
+        unsigned rests = 0;
+        while (writer.tryTakeWindowEvent(event)) {
+            rests += std::holds_alternative<WindowRest>(event.effect);
+        }
+        check(rests == !cancel && writer.requestLegacy(1), "accelerated selected effects drain");
+        runtime.serviceImmediate();
+        check(writer.ownership() == WindowOwnership::Legacy, "accelerated ownership return");
+        static_cast<void>(runtime.stop());
+    }
+
     void sharedSupplyHold(const Fixture &f) {
         SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
         auto &writer = *sim.planningWindows();
@@ -1850,6 +2078,40 @@ namespace {
             && effects(*core).size() == 4207, "deferred successor stale with blocked drain");
     }
 
+    void diagnosticReclamation(const Fixture &f) {
+        WindowExecutionDiagnostics stats;
+        WindowExecutionAccounting accounting(stats);
+        PresentationTracker tracker;
+        auto plan = packets(f, 1, 0);
+        auto &chunk = std::get<PlanChunk>(plan->items.front());
+        const auto history = Pool::SLOTS * Pool::CHUNKS;
+        for (unsigned i = 1; i <= 2000; ++i) {
+            const Pool::Handle handle{1, 0, i};
+            plan->window->id = i;
+            const Pool::Identity id{1, i, Entry::Initial, 0, 0};
+            accounting.stage(plan, handle, id);
+            if (i % 2) {
+                accounting.cancel(i);
+            } else {
+                check(accounting.disposition({handle, id, Status::Stale, {}}, plan) && accounting.drained(false),
+                    "rejected candidate drains");
+            }
+            check(accounting.empty() && plan.use_count() == 1 && !stats.liveTickets && !stats.enteredChunks,
+                "abandoned candidate releases ownership without credit");
+            chunk.id = i;
+            chunk.normalMotion[0].id = 2 * i;
+            chunk.stopTail[0].id = 2 * i + 1;
+            tracker.observeSelected({.entered = &chunk});
+            if (i > history) {
+                check(!tracker.executionSpanDiagnostic(1, 2 * (i - history))
+                    && !tracker.executionSpanDiagnostic(1, 2 * (i - history) + 1)
+                    && tracker.executionSpanDiagnostic(1, 2 * (i - history + 1)), "bounded selected diagnostic eviction");
+            }
+        }
+        check(stats.rejections == 1000 && stats.peakTickets == 1 && stats.reservations == 2000,
+            "repeated cancellation and rejection accounting");
+    }
+
     void capacity(const Fixture &f) {
         Pool pool(1, 0.001);
         const auto large = packets(f, 41, 0);
@@ -2067,8 +2329,12 @@ int main() {
         driverCancelled(false);
         driverCancelled(true);
         driverTerminal();
+        mixedRecovery();
         driverExhaustion(false);
         driverExhaustion(true);
+        driverExhaustion(false, true);
+        driverExhaustion(true, true);
+        driverExhaustion(false, true, true);
         driverRestartFailure(false);
         driverRestartFailure(true);
         driverRestartHold(false);
@@ -2077,6 +2343,9 @@ int main() {
         driverStarvation(true);
         physicalIdentifiers();
         historyLimits();
+        boundedSearch(false, false);
+        boundedSearch(false, true);
+        boundedSearch(true, false);
         unenteredCandidate();
         failureOwnership(false, false);
         failureOwnership(true, false);
@@ -2091,6 +2360,7 @@ int main() {
         ownership(fixture);
         rejection(fixture);
         capacity(fixture);
+        diagnosticReclamation(fixture);
         delayed(fixture);
         malformed(fixture);
         restart(fixture);
@@ -2103,6 +2373,8 @@ int main() {
         epochFences(fixture);
         sharedExecution(fixture);
         sharedSupplyHold(fixture);
+        acceleratedSupply(fixture, false);
+        acceleratedSupply(fixture, true);
         protectedRoutes(fixture);
         protectedOverride(fixture);
         sealedUpload(fixture);

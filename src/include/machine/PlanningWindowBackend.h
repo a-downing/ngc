@@ -68,6 +68,7 @@ namespace ngc {
         using Pool = PlanningWindowPool;
 
         virtual ~PlanningWindowBackend() = default;
+        virtual double referencePeriod() const noexcept = 0;
         // One reserved fence per shared program, independent of chain ownership.
         virtual std::uint64_t registerEpoch(EpochId epoch, DemandGeneration previous) noexcept = 0;
         virtual void cancelRegistration(EpochId epoch) noexcept = 0;

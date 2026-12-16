@@ -182,6 +182,7 @@ namespace ngc {
             WindowRuntime(std::uint64_t session, double period) : sessionId(session), pool(session, period) {}
 
             ~WindowRuntime() override;
+            double referencePeriod() const noexcept override { return pool.referencePeriod(); }
 
             const std::uint64_t sessionId;
             std::atomic<EpochId> registered{0};

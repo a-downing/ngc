@@ -7,6 +7,9 @@ namespace ngc {
             m_selected = id;
         }
         m_tickets.emplace(id, Ticket{std::move(plan), handle, identity});
+        ++m_stats.reservations;
+        m_stats.liveTickets = m_tickets.size();
+        m_stats.peakTickets = std::max(m_stats.peakTickets, m_tickets.size());
     }
 
     bool WindowExecutionAccounting::disposition(const Pool::Disposition &reply, const Plan &plan) {
@@ -19,7 +22,12 @@ namespace ngc {
             return false;
         }
         if (reply.status == Pool::Status::Ok) {
-            return !std::exchange(ticket.admitted, true);
+            if (std::exchange(ticket.admitted, true)) {
+                return false;
+            }
+            ++m_stats.admissions;
+
+            return true;
         }
         if (reply.status == Pool::Status::Activated) {
             if (!ticket.admitted || std::exchange(ticket.activated, true)) {
@@ -32,12 +40,19 @@ namespace ngc {
                 // Complete already reset the physical chunk cursor. Keep the
                 // logical activation and completion watermarks across S.
                 m_selected = reply.id.window;
+                ++m_stats.restartActivations;
                 m_rest.reset();
                 m_awaitingRest = false;
                 m_alternative = false;
             }
 
+            ++m_stats.activations;
             return true;
+        }
+        if (reply.status == Pool::Status::Revoked) {
+            ++m_stats.revocations;
+        } else if (reply.status != Pool::Status::Retired) {
+            ++m_stats.rejections;
         }
         ticket.final = true;
 
@@ -67,6 +82,9 @@ namespace ngc {
             }
             ticket.finished = true;
             m_rest = *rest;
+            m_stats.supplyRests += rest->supply;
+            m_stats.terminalRests += !rest->supply;
+            m_stats.phase = rest->supply ? WindowPhase::SupplyHeld : WindowPhase::Terminal;
             m_awaitingRest = false;
 
             return true;
@@ -83,6 +101,16 @@ namespace ngc {
                 return false;
             }
             m_entered = true;
+            ++m_stats.enteredChunks;
+            if (!m_index) {
+                if (stop) {
+                    m_stats.enteredAlternative += stop->diagnostics;
+                } else {
+                    m_stats.enteredNormal += window.diagnostics;
+                }
+            }
+            m_stats.selected = event.window;
+            m_stats.phase = stop ? WindowPhase::Alternative : WindowPhase::Normal;
             m_marker = 0;
             if (notify) {
                 notify({.entered = &chunk});
@@ -108,6 +136,7 @@ namespace ngc {
             }
             m_lastActivation = id;
             ++m_marker;
+            ++m_stats.markers;
             if (notify) {
                 const auto &presentation = stop ? stop->geometry.commands[input].presentation : plan.inputs[input].presentation;
                 notify({.presentation = &presentation, .activated = id});
@@ -138,6 +167,8 @@ namespace ngc {
                 }
             }
             m_decision = *choice;
+            m_stats.alternatives += choice->choice == WindowChoice::Alternative;
+            m_stats.successors += choice->choice == WindowChoice::Successor;
 
             return true;
         }
@@ -156,6 +187,13 @@ namespace ngc {
             if (notify) {
                 notify({.completed = completed});
             }
+        }
+        // A returned ticket or a partial cursor never earns a full packet.
+        ++m_stats.completedChunks;
+        (stop ? m_stats.alternativeSpans : m_stats.normalSpans) += chunk.normalMotion.size;
+        auto &seconds = stop ? m_stats.alternativeSeconds : m_stats.normalSeconds;
+        for (const auto &span : chunk.normalMotion) {
+            seconds += span.duration;
         }
         m_lastBranch = chunk.branch;
         m_entered = false;
@@ -189,6 +227,55 @@ namespace ngc {
             && (reply.commanded.position - m_rest->commanded.position).length() == 0;
     }
 
+    void WindowExecutionAccounting::sample(const WindowSnapshot &snapshot) {
+        m_stats.sampledChunk = 0;
+        m_stats.remainingNormal = 0;
+        m_stats.remainingAlternative = 0;
+        m_stats.readySuccessor = 0;
+        m_stats.independentTail = 0;
+        const auto active = m_tickets.find(m_selected);
+        if (!m_entered || snapshot.window != m_selected || active == m_tickets.end()
+                || snapshot.execution.epoch != active->second.identity.epoch || snapshot.phase != m_stats.phase) {
+            return;
+        }
+        const auto &plan = *active->second.plan;
+        const auto &stop = plan.window->alternative;
+        const auto &chunk = m_alternative ? stop->chunks[m_index] : std::get<PlanChunk>(plan.items[m_index]);
+        if (chunk.id != snapshot.execution.activeChunk) {
+            return;
+        }
+        m_stats.sampledChunk = chunk.id;
+        m_stats.independentTail = snapshot.execution.stopBranchRemainingSeconds;
+        const auto duration = [](const PlanChunk &packet) {
+            double seconds = 0;
+            for (const auto &span : packet.normalMotion) {
+                seconds += span.duration;
+            }
+
+            return seconds;
+        };
+        if (!m_alternative) {
+            m_stats.remainingNormal = snapshot.execution.activeNormalMotionRemainingSeconds;
+            for (auto i = m_index + 1; i < plan.items.size(); ++i) {
+                m_stats.remainingNormal += duration(std::get<PlanChunk>(plan.items[i]));
+            }
+            for (const auto &[id, ticket] : m_tickets) {
+                if (ticket.admitted && !ticket.final && ticket.identity.entry == Pool::Entry::Moving
+                        && ticket.identity.predecessor == m_selected) {
+                    for (const auto &item : ticket.plan->items) {
+                        m_stats.readySuccessor += duration(std::get<PlanChunk>(item));
+                    }
+                }
+            }
+        }
+        if (stop) {
+            m_stats.remainingAlternative = m_alternative ? snapshot.execution.activeNormalMotionRemainingSeconds : 0;
+            for (auto i = m_alternative ? m_index + 1 : 0; i < stop->chunks.size(); ++i) {
+                m_stats.remainingAlternative += duration(stop->chunks[i]);
+            }
+        }
+    }
+
     bool WindowExecutionAccounting::drained(bool abandoning) {
         // Poll final dispositions first, then drain the route ring. The final
         // reader has published all preceding effects before returning a ticket.
@@ -200,6 +287,7 @@ namespace ngc {
                 return false;
             } else {
                 it = m_tickets.erase(it);
+                m_stats.liveTickets = m_tickets.size();
             }
         }
 
@@ -207,10 +295,22 @@ namespace ngc {
     }
 
     WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand)
-        : m_backend(backend), m_planner(planner), m_demand(demand), m_coordinator(planner, {}), m_epoch(epoch) { }
+        : m_backend(backend), m_planner(planner), m_demand(demand), m_stats(planner.m_diagnostics.windows),
+          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}), m_accounting(m_stats), m_epoch(epoch) { }
 
     WindowExecution::~WindowExecution() {
         cancel();
+        if (finished() && m_closingSupply && supplyHeld() && !m_abandoning && !m_protection) {
+            ++m_stats.exhaustedClosures;
+        }
+        m_accounting.sample({});
+        m_stats.phase = WindowPhase::None;
+        m_stats.chain = 0;
+        m_stats.selected = 0;
+        m_stats.candidate = 0;
+        m_stats.restartPending = false;
+        m_stats.protecting = false;
+        m_stats.operatorHold = false;
     }
 
     void WindowExecution::fail(std::string error) {
@@ -264,18 +364,22 @@ namespace ngc {
                             || reply.window != m_protection->failure.target.predecessor) {
                         fail("unexpected stale planning failure");
                     }
+                    ++m_stats.staleFailures;
                     stale = true;
                     break;
                 case WindowFailureStatus::Latched:
+                    ++m_stats.latchedFailures;
                     m_protection->latched = true;
                     break;
                 case WindowFailureStatus::AtRest:
                     if (!m_protection->latched) {
                         fail("unacknowledged planning failure rest");
                     }
+                    ++m_stats.failedRests;
                     m_protection->rest = reply;
                     break;
                 case WindowFailureStatus::Interrupted:
+                    ++m_stats.interruptedFailures;
                     if (!m_abandoning) {
                         fail("protected execution interrupted by backend");
                     }
@@ -293,6 +397,7 @@ namespace ngc {
                 fail("planning window private cancellation failed");
                 return;
             }
+            ++m_stats.cancellations;
             m_accounting.cancel(m_upload->plan->window->id);
             m_upload.reset();
         }
@@ -365,7 +470,10 @@ namespace ngc {
                 committing ? "commit" : "stage", static_cast<int>(status)));
         }
         if (committing) {
+            ++m_stats.commits;
             m_restartSubmitted = upload.run != 0;
+            m_stats.restartCommits += m_restartSubmitted;
+            m_stats.restartPending = m_restartSubmitted;
             m_upload.reset();
         } else {
             ++upload.index;
@@ -389,17 +497,13 @@ namespace ngc {
         // and ordered observations have had an opportunity to supersede it.
         const auto outcome = m_coordinator.solve();
         m_pending = outcome == WindowPlanningCoordinator::Outcome::Pending;
-        m_exhausted |= outcome == WindowPlanningCoordinator::Outcome::Exhausted;
 
         return false;
     }
 
     void WindowExecution::authorizeRecovery() {
         m_authorized = 0;
-        WindowSnapshot snapshot;
-        if (m_backend.tryTakeWindowSnapshot(snapshot)) {
-            m_snapshot = snapshot;
-        }
+        m_heldAtRest = false;
         if (!supplyHeld() || !m_snapshot || m_snapshot->window != m_accounting.selected()
                 || m_snapshot->phase != WindowPhase::SupplyHeld || m_snapshot->execution.epoch != m_epoch
                 || m_restartSubmitted || m_abandoning || m_error || (!m_upload && !m_accounting.empty())) {
@@ -414,6 +518,9 @@ namespace ngc {
 
             return;
         }
+        m_heldAtRest = m_demand.epoch() == m_epoch && m_demand.mode() == ExecutorDemandMode::FeedHold
+            && s.demandAccepted && s.demandedMode == ExecutorDemandMode::FeedHold
+            && s.acknowledgedDemandGeneration == m_demand.lastGeneration();
         if (m_demand.epoch() == m_epoch && m_demand.mode() == ExecutorDemandMode::Run
                 && s.demandAccepted && s.demandedMode == ExecutorDemandMode::Run
                 && s.acknowledgedDemandGeneration == m_demand.lastGeneration()) {
@@ -423,6 +530,7 @@ namespace ngc {
 
     void WindowExecution::service(bool abandon, const WindowExecutionAccounting::Observer &notify) {
         using Status = Pool::Status;
+        m_stats.operatorHold = m_demand.mode() == ExecutorDemandMode::FeedHold;
         m_abandoning |= abandon;
         if (m_leaving) {
             if (m_backend.ownership() == WindowOwnership::Windows) {
@@ -447,6 +555,7 @@ namespace ngc {
                 const bool restart = reply.id.entry == Pool::Entry::Restart;
                 if (restart) {
                     m_restartSubmitted = false;
+                    m_stats.restartPending = false;
                 }
                 const bool heldInitial = m_demand.mode() == ExecutorDemandMode::FeedHold && reply.status == Status::Stale
                     && reply.id.entry == Pool::Entry::Initial;
@@ -503,11 +612,20 @@ namespace ngc {
                 protect(std::move(result.error()));
             }
         }
+        WindowSnapshot snapshot;
+        if (m_backend.tryTakeWindowSnapshot(snapshot)) {
+            m_snapshot = snapshot;
+        }
+        if (m_snapshot) {
+            m_accounting.sample(*m_snapshot);
+        }
+        m_stats.protecting = m_protection.has_value();
         if (m_protection && !m_abandoning) {
             if (m_protection->rest && m_accounting.empty() && !m_error) {
                 if (!m_accounting.matchesFailedRest(*m_protection->rest)) {
                     fail("protected rest does not match selected execution");
                 } else {
+                    m_stats.phase = WindowPhase::FailedRest;
                     m_leaving = m_backend.requestLegacy(m_epoch);
                 }
             }
@@ -520,7 +638,8 @@ namespace ngc {
         if (m_accounting.empty() && !m_upload) {
             if (m_abandoning || (!m_error && m_ended && m_accounting.rest() && !supplyHeld())) {
                 m_leaving = m_backend.requestLegacy(m_epoch);
-            } else if (m_authorized && m_ended && m_exhausted) {
+            } else if ((m_authorized || m_heldAtRest) && m_ended && m_coordinator.emptyAtRest()) {
+                m_closingSupply = true;
                 if (!m_accounting.settled()) {
                     fail("exhausted supply rest has incomplete command obligations");
                 } else {

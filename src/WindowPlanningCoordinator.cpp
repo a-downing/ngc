@@ -71,7 +71,7 @@ namespace ngc {
     }
 
     WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits)
-        : m_planner(planner), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch) {
+        : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch) {
         if (planner.m_preparedChain || planner.m_preparedWindow || !planner.m_window.empty()) {
             throw std::logic_error("window planning requires an empty planner");
         }
@@ -123,6 +123,10 @@ namespace ngc {
         if (used.bytes > m_limits.bytes) {
             return excess("byte", used.bytes, m_limits.bytes);
         }
+        m_stats.peakBytes = std::max(m_stats.peakBytes, used.bytes);
+        m_stats.peakMessages = std::max(m_stats.peakMessages, messages);
+        m_stats.peakCommands = std::max(m_stats.peakCommands, used.commands);
+        m_stats.peakTimingPieces = std::max(m_stats.peakTimingPieces, used.pieces);
 
         return {};
     }
@@ -143,6 +147,11 @@ namespace ngc {
         }
         m_dirty = true;
         m_chain = slice.chain;
+        m_stats.chain = slice.chain;
+        if (m_stats.epoch) {
+            m_planner.m_diagnostics.continuousModeInputs += std::ranges::count(slice.commands, true,
+                &PreparedCommandRecord::presentationActivation);
+        }
         m_sequence = slice.sequence;
         m_later.push_back(std::move(slice));
 
@@ -228,7 +237,21 @@ namespace ngc {
         const auto emitted = m_planner.m_emittedExit;
         const auto predecessor = m_planner.m_movingPredecessor;
         const auto fraction = m_planner.m_lastRollingVelocityFraction;
-        auto result = m_planner.planPreparedCandidate(m_ended);
+        const auto started = std::chrono::steady_clock::now();
+        const auto upper = m_attemptedTarget;
+        m_attemptedTarget = m_retryTarget ? m_retryTarget : std::min(m_planner.m_rollingTarget, m_planner.m_windowTimingPieces);
+        auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
+        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        ++m_stats.solves;
+        m_stats.recoverySolves += m_alternative;
+        m_stats.solveSeconds += seconds;
+        m_stats.maximumSolveSeconds = std::max(m_stats.maximumSolveSeconds, seconds);
+        if (result && *result) {
+            ++m_stats.verifiedCandidates;
+            m_stats.candidate = (*result)->window->id;
+        } else {
+            ++m_stats.unsuccessfulSearches;
+        }
         if (!result) {
             m_failure = result.error();
         } else if (*result) {
@@ -245,7 +268,17 @@ namespace ngc {
                 next.stopped = Cursor{{next.plan, &stop->remainder}, stop->rest, stop->rest,
                     stop->chunks.back().branch, std::nullopt};
             }
-            m_failure = capacity(nullptr);
+            const auto incoming = m_active && !m_alternative ? m_active->normalSuffix : Pool::Work{};
+            const auto measured = Pool::measure(*next.plan, m_limits.referencePeriod, incoming,
+                std::min(m_limits.chunks, Pool::CHUNKS), std::min(m_limits.markers, Pool::MARKERS));
+            if (!measured) {
+                ++m_stats.capacityRejections;
+                m_excess = measured.error();
+            } else {
+                next.normalSuffix = *measured;
+                m_excess.reset();
+                m_failure = capacity(nullptr);
+            }
             if (m_alternative && (!(window.entry.velocity.length() <= 1e-10)
                     || !(window.entry.acceleration.length() <= 1e-10))) {
                 m_failure = "uncertified stationary recovery entry";
@@ -286,11 +319,32 @@ namespace ngc {
             m_failure.reset();
             return Outcome::Obsolete;
         }
+        if (m_excess && !m_failure) {
+            // Yield to the session between searches. Reconstruct only the
+            // working view from the original exact cursor and later slices.
+            // The verified candidate has already spent its physical IDs.
+            m_next.reset();
+            m_stats.candidate = 0;
+            if (std::isinf(m_planner.limits().lookaheadDuration)) {
+                m_failure = *m_excess;
+            } else if (m_attemptedTarget > 2 && m_retries < 5) {
+                m_retryTarget = std::max<std::size_t>(2, m_attemptedTarget / 2);
+                ++m_retries;
+                ++m_stats.capacityRetries;
+                m_dirty = true;
+                return Outcome::Waiting;
+            } else {
+                m_failure = std::format("bounded capacity search exhausted after {} retries: {}", m_retries, *m_excess);
+            }
+        }
         if (m_failure) {
+            m_stats.candidate = 0;
             m_next.reset();
             return std::unexpected(Failure{m_solveTarget, *m_failure});
         }
 
+        m_retryTarget = 0;
+        m_retries = 0;
         return m_next ? Outcome::Candidate : Outcome::Waiting;
     }
 
@@ -335,6 +389,7 @@ namespace ngc {
         }
         m_upload.reset();
         if (std::exchange(m_restartRun, 0)) {
+            m_stats.candidate = 0;
             m_next.reset();
             m_dirty = true;
         }
@@ -356,6 +411,7 @@ namespace ngc {
             return;
         }
         m_active = std::exchange(m_next, std::nullopt);
+        m_stats.candidate = 0;
         m_alternative = false;
         m_acknowledged = false;
         m_later.clear();
@@ -376,6 +432,15 @@ namespace ngc {
     void WindowPlanningCoordinator::selectAlternative() {
         m_alternative = true;
         m_obsolete = m_solving;
+        m_excess.reset();
+        m_retryTarget = 0;
+        m_retries = 0;
+        if (m_solving && m_failure) {
+            ++m_stats.obsoleteFailures;
+        } else if (m_next) {
+            ++m_stats.obsoleteCandidates;
+        }
+        m_stats.candidate = 0;
         // Selection can arrive even after finish returned a moving error.
         m_failure.reset();
         m_next.reset();
@@ -398,6 +463,7 @@ namespace ngc {
             // Feed Hold may close initial admission before the first tick.
             // The original slices are still owned. Rebuild with fresh IDs.
             if (!m_active && reply.status == Pool::Status::Stale) {
+                m_stats.candidate = 0;
                 m_next.reset();
                 m_dirty = true;
             }

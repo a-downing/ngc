@@ -7,6 +7,7 @@ The [protocol specification](atomic_planning_protocol.md) and budgets are provis
 Production still publishes and executes individual normal chunks.
 [Phase 3](atomic_planning_phase3.md) implements pool admission and retirement in isolation.
 [Phase 4](atomic_planning_phase4.md) executes admitted windows in an opt-in core mode.
+[Phase 5](atomic_planning_phase5.md) connects opt-in shared Simulation through recovery, fencing and diagnostics. Application defaults remain legacy.
 
 ## Goal and scope
 

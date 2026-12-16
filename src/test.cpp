@@ -4409,6 +4409,40 @@ G1 F60 X2
         worker.join();
     }
 
+    void testSharedWindowPlayback() {
+        ngc::MachineConfiguration configuration;
+        ngc::MachineSessionManager worker(configuration, ngc::SimulationWindowMode::Shared);
+        const auto authority = worker.state().authority;
+        require(worker.powerOn(authority), "shared Simulation power on");
+        ngc::EpochId previous = 0;
+        for (const int multiplier : {1, 1000}) {
+            worker.setTickMultiplier(multiplier);
+            std::string program = "G20 G91 G64 P0.0001\nG1 F60\n";
+            const unsigned moves = multiplier == 1 ? 4 : 820;
+            for (unsigned i = 0; i < moves; ++i) {
+                program += "X0.01\n";
+            }
+            program += "M5\nG1 X0.01\nM2\n";
+            require(worker.start(authority, {{program, "shared-playback.ngc"}}, ngc::ToolTable{}), "start shared playback");
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+            auto snapshot = worker.snapshot();
+            while (snapshot.status != ngc::SimulationStatus::Error && std::chrono::steady_clock::now() < deadline
+                    && (snapshot.status != ngc::SimulationStatus::Completed || snapshot.trajectoryPlanning.windows.epoch == previous)) {
+                std::this_thread::yield();
+                snapshot = worker.snapshot();
+            }
+            const auto &stats = snapshot.trajectoryPlanning.windows;
+            require(snapshot.status == ngc::SimulationStatus::Completed && stats.epoch > previous
+                    && stats.fence == ngc::EpochResult::Completed && !stats.liveTickets && stats.markers == moves + 1
+                    && stats.terminalRests + stats.exhaustedClosures == 2 && stats.completedChunks == stats.enteredChunks,
+                std::format("shared playback x{} epoch={} markers={} rests={} activations={} status={} activity={} error={}",
+                    multiplier, stats.epoch, stats.markers, stats.terminalRests, stats.activations,
+                    static_cast<int>(snapshot.status), snapshot.trajectoryDriverActivity, snapshot.error));
+            previous = stats.epoch;
+        }
+        worker.join();
+    }
+
     void testSimulationProgramElapsedTimeIsPlaybackSpeedIndependent() {
         const auto runAtMultiplier = [](const int multiplier) {
             ngc::MachineSessionManager worker;
@@ -9937,6 +9971,7 @@ int main() {
         testMdiToolChangeUsesAutoloadPrograms();
         testMachineSessionManagerPersistsSimulationAcrossPowerCycle();
         testNormalProgramStartsAtRetainedBackendPosition();
+        testSharedWindowPlayback();
         testSimulationProgramElapsedTimeIsPlaybackSpeedIndependent();
         testInterpreterStatusMessagesPreserveOrder();
         testAlertAndM0RequireExplicitProgramResume();

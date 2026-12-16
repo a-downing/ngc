@@ -92,7 +92,7 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
 
     static std::unique_ptr<ngc::BackendRuntime> configuredRuntime(
             const ngc::MachineConfiguration &configuration,
-            const bool external) {
+            const bool external, ngc::SimulationWindowMode windows) {
 #ifdef __linux__
         if (external) {
             return std::make_unique<ngc::ExternalExecutorRuntime>(
@@ -106,7 +106,7 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
 #endif
 
         return std::make_unique<ngc::InProcessSimulationRuntime>(
-            configuration);
+            configuration, windows);
     }
 
 public:
@@ -121,8 +121,8 @@ public:
 
     SessionBackendRuntime(
             const ngc::MachineConfiguration &configuration,
-            const bool external)
-        : m_runtime(configuredRuntime(configuration, external)),
+            const bool external, ngc::SimulationWindowMode windows)
+        : m_runtime(configuredRuntime(configuration, external, windows)),
           m_simulation(external ? nullptr
                                 : static_cast<ngc::InProcessSimulationRuntime *>(
                                       m_runtime.get())),
@@ -370,8 +370,10 @@ public:
     explicit MachineSessionHost(
             const ngc::MachineConfiguration &configuration,
             const MachineControlTarget target = MachineControlTarget::Simulation,
-            const bool useConfiguredMachineExecutor = false)
-        : m_runtime(configuration, useConfiguredMachineExecutor),
+            const bool useConfiguredMachineExecutor = false,
+            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy)
+        : m_runtime(configuration, useConfiguredMachineExecutor,
+              target == MachineControlTarget::Simulation ? windows : ngc::SimulationWindowMode::Legacy),
           m_machineSession(configuration.unit,
                            target == MachineControlTarget::Simulation
                                ? ngc::InterpretationMode::Simulation
@@ -1841,6 +1843,9 @@ private:
                 m_snapshot.trajectoryPlanningActivitySeconds=
                     m_machineSession.driver().planningActivitySeconds();
                 m_snapshot.trajectoryDriverActivity=m_machineSession.driver().activity();
+                if (m_machineSession.driver().windowEnabled()) {
+                    m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
+                }
                 m_snapshot.supplyHeld = m_machineSession.driver().supplyHeld();
                 m_snapshot.trajectoryContinuousPlanSummary=
                     m_machineSession.driver().lastContinuousPlanSummary();
@@ -2083,7 +2088,9 @@ private:
                 }
 
                 const auto filled = operation.pumped > 0;
-                m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
+                if (!m_machineSession.driver().windowEnabled()) {
+                    m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
+                }
                 copyTimingSnapshot();
                 m_runtime.setRollingSupplyActive(
                     m_runtime.tickMultiplier() > 1
@@ -2219,17 +2226,14 @@ public:
         : m_simulation(std::make_unique<detail::MachineSessionHost>(
               unit, limits, timing)) {}
 
-    explicit MachineSessionManager(const ngc::MachineConfiguration &configuration)
+    explicit MachineSessionManager(const ngc::MachineConfiguration &configuration,
+            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy)
+        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, windows))
 #ifdef __linux__
-        : m_simulation(
-              std::make_unique<detail::MachineSessionHost>(configuration)),
-          m_machine(configuration.machineExecutor
+          , m_machine(configuration.machineExecutor
               ? std::make_unique<detail::MachineSessionHost>(
                     configuration, MachineControlTarget::Machine, true)
               : nullptr)
-#else
-        : m_simulation(
-              std::make_unique<detail::MachineSessionHost>(configuration))
 #endif
           {}
 

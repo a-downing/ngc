@@ -345,7 +345,7 @@ namespace ngc {
                     || update.state == ProgramOperationState::StopComplete || update.state == ProgramOperationState::Error)) {
                 withPresentationLock([&] { m_presentationTracker.finishOrderedProgram(); });
             }
-            if (update.state == ProgramOperationState::Paused
+            if ((update.state == ProgramOperationState::Paused && !m_driver.canInspectHeldEnd())
                 || update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Completed
                 || update.state == ProgramOperationState::Error) {

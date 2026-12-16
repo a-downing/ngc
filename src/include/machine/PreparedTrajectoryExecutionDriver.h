@@ -30,6 +30,7 @@ namespace ngc {
         PlanningWindowBackend *m_windows;
         std::unique_ptr<WindowExecution> m_chain;
         bool m_entering = false;
+        bool m_stationaryClosure = false;
         std::uint64_t m_session = 0;
         std::uint64_t m_failedRequest = 0;
         std::optional<ExecutionEpochFence> m_fence;
@@ -333,6 +334,7 @@ namespace ngc {
             m_failedPosition.reset();
             m_observedCancellation = false;
             m_outstandingChunks = 0;
+            m_stationaryClosure = false;
             m_forwardComplete = false;
             m_probePending = false;
             m_probeFence.reset();
@@ -343,6 +345,9 @@ namespace ngc {
             m_epoch = epoch;
             m_nextSequence = 1;
             m_planner.clearDiagnostics();
+            if (m_windows) {
+                m_planner.m_diagnostics.windows.epoch = epoch;
+            }
             m_planner.reset(epoch, position);
             m_backendReady = m_demand.request(
                 epoch, ExecutorDemandMode::Run);
@@ -378,6 +383,11 @@ namespace ngc {
             return std::exchange(m_presentationUpdate, std::nullopt);
         }
 
+        bool canInspectHeldEnd() const {
+            return m_windows && m_demand.mode() == ExecutorDemandMode::FeedHold && !m_programPause && !m_forwardComplete
+                && !m_deferredMessage && (m_chain ? m_chain->canInspectHeldEnd() : m_stationaryClosure);
+        }
+
         bool resumeProgram() {
             if (state() != PreparedDriverState::ProgramPaused) {
                 return false;
@@ -400,9 +410,35 @@ namespace ngc {
                 return false;
             }
             if (m_entering || (m_windows && (m_cancelled.load(std::memory_order_acquire)
-                    || m_demand.mode() != ExecutorDemandMode::Run))) {
+                    || (m_demand.mode() != ExecutorDemandMode::Run && !canInspectHeldEnd())))) {
                 return false;
             }
+            if (canInspectHeldEnd()) {
+                // Inspect only ordered closure records. Keep the first other
+                // message in the ordinary validated inspection slot until Run.
+                PreparedForwardMessage message;
+                if (!m_forward.tryPop(message)) {
+                    return false;
+                }
+                if (!message) {
+                    streamFailure("null prepared record at stationary closure");
+                    return false;
+                }
+                if (!validateSequence(*message)) {
+                    return false;
+                }
+                const bool closure = m_chain ? std::holds_alternative<PreparedContinuousEnd>(*message)
+                    : std::holds_alternative<PreparedProgramPause>(*message) || std::holds_alternative<PreparedProgramEnd>(*message);
+                if (!closure && !std::holds_alternative<PreparedBlockLifecycleMessage>(*message)
+                        && !std::holds_alternative<PreparedStatusMessage>(*message) && !std::holds_alternative<PreparedFailure>(*message)) {
+                    m_deferredMessage = std::move(*message);
+                    return false;
+                }
+
+                return processMessage(std::move(*message), std::forward<ObserveLifecycle>(observeLifecycle),
+                    std::forward<ObserveStatus>(observeStatus), true);
+            }
+            m_stationaryClosure = false;
             if (m_chain) {
                 const auto progress = m_chain->pump();
                 if (!progress) {
@@ -601,6 +637,7 @@ namespace ngc {
                     if (m_failedPosition && !m_error) {
                         m_error = m_protectedFailure;
                     }
+                    m_stationaryClosure = !m_abandoning && !m_error;
                     m_chain.reset();
                 }
             }
@@ -623,6 +660,7 @@ namespace ngc {
                     m_synchronizationFence.reset();
                     m_programPause.reset();
                 }
+                m_planner.m_diagnostics.windows.fence = m_fence->result;
                 m_drained = true;
             }
         }

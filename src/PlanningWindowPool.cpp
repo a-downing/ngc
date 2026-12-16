@@ -14,7 +14,10 @@ namespace ngc {
     using Pool = PlanningWindowPool;
 
     bool Pool::Work::fits() const noexcept {
-        return intervals <= 64 && transitions <= 8 && markers <= 256 && outputs <= 32;
+        constexpr auto maximum = limits();
+
+        return intervals <= maximum.intervals && transitions <= maximum.transitions
+            && markers <= maximum.markers && outputs <= maximum.outputs;
     }
 
     Pool::Work Pool::Work::operator+(const Work other) const noexcept {
@@ -68,6 +71,39 @@ namespace ngc {
                 }
 
                 return true;
+            }
+
+            // Both preflight and final admission include every independent
+            // tail without extending the ordinary route through its padding.
+            std::optional<Pool::Work> packet(const PlanChunk &chunk, double tick) {
+                std::array<Pool::Work, MAX_NORMAL_SPANS_PER_CHUNK> work{};
+                for (const auto &marker : chunk.markers) {
+                    ++work[marker.span].markers;
+                }
+                for (unsigned i = 0; i < chunk.normalMotion.size; ++i) {
+                    work[i].intervals = 1;
+                    work[i].transitions = i + 1 == chunk.normalMotion.size;
+                    if (!append(tick, chunk.normalMotion[i].duration, work[i])) {
+                        return suffix;
+                    }
+                }
+                auto fault = *this;
+                for (const auto &span : chunk.stopTail) {
+                    if (!fault.append(tick, span.duration, {1})) {
+                        return fault.suffix;
+                    }
+                }
+                maximumFaultPrefix = std::max(maximumFaultPrefix, fault.prefix.intervals);
+
+                return {};
+            }
+
+            unsigned maximumFaultPrefix = 0;
+            Pool::Work incoming() const {
+                auto result = prefix;
+                result.intervals = std::max(result.intervals, maximumFaultPrefix);
+
+                return result;
             }
         };
 
@@ -127,13 +163,11 @@ namespace ngc {
                 }
                 auto &range = i < d.normal.chunks ? d.normal : d.alternative;
                 range.markers += chunk.markers.size;
-                std::array<Pool::Work, MAX_NORMAL_SPANS_PER_CHUNK> work{};
                 for (const auto &marker : chunk.markers) {
                     if (marker.id <= lower.marker || !markers.insert(marker.id).second) {
                         return Status::Invalid;
                     }
                     ids.marker = std::max(ids.marker, marker.id);
-                    ++work[marker.span].markers;
                 }
                 for (unsigned j = 0; j < chunk.normalMotion.size; ++j) {
                     const auto &span = chunk.normalMotion[j];
@@ -143,19 +177,14 @@ namespace ngc {
                     ids.polynomial = std::max(ids.polynomial, span.id);
                     previous = executionSpanEnd(span);
                     range.duration += span.duration;
-                    work[j].intervals = 1;
-                    work[j].transitions = j + 1 == chunk.normalMotion.size;
-                    if (!path.append(tick, span.duration, work[j])) {
-                        return Status::WorkCapacity;
-                    }
                 }
                 if (!std::isfinite(range.duration) || !continuous(previous, chunk.branchState)) {
                     return Status::Invalid;
                 }
 
-                // A fault can enter any independent tail. Check each fork
-                // without extending the ordinary path by its padding.
-                auto fault = path;
+                if (path.packet(chunk, tick)) {
+                    return Status::WorkCapacity;
+                }
                 auto tailState = previous;
                 for (const auto &span : chunk.stopTail) {
                     if (span.id <= lower.polynomial || !spans.insert(span.id).second || !continuous(tailState, executionSpanStart(span))) {
@@ -163,13 +192,7 @@ namespace ngc {
                     }
                     ids.polynomial = std::max(ids.polynomial, span.id);
                     tailState = executionSpanEnd(span);
-                    if (!fault.append(tick, span.duration, {1})) {
-                        return Status::WorkCapacity;
-                    }
                 }
-                // Include faults reachable in the first tick after an
-                // incoming moving seam, even for a very short normal route.
-                d.prefix.intervals = std::max(d.prefix.intervals, fault.prefix.intervals);
                 if (!continuous(tailState, chunk.stopState)) {
                     return Status::Invalid;
                 }
@@ -182,8 +205,7 @@ namespace ngc {
                     d.normalSuffix = path.suffix;
                 }
             }
-            path.prefix.intervals = std::max(path.prefix.intervals, d.prefix.intervals);
-            d.prefix = path.prefix;
+            d.prefix = path.incoming();
             if (!stationary(previous) || !stationary(d.rest) || !continuous(previous, d.rest)
                     || !associationsMatch(chunks, d.normal.chunks, plan.inputs, plan.activations)) {
                 return Status::Invalid;
@@ -197,6 +219,54 @@ namespace ngc {
 
             return Status::Ok;
         }
+    }
+
+    std::expected<Pool::Work, std::string> Pool::measure(const PlannedExecution &plan, double tick,
+            Work predecessor, unsigned chunks, unsigned markers) {
+        const auto &stop = plan.window->alternative;
+        const auto count = plan.items.size() + (stop ? stop->chunks.size() : 0);
+        const auto excess = [](const char *name, std::size_t required, std::size_t allowed) {
+            return std::format("window {} capacity exceeded: required={} allowed={}", name, required, allowed);
+        };
+        if (count > chunks) {
+            return std::unexpected(excess("chunk", count, chunks));
+        }
+        const auto workError = [&](Work work) {
+            constexpr auto maximum = Work::limits();
+            if (work.intervals > maximum.intervals) {
+                return excess("execution span", work.intervals, maximum.intervals);
+            }
+            if (work.transitions > maximum.transitions) {
+                return excess("transition", work.transitions, maximum.transitions);
+            }
+            if (work.markers > maximum.markers) {
+                return excess("per-tick marker", work.markers, maximum.markers);
+            }
+
+            return excess("scheduled output", work.outputs, maximum.outputs);
+        };
+        Traversal path;
+        Work suffix;
+        unsigned total = 0;
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto &chunk = i < plan.items.size() ? std::get<PlanChunk>(plan.items[i]) : stop->chunks[i - plan.items.size()];
+            total += chunk.markers.size;
+            if (auto overflow = path.packet(chunk, tick)) {
+                return std::unexpected(workError(*overflow));
+            }
+            if (i + 1 == plan.items.size()) {
+                suffix = path.suffix;
+            }
+        }
+        if (total > markers) {
+            return std::unexpected(excess("marker", total, markers));
+        }
+        const auto seam = predecessor + path.incoming();
+        if (!seam.fits()) {
+            return std::unexpected(workError(seam));
+        }
+
+        return suffix;
     }
 
     std::size_t Pool::slotBytes() noexcept {

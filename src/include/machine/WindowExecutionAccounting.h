@@ -28,6 +28,7 @@ namespace ngc {
             bool finished = false;
         };
 
+        WindowExecutionDiagnostics &m_stats;
         std::map<WindowId, Ticket> m_tickets;
         WindowId m_selected = 0;
         std::size_t m_index = 0;
@@ -43,11 +44,16 @@ namespace ngc {
 
     public:
         using Observer = std::function<void(const SelectedExecutionEffect &)>;
-        void cancel(WindowId window) { m_tickets.erase(window); }
+        explicit WindowExecutionAccounting(WindowExecutionDiagnostics &stats) : m_stats(stats) { }
+        void cancel(WindowId window) {
+            m_tickets.erase(window);
+            m_stats.liveTickets = m_tickets.size();
+        }
         void stage(Plan plan, Pool::Handle handle, Pool::Identity identity);
         bool disposition(const Pool::Disposition &reply, const Plan &plan);
         bool observe(const WindowEvent &event, const Observer &notify);
         bool drained(bool abandoning);
+        void sample(const WindowSnapshot &snapshot);
         const auto &rest() const { return m_rest; }
         WindowId selected() const { return m_selected; }
         bool matchesFailedRest(const WindowFailureReply &reply) const;
@@ -74,7 +80,9 @@ namespace ngc {
         std::optional<WindowSnapshot> m_snapshot;
         DemandGeneration m_authorized = 0;
         bool m_restartSubmitted = false;
-        bool m_exhausted = false;
+        bool m_closingSupply = false;
+        bool m_heldAtRest = false;
+        WindowExecutionDiagnostics &m_stats;
         WindowPlanningCoordinator m_coordinator;
         WindowExecutionAccounting m_accounting;
         EpochId m_epoch;
@@ -129,6 +137,9 @@ namespace ngc {
         }
         bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Legacy; }
         bool supplyHeld() const { return m_accounting.rest() && m_accounting.rest()->supply; }
+        bool canInspectHeldEnd() const {
+            return m_heldAtRest && canRead() && !m_leaving && !m_error && m_coordinator.emptyAtRest();
+        }
         bool uploading() const { return m_upload.has_value(); }
         const auto &error() const { return m_error; }
         std::string activity() const;
