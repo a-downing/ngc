@@ -678,6 +678,9 @@ namespace ngc {
         if (!m_replies.tryPush({{handle, m_slots[handle.slot].descriptor.id, status, cursor}, m_routes})) {
             std::terminate(); // Each live ticket owns space through its final disposition.
         }
+        if (m_dispositions != UINT64_MAX) {
+            ++m_dispositions;
+        }
     }
 
     void Pool::release(const Handle handle, const Status status, const Cursor cursor) noexcept {

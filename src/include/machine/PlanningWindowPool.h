@@ -222,6 +222,7 @@ namespace ngc {
         // even when the publisher cannot forward any of the earlier effects.
         friend class ProductionExecutorCore;
         std::uint64_t m_routes = 0;
+        std::uint64_t m_dispositions = 0;
         std::optional<Handle> m_deferred;
         std::optional<Handle> m_ready;
         std::optional<Handle> m_active;

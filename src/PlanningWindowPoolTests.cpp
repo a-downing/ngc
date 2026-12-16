@@ -2223,6 +2223,32 @@ namespace {
             check(channels->returns.acquire(17, handle) && !channels->returns.acquire(17, handle), "exact mirrored return");
         }
 
+        Pool::Handle publish(const Plan &plan) {
+            const auto handle = reserve(plan);
+            const auto count = plan->items.size() + (plan->window->alternative ? plan->window->alternative->chunks.size() : 0);
+            for (unsigned i = 0; i < count; ++i) {
+                write(handle, plan, i);
+                pump();
+            }
+            exchange(transport::Finish{handle, sent, false});
+
+            return handle;
+        }
+
+        void protect(transport::Sequence id, WindowFailureTarget target) {
+            check(ipcTryPush(channels->failures, {target, id}), "enqueue failure");
+            pump();
+        }
+
+        using Failure = transport::Ordered<WindowFailureReply>;
+        Failure failure(transport::Sequence id, WindowFailureStatus status, unsigned prior, EpochId epoch = 1) {
+            Failure result;
+            check(ipcTryPop(channels->failureReplies, result) && result.value.request == id && result.value.epoch == epoch
+                && result.value.status == status && result.through.failures == prior, "failure identity or order");
+
+            return result;
+        }
+
         void disposition(Pool::Handle handle, Status status, unsigned prior, unsigned routes) {
             OrderedDisposition record;
             check(ipcTryPop(channels->dispositions, record) && record.value.handle == handle && record.value.status == status
@@ -2447,6 +2473,158 @@ namespace {
         b.disposition(handle, Status::Activated, 1, 0);
         b.disposition(handle, Status::Retired, 2, 6);
         check(b.bridge.drained() && !ipcTryPop(b.channels->dispositions, record), "duplicate disposition");
+    }
+
+    void bridgeFailureOrder(const Fixture &f) {
+        using Scope = WindowFailureScope;
+        using Result = WindowFailureStatus;
+        BridgeFixture b;
+        b.protect(0, {1, Scope::Epoch});
+        b.failure(0, Result::Stale, 0);
+        b.protect(8, {2, Scope::Epoch});
+        b.failure(8, Result::Stale, 1, 2);
+        b.protect(8, {1, Scope::Epoch});
+        b.failure(8, Result::Stale, 2);
+
+        const auto handle = b.publish(timed(f, 1, 1, 0.002));
+        b.core->servoTick();
+        b.core->servoTick();
+        b.protect(11, {1, Scope::Moving, 1});
+        b.core->serviceImmediate();
+        b.pump();
+        const auto stale = b.failure(11, Result::Stale, 3);
+        check(stale.value.window == 1 && stale.through.routes == 7 && stale.through.dispositions == 2,
+            "stale moving result must follow alternative selection");
+        b.protect(12, {1, Scope::Restart, 1});
+        b.core->servoTick();
+        b.core->servoTick();
+        b.pump(12);
+        const auto latch = b.failure(12, Result::Latched, 4);
+        const auto rest = b.failure(12, Result::AtRest, 5);
+        check(latch.through.routes == 7 && latch.through.dispositions == 2 && rest.through.routes == 11
+            && rest.through.dispositions == 3 && rest.value.window == 1 && rest.value.branch == 2, "selected failure boundaries");
+        b.acknowledge(handle);
+        ExecutionEpochFence fence;
+        check(b.core->planningWindows()->pollFence(fence) && fence.result == EpochResult::PlanningFailed && fence.failureRequest == 12,
+            "failure identity changed at core fence");
+        b.post(transport::Leave{});
+        b.pump();
+        b.core->serviceImmediate();
+        b.pump();
+        check(b.receive().through.failures == 6, "handoff omitted failure replies");
+    }
+
+    void bridgeInitialFailure(const Fixture &f) {
+        using Scope = WindowFailureScope;
+        using Result = WindowFailureStatus;
+        BridgeFixture b;
+        b.protect(1, {1, Scope::Epoch, 42});
+        b.failure(1, Result::Stale, 0);
+        for (unsigned i = 0; i < 8; ++i) {
+            check(ipcTryPush(b.channels->replies, {}), "block ordinary replies");
+        }
+        b.post(transport::Enter{});
+        b.pump();
+        b.protect(2, {1, Scope::Initial});
+        b.core->serviceImmediate();
+        b.pump(2);
+        b.failure(2, Result::Latched, 1);
+        const auto rest = b.failure(2, Result::AtRest, 2);
+        check(!rest.value.window && !rest.through.routes && !rest.through.dispositions, "initial failure credited motion");
+        BridgeFixture::OrderedReply reply;
+        for (unsigned i = 0; i < 8; ++i) {
+            check(ipcTryPop(b.channels->replies, reply) && !reply.value.request, "ordinary reply overwritten");
+        }
+        b.pump();
+        b.receive(Status::Stale);
+        b.exchange(reservation(timed(f, 1, 0, 0.001)), Status::Stale);
+    }
+
+    void bridgeFailurePressure(const Fixture &f) {
+        using Result = WindowFailureStatus;
+        BridgeFixture b;
+        const auto handle = b.publish(timed(f, 32, 1, 0.001));
+        for (unsigned i = 0; i < 8; ++i) {
+            check(ipcTryPush(b.channels->dispositions, {}), "block dispositions");
+        }
+        for (unsigned i = 0; i < 16; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(70);
+        b.protect(9, {1, WindowFailureScope::Moving, 1});
+        for (unsigned i = 0; i < 20; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(3);
+        b.acknowledge(handle);
+        const auto latch = b.failure(9, Result::Latched, 0);
+        const auto rest = b.failure(9, Result::AtRest, 1);
+        check(latch.through.routes == 82 && latch.through.dispositions == 2 && rest.through.routes == 166
+            && rest.through.dispositions == 3 && rest.value.branch == 33 && b.core->outputState().safeOutputsRequired,
+            "failure used forwarded counts or failed to complete under pressure");
+    }
+
+    void bridgeFailureInterruption(const Fixture &f) {
+        using Scope = WindowFailureScope;
+        using Result = WindowFailureStatus;
+        for (bool latched : {false, true}) {
+            BridgeFixture b;
+            const auto h = b.publish(timed(f, 3, 1, 0.001));
+            b.core->servoTick();
+            b.protect(3, {1, Scope::Epoch});
+            if (latched) {
+                b.core->serviceImmediate();
+            }
+            b.bridge.quiesce();
+            check(!b.bridge.drained(), "lost outstanding failure at quiescence");
+            b.pump(5);
+            if (latched) {
+                b.failure(3, Result::Latched, 0);
+            }
+            const auto interrupted = b.failure(3, Result::Interrupted, latched ? 1 : 0);
+            check(interrupted.through.dispositions == 3 && interrupted.through.routes == 7 && !b.bridge.drained(),
+                "teardown skipped the final route effect");
+            b.pump();
+            check(b.bridge.drained(), "missing teardown retirement");
+            b.acknowledge(h);
+        }
+
+        BridgeFixture b;
+        const auto h = b.publish(timed(f, 3, 1, 0.001));
+        b.core->servoTick();
+        const auto next = timed(f, 1, 0, 0.001, 4);
+        const auto n = b.reserve(next);
+        b.post(transport::Finish{n, b.sent + 1, false});
+        for (unsigned id = 1; id <= 2; ++id) {
+            b.protect(id, {1, Scope::Moving, 77});
+            b.core->serviceImmediate();
+            b.pump();
+        }
+        b.protect(3, {1, Scope::Epoch});
+        b.core->serviceImmediate();
+        b.pump(3);
+        b.waiting();
+        b.write(n, next, 0);
+        b.pump();
+        b.receive(Status::Stale);
+        b.exchange(transport::Finish{n, b.sent, true});
+        b.acknowledge(n);
+        demand(*b.core, 2, ExecutorDemandMode::Stop);
+        for (unsigned i = 0; i < 8; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(12);
+        b.acknowledge(h);
+        b.exchange(transport::Leave{}, Status::Busy);
+        b.failure(1, Result::Stale, 0);
+        b.failure(2, Result::Stale, 1);
+        b.pump(4);
+        b.failure(3, Result::Latched, 2);
+        b.failure(3, Result::Interrupted, 3);
+        BridgeFixture::Failure extra;
+        ExecutionEpochFence fence;
+        check(!ipcTryPop(b.channels->failureReplies, extra) && b.core->planningWindows()->pollFence(fence)
+            && fence.result == EpochResult::Stopped, "blocked failure interfered with Stop");
     }
 
     void bridgeProtection(const Fixture &f) {
@@ -2961,6 +3139,10 @@ int main() {
         bridgePressure(fixture);
         bridgeSelection(fixture);
         bridgeProtection(fixture);
+        bridgeFailureOrder(fixture);
+        bridgeInitialFailure(fixture);
+        bridgeFailurePressure(fixture);
+        bridgeFailureInterruption(fixture);
         peerValidation(fixture);
         diagnosticReclamation(fixture);
         delayed(fixture);

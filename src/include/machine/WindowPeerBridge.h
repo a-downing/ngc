@@ -19,7 +19,7 @@ namespace ngc::window_transport {
         PeerBridge(const PeerBridge &) = delete;
         PeerBridge &operator=(const PeerBridge &) = delete;
 
-        // One upload, request, reply, route, disposition and snapshot per pass.
+        // At most one record per channel per pass, plus both return cells.
         // False indicates a terminal transport error, never ordinary pressure.
         bool service(Ingress ingress);
         void closeWriter() noexcept;
@@ -31,7 +31,7 @@ namespace ngc::window_transport {
     private:
         using Status = Pool::Status;
         ProductionExecutorCore::WindowRuntime &m_windows;
-        const std::atomic<DemandGeneration> &m_demand;
+        ProductionExecutorCore &m_core;
         Channels &m_channels;
         SharedLatestValueProducer<WindowSnapshot> m_snapshots;
         std::unique_ptr<Upload> m_packet = std::make_unique<Upload>();
@@ -41,6 +41,9 @@ namespace ngc::window_transport {
         Status m_writeError = Status::Ok;
         Sequence m_consumed = 0;
         Sequence m_lastRequest = 0;
+        Sequence m_lastFailure = 0;
+        EpochId m_latchedEpoch = 0;
+        std::optional<Ordered<WindowFailureReply>> m_failureReply;
         Progress m_sent{};
         std::optional<Request> m_request;
         std::optional<Ordered<Reply>> m_reply;
@@ -53,6 +56,7 @@ namespace ngc::window_transport {
 
         bool mirror() noexcept;
         bool forward() noexcept;
+        bool serviceFailure() noexcept;
         void dispatch(Ingress ingress);
         void respond(Status status, Pool::Handle handle = {}, Progress through = {});
         bool authorized(EpochId epoch) const noexcept;

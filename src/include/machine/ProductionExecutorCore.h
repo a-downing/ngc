@@ -229,7 +229,14 @@ namespace ngc {
             std::uint64_t lastRequest = 0;
             bool outstandingFailure = false;
             SpscChannel<WindowFailureRequest, 1> requests;
-            SpscChannel<WindowFailureReply, 2> replies;
+            struct FailureReport {
+                WindowFailureReply reply;
+                std::uint64_t routes;
+                std::uint64_t dispositions;
+            };
+            bool submitFailure(WindowFailureRequest request) noexcept;
+            bool pollFailureReport(FailureReport &report) noexcept;
+            SpscChannel<FailureReport, 2> replies;
             std::optional<WindowFailureRequest> failure;
             EpochId failedEpoch = 0;
             Pool pool;

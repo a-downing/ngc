@@ -134,20 +134,40 @@ namespace ngc {
     }
 
     std::uint64_t ProductionExecutorCore::WindowRuntime::requestFailure(WindowFailureTarget target) noexcept {
-        if (ownership() != WindowOwnership::Windows || target.epoch != ownedEpoch || !publicationAllowed(target.epoch) || outstandingFailure
-                || lastRequest == UINT64_MAX || !requests.tryPush({target, lastRequest + 1})) {
+        if (lastRequest == UINT64_MAX || !submitFailure({target, lastRequest + 1})) {
             return 0;
         }
+
+        return lastRequest;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::submitFailure(WindowFailureRequest request) noexcept {
+        const auto epoch = request.target.epoch;
+        if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || !publicationAllowed(epoch) || outstandingFailure
+                || request.request <= lastRequest || !requests.tryPush(request)) {
+            return false;
+        }
+        lastRequest = request.request;
         outstandingFailure = true;
 
-        return ++lastRequest;
+        return true;
     }
 
     bool ProductionExecutorCore::WindowRuntime::pollFailure(WindowFailureReply &reply) noexcept {
-        if (!replies.tryPop(reply)) {
+        FailureReport report;
+        if (!pollFailureReport(report)) {
             return false;
         }
-        outstandingFailure = reply.status == WindowFailureStatus::Latched;
+        reply = report.reply;
+
+        return true;
+    }
+
+    bool ProductionExecutorCore::WindowRuntime::pollFailureReport(FailureReport &report) noexcept {
+        if (!replies.tryPop(report)) {
+            return false;
+        }
+        outstandingFailure = report.reply.status == WindowFailureStatus::Latched;
 
         return true;
     }
@@ -261,7 +281,8 @@ namespace ngc {
 
     void ProductionExecutorCore::reportWindowFailure(WindowFailureStatus status) noexcept {
         auto &w = *m_windows;
-        if (!w.replies.tryPush({w.failure->target.epoch, w.failure->request, status, w.id, m_snapshot.lastBranch, m_snapshot.commanded})) {
+        const WindowFailureReply reply{w.failure->target.epoch, w.failure->request, status, w.id, m_snapshot.lastBranch, m_snapshot.commanded};
+        if (!w.replies.tryPush({reply, w.pool.m_routes, w.pool.m_dispositions})) {
             std::terminate();
         }
         if (status != WindowFailureStatus::Latched) {

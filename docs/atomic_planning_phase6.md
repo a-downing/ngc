@@ -88,3 +88,28 @@ The [pool test target](../src/PlanningWindowPoolTests.cpp) exercises the portabl
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.05 s and 28.30 s).
 
 Live Machine IPC remains ABI 12 and applications retain legacy publication by default. Frontend proxy integration, protected failure and fence transport, host wiring and Linux process tests remain separate. Windows in-process results do not validate Machine, cross-process ordering, process loss, realtime deadlines or physical hardware.
+
+## Stage 6.4 portable protected planning failure transactions
+
+[PeerBridge](../src/WindowPeerBridge.cpp) services the dedicated failure channels against the shared [production core](../src/ProductionExecutorWindows.cpp). This stage ends at delivery of ordered failure replies to the transport rings. A failure can occur before publication or during either route. Its disposition needs the core's branch decision and the earlier execution effects. Epoch closure additionally needs legacy event ordering across ownership changes and a terminal observation. Fence forwarding, the remaining delivery dependencies and the frontend proxy are separate work.
+
+### Transaction ownership
+
+- The sole frontend publisher suspends publication and sends one failure at a time. Use increasing nonzero failure request IDs across the connection, independent of ordinary requests and demand generations. The fresh mapping supplies session identity. The peer preserves the ID through the core, including the existing local failed-rest fence. Simulation continues assigning its own IDs.
+- Each service pass takes at most one failure request and forwards at most one failure reply. A blocked ordinary reply or a Finish waiting for uploads cannot hold up the failure transaction. A blocked failure reply retains one pending record. The core's dedicated two entries cover the latch and terminal result without spending route or disposition credits.
+- A replay, wrong epoch, missing ownership, closed publication or epoch-wide request carrying a predecessor receives a transport Stale reply with window zero. It has no branch authority. The servo decides candidate freshness. A moving failure after alternative selection returns Stale with the selected window. Drain the ordered decision before considering recovery. A selected restart failure or current stream error remains effective.
+- While a failure is outstanding, Reserve and non-cancelling Finish cannot publish. Continue draining private uploads and cancel at the exact upload count. A latch keeps publication closed for that epoch. The core protects the selected route through AtRest unless interrupted. Protective demand and emergency stop remain independent. Leave waits for the failure ticket and pending reply, and its acknowledgement includes the forwarded failure count.
+
+### Ordering and teardown
+
+The servo copies cumulative route and pool disposition counts into each fixed-size failure report at production. This includes earlier records still in the core or pending at the bridge. Each wire reply also names the number of preceding failure replies. A transport rejection depends only on preceding failure replies. The counters cannot wrap. No planner work or allocation enters the servo path.
+
+AtRest carries the core's commanded state and branch. Match them to the selected effects before settling execution. Neither a failure reply nor storage return awards logical completion or substitutes for an epoch fence. After input closure and the last servo access, quiescence returns resident work and resolves an accepted but unconsumed or still latched failure as Interrupted. Drain queued replies while connected. A lost connection grants no completion.
+
+### Verification boundary
+
+The [portable pool tests](../src/PlanningWindowPoolTests.cpp) step the shared production core in process. They cover stale identities, the moving decision and selected restart, initial failure under ordinary reply pressure, private cancellation during a pending Finish, blocked failure replies through Stop, and teardown before and after latch. With route and disposition forwarding blocked, the latch covers 82 effects and two dispositions. Failed rest covers 166 effects and three dispositions. The tests inspect the local core fence directly.
+
+The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.83 s and 28.82 s).
+
+Window execution remains opt-in and live Machine IPC remains ABI 12. Windows verification does not exercise Linux hosted execution, the hardware-free cross-process IPC peer, process loss, realtime deadlines or physical hardware. Simulation provides no Machine validation.

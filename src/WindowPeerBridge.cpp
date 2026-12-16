@@ -5,7 +5,7 @@
 namespace ngc::window_transport {
     PeerBridge::PeerBridge(ProductionExecutorCore &core, Channels &channels, const Handshake &offer, const TrajectoryLimits &limits)
         : m_windows(core.m_sharedWindows ? *core.m_windowStorage : throw std::invalid_argument("shared window core required")),
-          m_demand(core.m_lastPublishedDemandGeneration), m_channels(channels), m_snapshots(channels.snapshots) {
+          m_core(core), m_channels(channels), m_snapshots(channels.snapshots) {
         const Connection expected{m_windows.sessionId, Mode::Shared, m_windows.referencePeriod()};
         if (!accepts(offer, expected, true) || m_windows.ownership() != WindowOwnership::Legacy
                 || m_windows.registered.load(std::memory_order_acquire) || m_windows.pool.bindPeer(channels.returns, limits) != Status::Ok) {
@@ -64,8 +64,54 @@ namespace ngc::window_transport {
         return true;
     }
 
+    bool PeerBridge::serviceFailure() noexcept {
+        // The failure ticket is independent of ordinary requests, including
+        // a Finish waiting for its last packet or a blocked publication reply.
+        if (!m_closed && !m_failureReply && !m_windows.outstandingFailure) {
+            WindowFailureRequest request;
+            if (ipcTryPop(m_channels.failures, request)) {
+                const auto epoch = request.target.epoch;
+                const bool fresh = request.request > m_lastFailure;
+                if (fresh) {
+                    m_lastFailure = request.request;
+                }
+                // Epoch-wide errors have no candidate predecessor. Leave
+                // branch selection and candidate freshness to the servo.
+                const bool malformed = request.target.scope == WindowFailureScope::Epoch && request.target.predecessor;
+                if (!fresh || malformed || !authorized(epoch) || !m_windows.submitFailure(request)) {
+                    const WindowFailureReply rejected{epoch, request.request, WindowFailureStatus::Stale, 0, 0, {}};
+                    // A transport rejection has no selected execution effects.
+                    m_failureReply = Ordered<WindowFailureReply>{{0, 0, 0, m_sent.failures}, rejected};
+                }
+            }
+        }
+
+        ProductionExecutorCore::WindowRuntime::FailureReport report;
+        if (!m_failureReply && m_windows.pollFailureReport(report)) {
+            if (report.routes == UINT64_MAX || report.dispositions == UINT64_MAX) {
+                return false;
+            }
+            if (report.reply.status == WindowFailureStatus::Latched) {
+                m_latchedEpoch = report.reply.epoch;
+            }
+            m_failureReply = Ordered<WindowFailureReply>{{0, report.routes, report.dispositions, m_sent.failures}, report.reply};
+        }
+        if (m_failureReply) {
+            if (m_sent.failures == UINT64_MAX) {
+                return false;
+            }
+            if (ipcTryPush(m_channels.failureReplies, *m_failureReply)) {
+                ++m_sent.failures;
+                m_failureReply.reset();
+            }
+        }
+
+        return true;
+    }
+
     bool PeerBridge::authorized(EpochId epoch) const noexcept {
-        return m_windows.ownership() == WindowOwnership::Windows && m_windows.ownedEpoch == epoch
+        return epoch != m_latchedEpoch && !m_windows.outstandingFailure && !m_failureReply
+            && m_windows.ownership() == WindowOwnership::Windows && m_windows.ownedEpoch == epoch
             && m_windows.registered.load(std::memory_order_acquire) == epoch && m_windows.publicationAllowed(epoch);
     }
 
@@ -98,7 +144,7 @@ namespace ngc::window_transport {
         }
         const auto epoch = r.epoch;
         if (const auto *registration = std::get_if<Registration>(&r.operation)) {
-            if (registration->previous != m_demand.load(std::memory_order_acquire)) {
+            if (registration->previous != m_core.m_lastPublishedDemandGeneration.load(std::memory_order_acquire)) {
                 return respond(Status::Stale);
             }
 
@@ -106,7 +152,7 @@ namespace ngc::window_transport {
         }
         if (std::holds_alternative<CancelRegistration>(r.operation)) {
             if (m_windows.ownership() != WindowOwnership::Legacy || m_windows.registered.load(std::memory_order_acquire) != epoch
-                    || m_demand.load(std::memory_order_acquire) != m_windows.precedingDemand.load(std::memory_order_relaxed)) {
+                    || m_core.m_lastPublishedDemandGeneration.load(std::memory_order_acquire) != m_windows.precedingDemand.load(std::memory_order_relaxed)) {
                 return respond(Status::Stale);
             }
             m_windows.cancelRegistration(epoch);
@@ -162,7 +208,7 @@ namespace ngc::window_transport {
                 }
             } else {
                 const auto &leave = std::get<Leave>(r.operation);
-                if (m_route || m_disposition || !m_windows.requestLegacy(epoch, leave.completedSupply)) {
+                if (m_route || m_disposition || m_failureReply || !m_windows.requestLegacy(epoch, leave.completedSupply)) {
                     return respond(Status::Busy);
                 }
             }
@@ -180,7 +226,7 @@ namespace ngc::window_transport {
     }
 
     bool PeerBridge::service(Ingress ingress) {
-        if (m_failed || !forward()) {
+        if (m_failed || !forward() || !serviceFailure()) {
             m_failed = true;
             return false;
         }
@@ -222,6 +268,15 @@ namespace ngc::window_transport {
     void PeerBridge::quiesce() noexcept {
         closeWriter();
         m_windows.pool.drainAfterWriterClosed(m_windows.cursor);
+        // The servo has relinquished its end of the channels. Resolve an
+        // unconsumed request or a latched route without claiming rest.
+        WindowFailureRequest request;
+        if (m_windows.requests.tryPop(request)) {
+            m_windows.failure = request;
+        }
+        if (m_windows.failure) {
+            m_core.reportWindowFailure(WindowFailureStatus::Interrupted);
+        }
         m_quiescent = true;
         if (!mirror()) {
             m_failed = true;
@@ -230,6 +285,7 @@ namespace ngc::window_transport {
 
     bool PeerBridge::drained() const noexcept {
         return m_quiescent && !m_failed && !m_reply && !m_route && !m_disposition
+            && !m_failureReply && !m_windows.outstandingFailure
             && !m_windows.pool.hasTickets() && m_windows.events.empty();
     }
 }
