@@ -62,3 +62,29 @@ The portable [pool tests](../src/PlanningWindowPoolTests.cpp) compare descriptor
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (30.36 s and 28.71 s).
 
 These tests use an in-process pool and explicit transfer counts on Windows. No live bridge, Linux hosted runtime, cross-process ordering, peer-loss handling or physical hardware was exercised. Linux Machine acceptance still requires the hardware-free production IPC peer. Simulation results provide no Machine validation.
+
+## Stage 6.3 portable peer publication bridge
+
+[PeerBridge](../src/include/machine/WindowPeerBridge.h) connects the proposed [transport channels](../src/include/machine/WindowTransport.h) to a fresh shared production core in process. The [implementation](../src/WindowPeerBridge.cpp) owns the NRT publisher side of the peer pool. Construction checks shared mode, session, reference period and layout against the core and binds the peer verification limits once. The core and initialized channels must outlive the bridge. Use a new set for each connection.
+
+### Service and ownership
+
+Call `service` from the sole peer publisher. Each pass handles at most one upload, one request, one reply, one route effect, one disposition, one snapshot and both return cells. Finish can run the full bounded NRT verification of a resident window. A full output ring retains one pending value for that channel. A blocked reply prevents the next request from taking effect. It never repeats a reservation, publication or cancellation. False signals a terminal transport error. Ordinary backpressure requires another service pass.
+
+The host still owns demand, emergency stop, legacy ingress and legacy events. Keep protective demand independent of publication and reply progress. Register before Run using the core's preceding published demand generation. Cancellation of registration is available only before demand advances. Supply absolute counts of legacy items and controls accepted by the core, excluding pending ingress. Include any legacy event already removed from the core but awaiting forwarding in the legacy event count. Enter and Leave wait for prior ingress and the servo's actual ownership decision. Leave also checks pending route and disposition delivery. The frontend must still drain through the acknowledged counts.
+
+### Transfers and delivery
+
+- Use increasing, nonzero request IDs per connection. Reserve requires the registered, open epoch and acknowledged window ownership. The bridge tracks the issued generation independently for each slot.
+- Every dequeued upload advances the absolute count, including stale records. A stale handle cannot alter another transfer. A duplicate or invalid index on the current writer retains its first error until cancellation. A missing index alone permits another upload and Finish. Finish waits for the advertised count and rejects an overrun. Cancellation waits for the same drain and remains available after epoch closure.
+- A successful non-cancelling Finish means the pool verified the executable and submitted its handle. Only the core admits and activates it. An upload already staged at the moving exit can still miss that exit. The bridge never chooses a route, consumes a stationary authorization or awards logical completion.
+- The core captures the cumulative route count in its private fixed-size pool report at disposition production. The bridge forwards that count and the number of earlier dispositions. Retirement covers earlier effects even when the route ring and the bridge's pending entry are full. Activation excludes the new route's subsequent effects. The frontend must join these counts with actual delivery before releasing associations. Latest snapshots, transport replies and independently mirrored returns carry no execution credit.
+- After input access stops, `closeWriter` abandons unfinished requests and releases private storage. Call `quiesce` only after the last core access to return active, ready or submitted slots. For a connected drain, keep servicing outputs until `drained`. This reports transfer to the rings only. It cannot replace an epoch fence, frontend drain or terminal acknowledgement. Discard pending values with a lost connection.
+
+### Verification boundary
+
+The [pool test target](../src/PlanningWindowPoolTests.cpp) exercises the portable bridge with a manually stepped production core. Cases cover a 33-packet transfer, delayed Finish and cancellation, malformed executables, stale requests and generations, blocked acknowledgements and dispositions, slot reuse, protective Stop, interrupted teardown and both sides of the moving exit. A blocked 64-entry route ring retains the full 166-effect retirement dependency.
+
+The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build --output-on-failure` (29.05 s and 28.30 s).
+
+Live Machine IPC remains ABI 12 and applications retain legacy publication by default. Frontend proxy integration, protected failure and fence transport, host wiring and Linux process tests remain separate. Windows in-process results do not validate Machine, cross-process ordering, process loss, realtime deadlines or physical hardware.

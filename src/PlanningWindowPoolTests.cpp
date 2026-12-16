@@ -1,5 +1,6 @@
 #include "machine/PlanningWindowPool.h"
 #include "machine/WindowTransport.h"
+#include "machine/WindowPeerBridge.h"
 #include "machine/PreparedTrajectoryExecutionDriver.h"
 #include "machine/PresentationTracker.h"
 #include "machine/MachineSession.h"
@@ -2148,6 +2149,361 @@ namespace {
             window.alternative ? window.alternative->rest : window.normalExit, boundary(plan).branch};
     }
 
+    struct BridgeFixture {
+        using OrderedReply = transport::Ordered<transport::Reply>;
+        using OrderedDisposition = transport::Ordered<Pool::Disposition>;
+        std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Shared);
+        transport::PeerBridge bridge{*core, *channels, {{17, transport::Mode::Shared, 0.001}}, TrajectoryLimits{}};
+        transport::PeerBridge::Ingress ingress{};
+        std::unique_ptr<transport::Upload> packet = std::make_unique<transport::Upload>();
+        transport::Sequence sent = 0;
+        transport::Sequence request = 0;
+
+        void pump(unsigned passes = 1) {
+            for (unsigned i = 0; i < passes; ++i) {
+                check(bridge.service(ingress), "bridge transport failed");
+            }
+        }
+
+        void post(auto operation, EpochId epoch = 1, unsigned session = 17) {
+            check(ipcTryPush(channels->requests, {session, ++request, epoch, 0, 0, operation}), "post bridge request");
+        }
+
+        OrderedReply receive(Status status = Status::Ok) {
+            OrderedReply result;
+            check(ipcTryPop(channels->replies, result) && result.value.request == request && result.value.status == status,
+                "unexpected bridge reply");
+
+            return result;
+        }
+
+        void waiting() {
+            OrderedReply reply;
+            check(!ipcTryPop(channels->replies, reply), "premature or repeated acknowledgement");
+        }
+
+        OrderedReply exchange(auto operation, Status status = Status::Ok) {
+            post(operation);
+            pump();
+
+            return receive(status);
+        }
+
+        BridgeFixture() {
+            exchange(transport::Registration{0});
+            demand(*core, 1, ExecutorDemandMode::Run);
+            check(ipcTryPush(channels->requests, {17, ++request, 1, 1, 1, transport::Enter{}}), "enqueue handoff");
+            pump();
+            ingress.legacyItems = 1;
+            pump();
+            check(core->planningWindows()->ownership() == WindowOwnership::Legacy, "handoff passed pending control");
+            ingress.controls = 1;
+            pump(2);
+            waiting();
+            core->serviceImmediate();
+            pump();
+            check(receive().value.owner == WindowOwnership::Windows, "servo handoff");
+        }
+
+        Pool::Handle reserve(const Plan &plan) {
+            return exchange(reservation(plan)).value.handle;
+        }
+
+        void write(Pool::Handle handle, const Plan &plan, unsigned index) {
+            packet->handle = handle;
+            packet->index = index;
+            packet->chunk = index < plan->items.size() ? std::get<PlanChunk>(plan->items[index])
+                : plan->window->alternative->chunks[index - plan->items.size()];
+            check(ipcTryPush(channels->uploads, *packet), "enqueue packet");
+            ++sent;
+        }
+
+        void acknowledge(Pool::Handle handle) {
+            check(channels->returns.acquire(17, handle) && !channels->returns.acquire(17, handle), "exact mirrored return");
+        }
+
+        void disposition(Pool::Handle handle, Status status, unsigned prior, unsigned routes) {
+            OrderedDisposition record;
+            check(ipcTryPop(channels->dispositions, record) && record.value.handle == handle && record.value.status == status
+                && record.through.dispositions == prior && record.through.routes == routes, "disposition order or dependencies");
+        }
+    };
+
+    void bridgeInterruptions(const Fixture &f) {
+        BridgeFixture b;
+        const auto plan = timed(f, 1, 1, 0.002);
+        const auto invalid = b.reserve(plan);
+        auto malformed = timed(f, 1, 1, 0.002);
+        std::get<PlanChunk>(malformed->items.front()).normalMotion[0].duration = 0;
+        b.write(invalid, malformed, 0);
+        b.write(invalid, malformed, 1);
+        b.pump();
+        b.exchange(transport::Finish{invalid, b.sent, false}, Status::Invalid);
+        b.exchange(transport::Finish{invalid, b.sent, true});
+        b.acknowledge(invalid);
+        const auto first = b.reserve(plan);
+        b.write(first, plan, 1);
+        b.exchange(transport::Finish{first, b.sent, false}, Status::Incomplete);
+        b.exchange(reservation(plan), Status::Busy);
+        b.write(first, plan, 0);
+        b.write(first, plan, 0);
+        b.post(transport::Finish{first, b.sent, false});
+        b.pump();
+        b.waiting();
+        b.pump();
+        b.receive(Status::Duplicate);
+        b.core->servoTick();
+        check(!b.channels->returns.acquire(17, first), "bad transfer released privately owned bytes");
+
+        b.write(first, plan, 1);
+        b.write(first, plan, 0);
+        b.post(transport::Finish{first, b.sent, true});
+        b.pump();
+        b.waiting();
+        check(!b.channels->returns.acquire(17, first), "cancel before drain");
+        b.pump();
+        b.receive();
+        const auto second = b.reserve(plan);
+        check(second.slot != first.slot, "reissued unobserved generation");
+        b.exchange(transport::Finish{second, b.sent, true});
+        b.exchange(reservation(plan), Status::Busy);
+        b.acknowledge(first);
+        const auto next = b.reserve(plan);
+        check(next.slot == first.slot && next.generation == first.generation + 1, "fresh generation");
+        b.write(first, plan, 0);
+        b.exchange(transport::Finish{first, UINT64_MAX, true}, Status::Stale);
+        b.write(next, plan, 1);
+        b.exchange(transport::Finish{next, b.sent, false}, Status::Incomplete);
+        b.post(transport::Finish{next, b.sent, true}, 2);
+        b.pump();
+        b.receive(Status::Stale);
+        b.exchange(transport::Finish{next, b.sent - 1, true}, Status::Invalid);
+        b.write(next, plan, 0);
+        b.exchange(transport::Finish{next, b.sent, false});
+        b.core->servoTick();
+        b.pump(2);
+        b.disposition(next, Status::Ok, 0, 0);
+        b.disposition(next, Status::Activated, 1, 0);
+        b.acknowledge(second);
+        b.bridge.quiesce();
+        b.acknowledge(next);
+        check(!b.bridge.drained(), "teardown lost active ticket");
+        b.pump(8);
+        b.disposition(next, Status::Retired, 2, 2);
+        check(b.bridge.drained(), "quiescent active drain");
+    }
+
+    void bridgeOrdering(const Fixture &f) {
+        BridgeFixture b;
+        const auto plan = timed(f, 33, 0, 0.001);
+        const auto handle = b.reserve(plan);
+        for (unsigned index = 0; index < 33; ++index) {
+            b.write(handle, plan, 32 - index);
+            if (index == 7) {
+                check(!ipcTryPush(b.channels->uploads, *b.packet), "upload ring exceeded");
+            }
+            if (index >= 7) {
+                b.pump();
+            }
+        }
+        b.post(transport::Finish{handle, b.sent, false});
+        b.pump(6);
+        b.waiting();
+        b.core->servoTick();
+        b.pump();
+        b.receive();
+        BridgeFixture::OrderedDisposition disposition;
+        check(!ipcTryPop(b.channels->dispositions, disposition), "commit implied admission");
+        b.core->serviceImmediate();
+        b.pump();
+        b.disposition(handle, Status::Ok, 0, 0);
+        WindowEvent event;
+        check(!ipcTryPop(b.channels->routes, event), "admission implied activation");
+        for (unsigned i = 0; i < 35; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(70);
+        b.acknowledge(handle);
+        b.disposition(handle, Status::Activated, 1, 0);
+        b.disposition(handle, Status::Retired, 2, 166);
+        SharedLatestValueConsumer<WindowSnapshot> snapshots(b.channels->snapshots);
+        WindowSnapshot snapshot;
+        check(snapshots.consumeLatest(snapshot) && snapshot.phase == WindowPhase::Terminal, "blocked route obscured snapshot");
+        b.exchange(transport::Leave{}, Status::Busy);
+        for (unsigned i = 0; i < 166; ++i) {
+            check(ipcTryPop(b.channels->routes, event) && event.window == 1, "missing route");
+            if (i < 165 && i % 5 == 0) {
+                check(std::get<ChunkAccepted>(event.effect).chunk == i / 5 + 1, "route sequence");
+            }
+            b.pump();
+        }
+        check(std::holds_alternative<WindowRest>(event.effect) && !ipcTryPop(b.channels->routes, event), "ordered rest");
+        b.post(transport::Leave{});
+        b.pump();
+        b.waiting();
+        b.core->serviceImmediate();
+        b.pump();
+        const auto leave = b.receive();
+        check(leave.value.owner == WindowOwnership::Legacy && leave.through.routes == 166 && leave.through.dispositions == 3,
+            "leave bypassed ordered effects");
+    }
+
+    void bridgeSelection(const Fixture &f) {
+        const auto first = timed(f, 1, 1, 0.002);
+        const auto next = timed(f, 1, 0, 0.002, 2);
+        for (bool late : {false, true}) {
+            BridgeFixture b;
+            const auto a = b.reserve(first);
+            b.write(a, first, 0);
+            b.write(a, first, 1);
+            b.pump();
+            b.exchange(transport::Finish{a, b.sent, false});
+            b.core->servoTick();
+            const auto n = b.reserve(next);
+            b.write(n, next, 0);
+            b.pump();
+            if (late) {
+                // All bytes staged, but no Finish at the moving exit.
+                for (unsigned i = 0; i < 3; ++i) {
+                    b.core->servoTick();
+                }
+            }
+            b.exchange(transport::Finish{n, b.sent, false});
+            for (unsigned i = 0; i < 4; ++i) {
+                b.core->servoTick();
+            }
+            b.pump(16);
+            b.acknowledge(a);
+            b.acknowledge(n);
+            b.disposition(a, Status::Ok, 0, 0);
+            b.disposition(a, Status::Activated, 1, 0);
+            if (late) {
+                b.disposition(a, Status::Retired, 2, 11);
+                b.disposition(n, Status::Stale, 3, 11);
+            } else {
+                b.disposition(n, Status::Ok, 2, 2);
+                b.disposition(a, Status::Retired, 3, 5);
+                b.disposition(n, Status::Activated, 4, 5);
+                b.disposition(n, Status::Retired, 5, 11);
+            }
+            WindowEvent event;
+            for (unsigned i = 0; i < 11; ++i) {
+                check(ipcTryPop(b.channels->routes, event), "selected effect missing");
+                if (i == 3) {
+                    const auto choice = std::get<WindowDecision>(event.effect).choice;
+                    check(choice == (late ? WindowChoice::Alternative : WindowChoice::Successor), "wrong fork decision");
+                }
+            }
+            check(std::get<WindowRest>(event.effect).supply == late, "wrong stationary boundary");
+        }
+    }
+
+    void bridgePressure(const Fixture &f) {
+        BridgeFixture b;
+        const auto plan = timed(f, 1, 0, 0.001);
+        const auto handle = b.reserve(plan);
+        for (unsigned i = 0; i < 8; ++i) {
+            b.post(reservation(plan));
+            b.pump();
+            check(ipcTryPush(b.channels->dispositions, {}), "fill disposition channel");
+        }
+        b.write(handle, plan, 0);
+        b.post(transport::Finish{handle, b.sent, false});
+        const auto commit = b.request;
+        b.pump();
+        b.core->servoTick();
+        b.pump(10);
+        b.acknowledge(handle);
+        b.post(transport::Finish{handle, b.sent, false});
+        b.pump(3);
+        BridgeFixture::OrderedReply reply;
+        for (unsigned i = 8; i > 0; --i) {
+            check(ipcTryPop(b.channels->replies, reply) && reply.value.request == commit - i
+                && reply.value.status == Status::Busy, "reply overwritten");
+        }
+        b.pump();
+        check(ipcTryPop(b.channels->replies, reply) && reply.value.request == commit && reply.value.status == Status::Ok,
+            "lost or repeated blocked publication");
+        b.waiting();
+        b.pump();
+        b.receive(Status::Stale);
+
+        // Reuse while the first generation's value dispositions are blocked.
+        auto next = reservation(plan);
+        ++next.id.window;
+        const auto reused = b.exchange(next).value.handle;
+        check(reused.slot == handle.slot && reused.generation == handle.generation + 1, "return tied to disposition drain");
+        b.exchange(transport::Finish{reused, b.sent, true});
+        b.acknowledge(reused);
+        b.bridge.quiesce();
+        check(!b.bridge.drained(), "pending disposition lost at close");
+        BridgeFixture::OrderedDisposition record;
+        for (unsigned i = 0; i < 8; ++i) {
+            check(ipcTryPop(b.channels->dispositions, record) && !record.value.handle.generation, "disposition overwritten");
+        }
+        b.pump(5);
+        b.disposition(handle, Status::Ok, 0, 0);
+        b.disposition(handle, Status::Activated, 1, 0);
+        b.disposition(handle, Status::Retired, 2, 6);
+        check(b.bridge.drained() && !ipcTryPop(b.channels->dispositions, record), "duplicate disposition");
+    }
+
+    void bridgeProtection(const Fixture &f) {
+        const auto plan = timed(f, 2, 0, 0.001);
+        BridgeFixture b;
+        b.post(reservation(plan), 1, 18);
+        b.pump();
+        b.receive(Status::Stale);
+        auto bad = reservation(plan);
+        bad.id.epoch = 2;
+        b.exchange(bad, Status::Stale);
+        const auto handle = b.reserve(plan);
+        check(ipcTryPush(b.channels->requests, {17, b.request, 1, 0, 0, transport::Finish{handle, 0, true}}), "replayed request");
+        b.pump();
+        b.receive(Status::Stale);
+        b.write(handle, plan, 0);
+        b.write(handle, plan, 1);
+        b.post(transport::Finish{handle, b.sent, false});
+        b.pump();
+        b.waiting();
+        demand(*b.core, 2, ExecutorDemandMode::Stop);
+        b.core->servoTick();
+        ExecutionEpochFence fence;
+        check(b.core->planningWindows()->pollFence(fence) && fence.result == EpochResult::Stopped,
+            "pending transfer delayed protective demand");
+        b.pump();
+        b.receive(Status::Stale);
+        b.exchange(transport::Finish{handle, b.sent, true});
+        b.acknowledge(handle);
+        b.exchange(reservation(plan), Status::Stale);
+        BridgeFixture::OrderedDisposition record;
+        check(!ipcTryPop(b.channels->dispositions, record), "private cancellation generated execution evidence");
+
+        for (bool submitted : {false, true}) {
+            BridgeFixture interrupted;
+            const auto h = interrupted.reserve(plan);
+            interrupted.write(h, plan, 0);
+            interrupted.write(h, plan, 1);
+            interrupted.post(transport::Finish{h, interrupted.sent, false});
+            interrupted.pump();
+            if (submitted) {
+                interrupted.pump();
+                interrupted.receive();
+            }
+            interrupted.bridge.closeWriter();
+            check(interrupted.channels->returns.acquire(17, h) == !submitted, "writer released submitted storage");
+            interrupted.bridge.quiesce();
+            interrupted.pump(3);
+            if (submitted) {
+                interrupted.acknowledge(h);
+                interrupted.disposition(h, Status::Revoked, 0, 0);
+            }
+            interrupted.waiting();
+            check(interrupted.bridge.drained() && !ipcTryPop(interrupted.channels->dispositions, record), "interrupted teardown");
+        }
+    }
+
     struct PeerFixture {
         transport::Returns returns;
         Pool pool{17, 0.001};
@@ -2600,6 +2956,11 @@ int main() {
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
         peerOwnership(fixture);
+        bridgeInterruptions(fixture);
+        bridgeOrdering(fixture);
+        bridgePressure(fixture);
+        bridgeSelection(fixture);
+        bridgeProtection(fixture);
         peerValidation(fixture);
         diagnosticReclamation(fixture);
         delayed(fixture);

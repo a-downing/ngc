@@ -13,6 +13,7 @@
 
 namespace ngc {
     namespace window_transport {
+        class PeerBridge;
         struct Reserve;
         struct Upload;
         struct Finish;
@@ -134,7 +135,7 @@ namespace ngc {
         std::expected<Handle, Failure> reservePeer(const window_transport::Reserve &request);
         Status stagePeer(const window_transport::Upload &upload);
         Status finishPeer(const window_transport::Finish &request, std::uint64_t consumed);
-        bool pollPeer(Disposition &result) noexcept;
+        bool pollPeer(Disposition &result, std::uint64_t *routesThrough = nullptr) noexcept;
 
         // Single NRT writer. Retain immutable associations independently of the
         // slot until the ordered disposition is consumed. Cancellation is
@@ -191,7 +192,11 @@ namespace ngc {
         SpscChannel<Handle, SLOTS> m_ingress;
         // Two transactions with admission, activation and final disposition
         // reserved before submission. No return depends on draining replies.
-        SpscChannel<Disposition, 8> m_replies;
+        struct Report {
+            Disposition disposition;
+            std::uint64_t routesThrough;
+        };
+        SpscChannel<Report, 8> m_replies;
 
         // Writer only.
         struct Peer;
@@ -199,7 +204,7 @@ namespace ngc {
         std::expected<Handle, Failure> reserveSlot(const window_transport::Reserve &request, std::shared_ptr<const PlannedExecution> plan);
         Status publish(Handle handle, const PacketVerificationPolicy &policy);
         void discardWriter() noexcept;
-        bool popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations) noexcept;
+        bool popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations, std::uint64_t *routesThrough = nullptr) noexcept;
 
         std::array<Ticket, SLOTS> m_tickets{};
         std::array<std::uint64_t, SLOTS> m_issued{};
@@ -213,7 +218,10 @@ namespace ngc {
         ExecutionMarkerId m_lastMarker = 0;
         std::atomic<bool> m_closed{false};
 
-        // Consumer only.
+        // Consumer only. Capture the route boundary at report production,
+        // even when the publisher cannot forward any of the earlier effects.
+        friend class ProductionExecutorCore;
+        std::uint64_t m_routes = 0;
         std::optional<Handle> m_deferred;
         std::optional<Handle> m_ready;
         std::optional<Handle> m_active;

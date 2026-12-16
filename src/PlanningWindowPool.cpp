@@ -548,13 +548,18 @@ namespace ngc {
         return !m_peer && popDisposition(result, &associations);
     }
 
-    bool Pool::pollPeer(Disposition &result) noexcept {
-        return m_peer && popDisposition(result, nullptr);
+    bool Pool::pollPeer(Disposition &result, std::uint64_t *routesThrough) noexcept {
+        return m_peer && popDisposition(result, nullptr, routesThrough);
     }
 
-    bool Pool::popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations) noexcept {
-        if (!m_replies.tryPop(result)) {
+    bool Pool::popDisposition(Disposition &result, std::shared_ptr<const PlannedExecution> *associations, std::uint64_t *routesThrough) noexcept {
+        Report report;
+        if (!m_replies.tryPop(report)) {
             return false;
+        }
+        result = report.disposition;
+        if (routesThrough) {
+            *routesThrough = report.routesThrough;
         }
         const auto ticket = std::ranges::find(m_tickets, result.handle, &Ticket::handle);
         if (ticket == m_tickets.end()) {
@@ -670,7 +675,7 @@ namespace ngc {
     }
 
     void Pool::report(const Handle handle, const Status status, const Cursor cursor) noexcept {
-        if (!m_replies.tryPush({handle, m_slots[handle.slot].descriptor.id, status, cursor})) {
+        if (!m_replies.tryPush({{handle, m_slots[handle.slot].descriptor.id, status, cursor}, m_routes})) {
             std::terminate(); // Each live ticket owns space through its final disposition.
         }
     }

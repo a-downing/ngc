@@ -1,0 +1,60 @@
+#pragma once
+
+#include "machine/ProductionExecutorCore.h"
+#include "machine/WindowTransport.h"
+
+namespace ngc::window_transport {
+    // One NRT owner for a fresh shared core and one connection. The host
+    // services demand independently. Count only ingress accepted by the core.
+    class PeerBridge {
+    public:
+        struct Ingress {
+            Sequence legacyItems = 0;
+            Sequence controls = 0;
+            Sequence legacyEvents = 0;
+        };
+
+        PeerBridge(ProductionExecutorCore &core, Channels &channels, const Handshake &offer, const TrajectoryLimits &limits);
+        ~PeerBridge() { closeWriter(); }
+        PeerBridge(const PeerBridge &) = delete;
+        PeerBridge &operator=(const PeerBridge &) = delete;
+
+        // One upload, request, reply, route, disposition and snapshot per pass.
+        // False indicates a terminal transport error, never ordinary pressure.
+        bool service(Ingress ingress);
+        void closeWriter() noexcept;
+        // After the last core access only. Continue output service while
+        // connected. A lost connection may discard undelivered records.
+        void quiesce() noexcept;
+        bool drained() const noexcept;
+
+    private:
+        using Status = Pool::Status;
+        ProductionExecutorCore::WindowRuntime &m_windows;
+        const std::atomic<DemandGeneration> &m_demand;
+        Channels &m_channels;
+        SharedLatestValueProducer<WindowSnapshot> m_snapshots;
+        std::unique_ptr<Upload> m_packet = std::make_unique<Upload>();
+        std::array<Pool::Handle, Pool::SLOTS> m_returns{};
+        Pool::Handle m_writer{};
+        EpochId m_epoch = 0;
+        Status m_writeError = Status::Ok;
+        Sequence m_consumed = 0;
+        Sequence m_lastRequest = 0;
+        Progress m_sent{};
+        std::optional<Request> m_request;
+        std::optional<Ordered<Reply>> m_reply;
+        std::optional<WindowEvent> m_route;
+        std::optional<Ordered<Pool::Disposition>> m_disposition;
+        bool m_handoff = false;
+        bool m_closed = false;
+        bool m_quiescent = false;
+        bool m_failed = false;
+
+        bool mirror() noexcept;
+        bool forward() noexcept;
+        void dispatch(Ingress ingress);
+        void respond(Status status, Pool::Handle handle = {}, Progress through = {});
+        bool authorized(EpochId epoch) const noexcept;
+    };
+}

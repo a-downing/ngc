@@ -177,6 +177,7 @@ namespace ngc {
         [[nodiscard]] ExecutionSnapshot currentSnapshot() const noexcept;
 
     private:
+        friend class window_transport::PeerBridge;
         using Pool = PlanningWindowPool;
         struct WindowRuntime final : PlanningWindowBackend {
             WindowRuntime(std::uint64_t session, double period) : sessionId(session), pool(session, period) {}

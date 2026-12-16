@@ -240,6 +240,11 @@ namespace ngc {
         if (!m_windows->events.tryPush(event)) {
             std::terminate();
         }
+        // Saturation invalidates peer delivery without interrupting the
+        // selected route or permitting the connection count to wrap.
+        if (m_windows->pool.m_routes != UINT64_MAX) {
+            ++m_windows->pool.m_routes;
+        }
         ++m_windows->emitted;
     }
 

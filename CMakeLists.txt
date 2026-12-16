@@ -57,6 +57,7 @@ add_library(ngc_core STATIC
         src/ProductionExecutorCore.cpp
         src/ProductionExecutorWindows.cpp
         src/PlanningWindowPool.cpp
+        src/WindowPeerBridge.cpp
         src/WindowPlanningCoordinator.cpp
         src/WindowExecutionAccounting.cpp
         src/PreparedGeometry.cpp
