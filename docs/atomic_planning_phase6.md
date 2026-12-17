@@ -288,3 +288,44 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 | Complete permitted suite | 110.36 s | 110.40 s |
 
 All three IPC suites passed both times. The failures matched the Stage 6.8a assertions in `ngc_tests` (Simulation snapshot timing), `ngc_mesa_tests` (following-error fixture) and `ngc_physical_backend_tests` (Huanyang startup Stop response). Those executables still stop at their first failure. No new failures appeared. These runs used ordinary Linux scheduling. No configured RT run, physical Mesa execution, hardware operation or commissioning was performed.
+
+## Stage 6.8c.1 ordered delivery under pressure
+
+The first subdivision covers the part of [Stage 6.8](#remaining-stage-68-boundaries) that the frontend can control by choosing which channels to service. The [Linux tests](../src/IpcTests.cpp) drive a real ExternalExecutorRuntime, prepared driver and program controller against a separate [hardware-free Machine peer](../tools/ngc_ipc_test_peer.cpp). No production hook, ABI change or servo cooperation is required.
+
+### Observation and interruption
+
+For these tests only, the shared non-realtime peer writes its mapping name once to an inherited nonblocking pipe before the handshake. After startup the test opens the same mapping to inspect the connection identity, atomic ring indices and return generations. It never pops a record, acknowledges a return, changes a counter or consumes a mailbox through that view. The regular frontend retains all those responsibilities. Deadlines bound test failures. Observed state determines when to interrupt.
+
+Each case uses a fresh connection and one terminal window with 1,100 source lines. After the first chunk enters, the frontend withholds ordered service through stationary motion. The test requires a full 64-entry route ring, a released but unacquired storage generation, a live logical ticket and an empty fence ring. At this point execution has reached the endpoint but the driver still lacks selected effects.
+
+- Queue Stop through the controller while delivery remains blocked. Require the peer to forward a fence while the route ring is still full. On the first ordered service pass the proxy must acquire both the seal and the returned generation. The driver must still have an outstanding ticket and incomplete command accounting. It cannot yet observe the fence.
+- In one run deliver the stationary Stop acknowledgement to the controller before resuming ordered service. In the other withhold execution snapshots until the driver has drained. Check that the operation remains active after either first observation. Both orders must end in StopComplete at the executed endpoint with a Stopped fence, all 1,100 commands accounted for, no live tickets and checked shutdown.
+- In three separate runs terminate the live child before requesting Stop, after the fence reaches the wire but before the frontend reads it, or after proxy seal acquisition with dependencies outstanding. Wait for process loss before resuming driver service. Require BackendUnavailable, controller error, incomplete command progress, no driver fence, no successful drain and no verified shutdown.
+
+These cases exercise the existing ownership and lifecycle rules. The application still defaults to legacy execution. Shared Machine tests use ABI 13 and ordinary Linux scheduling.
+
+### Remaining Stage 6.8 boundaries
+
+1. **Private upload and Finish.** Control publication before Finish and after peer submission with the reply pending. Exercise Stop, private cancellation and submitted disposition ownership. Run the frontend as a disposable process so its disappearance during partial upload exercises actual parent loss. Observe peer shutdown and private storage release from a surviving test supervisor.
+2. **Protected failure and shutdown.** Control failure-latch acknowledgement independently of Finish and ordered delivery. Interrupt before and after acknowledgement, including shutdown with a protected route still active. Check Interrupted versus verified failed rest, return progress, failure dependencies and the resulting fence. The pressure cases above bracket wire forwarding and proxy acquisition. They do not pause the peer between core fence capture and forwarding.
+3. **Configured RT host.** Verify shared execution separately with the required host policy, locked memory and deadline faults. The optional legacy realtime run cannot qualify shared execution. Keep physical selection disabled.
+
+The first two boundaries need control over private peer or frontend lifetime and specific transaction stages. Keep those controls confined to hardware-free infrastructure. Do not suspend protective demand, lifecycle service or the servo while delaying an individual transaction.
+
+### Linux Release verification
+
+The focused `ngc_ipc_window_tests` run passed in 29.36 s. Two consecutive Clang/Ninja Release runs with simulated UDP loopback access each passed 18 of 21 permitted entries.
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.27 s | 50.26 s |
+| `ngc_ipc_window_tests` | 29.38 s | 29.37 s |
+| `ngc_ipc_tests` | 42.70 s | 42.70 s |
+| Complete permitted suite | 130.13 s | 130.10 s |
+
+Both logs matched the 6.8b baseline after removing elapsed times. The same first assertions failed in `ngc_tests` (Simulation snapshots), `ngc_mesa_tests` (following error) and `ngc_physical_backend_tests` (Huanyang startup Stop). Later cases in those executables remain unverified. No new regression appeared. No configured RT test, physical Mesa execution, hardware command or commissioning was performed.

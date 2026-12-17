@@ -45,6 +45,7 @@ namespace {
         std::optional<std::filesystem::path> machineConfiguration;
         std::optional<std::filesystem::path> backendConfiguration;
         bool nonRealtime = false;
+        std::optional<int> observerPipe;
         bool failSafeOutputs = false;
         std::optional<SimulatedUdpConfiguration> simulatedUdp;
     };
@@ -69,6 +70,8 @@ namespace {
                 options.machineConfiguration = value();
             } else if (option == "--backend-configuration") {
                 options.backendConfiguration = value();
+            } else if (option == "--window-observer-pipe") {
+                options.observerPipe = std::stoi(std::string(value()));
             } else if (option == "--no-consume") {
                 options.ipc.consume = false;
             } else if (option == "--non-realtime") {
@@ -634,6 +637,15 @@ namespace {
                     options.failSafeOutputs)));
 
             return 0;
+        }
+
+        if (options.observerPipe) {
+            const auto &name = options.ipc.mapping;
+            if (!options.nonRealtime || options.ipc.mode != ngc::window_transport::Mode::Shared
+                    || write(*options.observerPipe, name.data(), name.size()) != static_cast<ssize_t>(name.size())) {
+                throw std::runtime_error("cannot notify shared window test observer");
+            }
+            close(*options.observerPipe);
         }
 
         return ngc::runIpcExecutorPeer(

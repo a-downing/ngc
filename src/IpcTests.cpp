@@ -2,6 +2,7 @@
 #include <bit>
 #include <chrono>
 #include <cmath>
+#include <csignal>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -12,6 +13,11 @@
 #include <thread>
 #include <variant>
 
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#include "IpcPlatform.h"
 #include "config/ConfigurationFingerprint.h"
 #include "machine/BackendLifecycleController.h"
 #include "machine/ExecutorDemandController.h"
@@ -1493,12 +1499,52 @@ sub _tool_change[#tool_number] {
         }
     }
 
-    enum class WindowCase { Pressure, Recovery, Failure, Stop, Loss };
+    // Inspect only atomic progress counters. The runtime remains the sole
+    // consumer of every ring, return cell and snapshot mailbox.
+    class WindowObserver {
+        int m_pipe[2]{};
+        ngc::ipc_detail::SharedMemory m_memory;
+
+    public:
+        explicit WindowObserver(ngc::ExternalExecutorRuntimeConfiguration &options) {
+            require(pipe2(m_pipe, O_NONBLOCK) == 0, "create window observer pipe");
+            options.peerArguments.insert(options.peerArguments.end(), {"--window-observer-pipe", std::to_string(m_pipe[1])});
+        }
+
+        ~WindowObserver() {
+            close(m_pipe[0]);
+            close(m_pipe[1]);
+        }
+
+        const ngc::IpcSharedRegion &afterHandshake() {
+            char name[256];
+            const auto size = read(m_pipe[0], name, sizeof(name));
+            require(size > 0 && size < static_cast<ssize_t>(sizeof(name)), "missing peer mapping after handshake");
+            m_memory = ngc::ipc_detail::SharedMemory::open(std::string(name, size), sizeof(ngc::IpcSharedRegion));
+            auto &region = *static_cast<ngc::IpcSharedRegion *>(m_memory.data());
+            require(region.frontendProcessId == ngc::ipc_detail::currentProcessId() && region.peerProcessId > 1
+                && ngc::ipcConnectionState(region) == ngc::IpcConnectionState::Running, "expected live Machine mapping");
+
+            return region;
+        }
+    };
+
+    template<typename T>
+    auto observed(const T &value) {
+        return std::atomic_ref(value).load(std::memory_order_acquire);
+    }
+
+    enum class WindowCase { Pressure, Recovery, Failure, Stop, Loss, StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal };
 
     void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario) {
         using namespace ngc;
         auto options = configuration(peer);
         options.mode = window_transport::Mode::Shared;
+        std::optional<WindowObserver> observer;
+        if (scenario == WindowCase::StopAckFirst || scenario == WindowCase::DrainFirst
+                || scenario == WindowCase::LossBeforeStop || scenario == WindowCase::BlockedLoss || scenario == WindowCase::LossAfterSeal) {
+            observer.emplace(options);
+        }
         if (scenario == WindowCase::Loss) {
             options.peerArguments.insert(options.peerArguments.end(), {"--exit-after-handshake-ms", "150"});
         }
@@ -1511,7 +1557,7 @@ sub _tool_change[#tool_number] {
         GeometryFeedbackChannel feedback;
         std::atomic<bool> cancelled{false};
         const auto limits = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory;
-        const bool pressure = scenario == WindowCase::Pressure;
+        const bool pressure = scenario == WindowCase::Pressure || observer.has_value();
         const unsigned lines = pressure ? 1100 : 8;
         const double distance = pressure ? 0.0005 : 0.15;
         PreparedTrajectoryExecutionDriver driver(backend, demand, forward, feedback, cancelled, limits, pressure ? lines : 2);
@@ -1556,9 +1602,7 @@ sub _tool_change[#tool_number] {
         bool interrupted = false;
         const auto &stats = driver.planningDiagnostics().windows;
         const auto deadline = std::chrono::steady_clock::now() + 12s;
-        while (controller.active() && !lost && std::chrono::steady_clock::now() < deadline) {
-            backend.tryTakeSnapshot(snapshot);
-            controller.service(snapshot, false);
+        const auto serviceOrdered = [&] {
             driver.serviceBackend([&](const ExecutionEvent &event) {
                 lost |= std::holds_alternative<BackendUnavailable>(event);
                 controller.observeBackendEvent(event);
@@ -1576,6 +1620,103 @@ sub _tool_change[#tool_number] {
                 }
             }, controller.stopRequested());
             controller.observeDriverState();
+        };
+
+        const auto interruptBlockedDelivery = [&] {
+            const auto &region = observer->afterHandshake();
+            const auto &wire = region.windows;
+            const auto wait = [&](auto ready, std::string_view message) {
+                while (!ready()) {
+                    require(std::chrono::steady_clock::now() < deadline, message);
+                    std::this_thread::sleep_for(200us);
+                }
+            };
+            const auto full = [&] {
+                return (observed(wire.routes.head) + 1) % wire.routes.values.size() == observed(wire.routes.tail);
+            };
+            const window_transport::ReturnCell *returned = nullptr;
+            wait([&] {
+                for (const auto &cell : wire.returns.cells) {
+                    if (observed(cell.released)) {
+                        returned = &cell;
+                    }
+                }
+
+                return full() && returned;
+            }, "route pressure and independent storage release");
+            require(!observed(returned->acquired) && stats.liveTickets && !driver.epochFence(), "premature ticket settlement");
+
+            require(observed(wire.fences.head) == observed(wire.fences.tail), "unexpected fence before Stop");
+            const auto losePeer = [&] {
+                const auto pid = static_cast<pid_t>(region.peerProcessId);
+                siginfo_t info{};
+                require(pid > 1 && waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && !info.si_pid,
+                    "expected live test child");
+                require(kill(pid, SIGKILL) == 0, "terminate blocked test peer");
+                wait([&] { return !runtime.connected(); }, "blocked peer exit");
+                serviceOrdered();
+                require(lost && controller.state() == ProgramExecutionState::Error && !driver.epochFence() && !driver.epochDrained()
+                    && !backend.planningWindows()->deliveryDrained() && completed < lines && !runtime.stop(),
+                    "lost peer cannot settle blocked delivery");
+            };
+            if (scenario == WindowCase::LossBeforeStop) {
+                losePeer();
+                return;
+            }
+
+            require(commands.tryPush(Stop{}), "queue Stop behind route pressure");
+            controller.service(snapshot, false);
+            require(demand.mode() == ExecutorDemandMode::Stop, "Stop must bypass ordered service");
+            wait([&] {
+                return observed(wire.fences.head) != observed(wire.fences.tail);
+            }, "peer must forward fence despite blocked route");
+            require(full() && !driver.epochFence() && controller.active(), "wire fence cannot release operation");
+
+            if (scenario == WindowCase::BlockedLoss) {
+                losePeer();
+                return;
+            }
+
+            const auto acknowledge = [&] {
+                wait([&] {
+                    backend.tryTakeSnapshot(snapshot);
+                    controller.service(snapshot, false);
+
+                    return controller.stoppedPosition().has_value();
+                }, "stationary Stop acknowledgement");
+            };
+            if (scenario == WindowCase::StopAckFirst) {
+                acknowledge();
+                require(controller.active() && full() && !driver.epochDrained(), "Stop acknowledgement cannot bypass delivery");
+            }
+            serviceOrdered();
+            require(observed(returned->acquired) == observed(returned->released) && backend.planningWindows()->sealed()
+                && !driver.epochFence() && stats.liveTickets && completed < lines, "return and seal must precede logical retirement");
+            if (scenario == WindowCase::LossAfterSeal) {
+                losePeer();
+                return;
+            }
+
+            wait([&] {
+                serviceOrdered();
+
+                return driver.epochDrained();
+            }, "ordered Stop drain");
+            if (scenario == WindowCase::DrainFirst) {
+                require(controller.active() && !controller.stoppedPosition(), "drain cannot replace stationary acknowledgement");
+                acknowledge();
+                controller.observeDriverState();
+            }
+            require(controller.state() == ProgramExecutionState::StopComplete && controller.stoppedPosition() && stats.fence == EpochResult::Stopped
+                && !stats.liveTickets && completed == lines && activated == lines && stats.commits == 1
+                && std::abs(controller.stoppedPosition()->x - lines * distance) < 1e-8, "joined Stop under route pressure");
+            require(lifecycle.disableAndStop().has_value(), "shutdown after pressured Stop");
+        };
+
+        while (controller.active() && !lost && std::chrono::steady_clock::now() < deadline) {
+            backend.tryTakeSnapshot(snapshot);
+            controller.service(snapshot, false);
+            serviceOrdered();
             if (controller.active() && !controller.stopRequested() && !lost) {
                 driver.pumpOne([](const MachineCommand &, const ExecutionItem &) { });
             }
@@ -1596,6 +1737,10 @@ sub _tool_change[#tool_number] {
                     }
                     require(snapshot.commanded.position.x > 0 && snapshot.commanded.velocity.x == 0
                         && !driver.epochDrained() && completed < lines, std::format("withheld effects at x {}, v {}, state {}, fault {}, completed {}, chunks {}, duration {}", snapshot.commanded.position.x, snapshot.commanded.velocity.x, static_cast<int>(snapshot.state), snapshot.faultCode, completed, stats.enteredChunks, stats.normalSeconds));
+                    if (observer) {
+                        interruptBlockedDelivery();
+                        return;
+                    }
                 } else if (scenario == WindowCase::Failure) {
                     send(PreparedFailure{.error = "Machine preparation failed"});
                     cancelled.store(true);
@@ -1665,7 +1810,8 @@ int main(const int argc, char **argv) {
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesLegacy(argv[1]);
             testWindowSession(argv[1]);
-            for (const auto scenario : {WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss}) {
+            for (const auto scenario : {WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,
+                    WindowCase::StopAckFirst, WindowCase::DrainFirst, WindowCase::LossBeforeStop, WindowCase::BlockedLoss, WindowCase::LossAfterSeal}) {
                 testWindowDriver(argv[1], scenario);
             }
             std::cout << "Machine IPC windows passed\n";
