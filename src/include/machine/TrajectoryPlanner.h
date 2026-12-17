@@ -433,7 +433,7 @@ namespace ngc {
 
         static PreparedContinuousGeometry geometryForPieces(
                 const PreparedContinuousGeometry &source,
-                std::vector<PreparedPathPiece> pieces) {
+                std::vector<PreparedPathPiece> pieces, std::span<const PreparedCommandRecord> prior = {}) {
             PreparedContinuousGeometry result;
             result.pieces=std::move(pieces);
             std::unordered_set<PreparedCommandId> referenced;
@@ -450,6 +450,14 @@ namespace ngc {
                 }
                 result.diagnostics.nominalDuration+=preparedNominalDuration(piece);
             }
+            // A junction blend and the following retained section can both
+            // carry a station for the same command. Only the first owns it.
+            for (const auto &record : prior) {
+                if (record.presentationActivation) {
+                    activated.erase(record.id);
+                }
+            }
+
             for(const auto &record:source.commands) {
                 if(!referenced.contains(record.id)) continue;
                 auto retained=record;
@@ -648,7 +656,7 @@ namespace ngc {
                 }
                 pieces.insert(pieces.end(), source.pieces.begin() + geometry.pieces.size(), source.pieces.end());
 
-                return geometryForPieces(source, std::move(pieces));
+                return geometryForPieces(source, std::move(pieces), geometry.commands);
             }
         };
 

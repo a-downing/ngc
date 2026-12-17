@@ -8685,6 +8685,8 @@ G1 F60 X2
                         geometry->pieces.front().activationStations.push_back({activation.id, distance});
                         records.push_back(activation);
                     }
+                    // Repeat the incoming command's station on the restart side.
+                    geometry->pieces.front().activationStations.push_back({101, std::midpoint(stations->curveTo, geometry->pieces.front().curveTo)});
                 }
                 const ngc::PreparedGeometrySlice slice{
                     .epoch = 1, .sequence = id, .chain = 1, .commands = std::move(records),
@@ -8769,6 +8771,12 @@ G1 F60 X2
                 require(!route.remainder.pieces.empty() && !route.remainder.pieces.front().activationStations.empty()
                             && route.remainder.pieces.front().activationStations.front().command == 102,
                         "activation at interior S must wait for restart");
+                const auto &remaining = route.remainder.commands;
+                const auto consumed = std::ranges::find(remaining, 101, &ngc::PreparedCommandRecord::id);
+                const auto pending = std::ranges::find(remaining, 102, &ngc::PreparedCommandRecord::id);
+                require(consumed != remaining.end() && !consumed->presentationActivation
+                            && pending != remaining.end() && pending->presentationActivation,
+                        "restart must retain the stop command without activating it twice");
             }
 
             require(planner.endPreparedChain(1), "retained chain must accept its end");
