@@ -12,6 +12,7 @@ mode.add_argument("--phase7", action="store_true", help="build the paired Linux 
 mode.add_argument("--trace", action="store_true", help="Phase 7 with branch and sample growth probes")
 mode.add_argument("--history", action="store_true", help="Phase 7 trace with prepared history accounting")
 mode.add_argument("--payload", action="store_true", help="Phase 7 trace with executable payload probes")
+parser.add_argument("--directory", help="fresh directory name under build")
 args = parser.parse_args()
 trace = args.trace or args.history or args.payload
 phase7 = args.phase7 or trace
@@ -22,7 +23,7 @@ if args.payload:
     base = "phase7-payload"
 if args.latency:
     base = "latency"
-dest = Path("build") / base / "source"
+dest = Path("build") / (args.directory or base) / "source"
 dest.mkdir(parents=True, exist_ok=False)
 for name in ("src", "tools", "tests"):
     shutil.copytree(name, dest / name, ignore=shutil.ignore_patterns("SimulationBenchmark.h"))

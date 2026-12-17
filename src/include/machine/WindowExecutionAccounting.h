@@ -118,7 +118,7 @@ namespace ngc {
         void authorizeRecovery();
 
     public:
-        WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand);
+        WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand, WindowWorkerOptions worker = {});
         ~WindowExecution();
         Result append(PreparedGeometrySlice &&slice);
         std::expected<void, std::string> end(const PreparedContinuousEnd &end);
@@ -143,7 +143,7 @@ namespace ngc {
             return !m_protection && !m_ended && !m_pending && !m_upload && !m_coordinator.candidate() && !m_coordinator.recovery()
                 && !m_restartSubmitted && !m_abandoning;
         }
-        bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Legacy; }
+        bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Legacy && m_coordinator.ready(); }
         bool supplyHeld() const { return m_accounting.rest() && m_accounting.rest()->supply; }
         bool canInspectHeldEnd() const {
             return m_heldAtRest && canRead() && !m_leaving && !m_error && m_coordinator.emptyAtRest();

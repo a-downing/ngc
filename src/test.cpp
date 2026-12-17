@@ -4426,9 +4426,9 @@ G1 F60 X2
         worker.join();
     }
 
-    void testSharedWindowPlayback() {
+    void testSharedWindowPlayback(bool asynchronous = false) {
         ngc::MachineConfiguration configuration;
-        ngc::MachineSessionManager worker(configuration, ngc::SimulationWindowMode::Shared);
+        ngc::MachineSessionManager worker(configuration, ngc::SimulationWindowMode::Shared, {.enabled = asynchronous});
         const auto authority = worker.state().authority;
         require(worker.powerOn(authority), "shared Simulation power on");
         ngc::EpochId previous = 0;
@@ -9989,6 +9989,7 @@ int main() {
         testMachineSessionManagerPersistsSimulationAcrossPowerCycle();
         testNormalProgramStartsAtRetainedBackendPosition();
         testSharedWindowPlayback();
+        testSharedWindowPlayback(true);
         testSimulationProgramElapsedTimeIsPlaybackSpeedIndependent();
         testInterpreterStatusMessagesPreserveOrder();
         testAlertAndM0RequireExplicitProgramResume();

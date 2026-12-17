@@ -1,6 +1,8 @@
 #include "machine/WindowPlanningCoordinator.h"
 
+#include <semaphore>
 #include <stdexcept>
+#include <thread>
 
 namespace ngc {
     namespace {
@@ -70,8 +72,108 @@ namespace ngc {
         };
     }
 
-    WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits)
-        : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch) {
+    // The session writes the single slot before release. Until done is
+    // acquired it may only signal cancellation. No work queues or backend
+    // references cross this boundary.
+    struct WindowPlanningCoordinator::Worker {
+        struct Job {
+            TrajectoryPlanner planner;
+            WindowFailureTarget target;
+            GeometrySequence sequence;
+            std::shared_ptr<const PreparedContinuousGeometry> cursor;
+            std::size_t retry;
+            std::size_t upper;
+            Result result{};
+            double seconds = 0;
+            std::exception_ptr exception{};
+        };
+
+        std::counting_semaphore<2> wake{0};
+        std::atomic<bool> cancel{false};
+        std::atomic<bool> done{false};
+        std::optional<Job> job;
+        WindowWorkerOptions options;
+        std::jthread thread;
+
+        explicit Worker(WindowWorkerOptions config) : options(std::move(config)), thread([this](std::stop_token stop) {
+            for (;;) {
+                wake.acquire();
+                if (stop.stop_requested()) {
+                    return;
+                }
+                auto &work = *job;
+                const auto started = std::chrono::steady_clock::now();
+                try {
+                    if (options.checkpoint) {
+                        options.checkpoint(work.target.scope, false, cancel);
+                    }
+                    work.planner.m_compiler.checkCancellation();
+                    work.result = work.planner.planPreparedCandidate(work.planner.m_preparedChainEnded, work.retry, work.upper);
+                    if (options.checkpoint) {
+                        options.checkpoint(work.target.scope, true, cancel);
+                    }
+                } catch (const TrajectoryCompiler::Cancelled &) {
+                    // Only abandonment or irrevocable alternative selection.
+                } catch (...) {
+                    work.exception = std::current_exception();
+                }
+                work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                done.store(true, std::memory_order_release);
+            }
+        }) { }
+
+        ~Worker() {
+            if (thread.joinable()) {
+                shutdown();
+            }
+        }
+
+        void shutdown() {
+            cancel.store(true);
+            thread.request_stop();
+            wake.release();
+            thread.join();
+        }
+    };
+
+    bool WindowPlanningCoordinator::ready() const {
+        return !m_worker || !m_worker->job || m_worker->done.load(std::memory_order_acquire);
+    }
+
+    void WindowPlanningCoordinator::cancelSolve() {
+        if (m_worker && m_worker->job) {
+            m_worker->cancel.store(true, std::memory_order_relaxed);
+        }
+    }
+
+    void WindowPlanningCoordinator::receive() {
+        auto &job = *m_worker->job;
+        auto &planner = job.planner;
+        // No other allocator can run while the chain owns the epoch.
+        // Even an obsolete verified candidate spends its entire range.
+        m_planner.m_compiler.m_ids = planner.m_compiler.m_ids;
+        m_planner.m_nextWindow = planner.m_nextWindow;
+        planner.m_diagnostics.windows = m_stats;
+        m_planner.m_diagnostics = std::move(planner.m_diagnostics);
+        const auto target = entryTarget();
+        const auto cursor = m_active ? (m_alternative ? m_active->stopped : m_active->moving)->geometry : nullptr;
+        if (!m_obsolete && (job.target.epoch != target.epoch || job.target.scope != target.scope
+                || job.target.predecessor != target.predecessor || job.sequence != m_sequence || job.cursor != cursor)) {
+            m_streamFailure = "planning worker returned for a different prepared cursor";
+        } else if (job.exception) {
+            m_streamFailure = "planning worker threw an exception";
+        } else {
+            if (!m_obsolete) {
+                m_planner.m_failedPrefixes = std::move(planner.m_failedPrefixes);
+                m_planner.m_lastRollingFailure = std::move(planner.m_lastRollingFailure);
+            }
+            collect(planner, std::move(job.result), job.seconds);
+        }
+        m_worker->job.reset();
+    }
+
+    WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker)
+        : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch), m_options(std::move(worker)) {
         if (planner.m_preparedChain || planner.m_preparedWindow || !planner.m_window.empty()) {
             throw std::logic_error("window planning requires an empty planner");
         }
@@ -174,7 +276,7 @@ namespace ngc {
     }
 
     std::expected<void, std::string> WindowPlanningCoordinator::end(const PreparedContinuousEnd &end) {
-        if (m_closed || m_ended || end.epoch != m_epoch || end.sequence <= m_sequence || end.chain != m_chain) {
+        if (m_closed || m_ended || m_solving || end.epoch != m_epoch || end.sequence <= m_sequence || end.chain != m_chain) {
             return std::unexpected("invalid prepared chain end");
         }
         m_sequence = end.sequence;
@@ -258,10 +360,69 @@ namespace ngc {
         if (m_retryTarget) {
             m_planner.m_lastRollingFailure.clear();
         }
+        if (m_options.enabled) {
+            try {
+                if (!m_worker) {
+                    m_worker = std::make_unique<Worker>(m_options);
+                }
+                auto &worker = *m_worker;
+                worker.cancel.store(false);
+                worker.done.store(false);
+                auto &job = worker.job.emplace(Worker::Job{
+                    .planner = TrajectoryPlanner(m_planner.limits(), m_planner.m_rollingTarget),
+                    .target = m_solveTarget,
+                    .sequence = m_sequence,
+                    .cursor = m_active ? (m_alternative ? m_active->stopped : m_active->moving)->geometry : nullptr,
+                    .retry = m_retryTarget,
+                    .upper = upper,
+                });
+                auto &planner = job.planner;
+                planner.m_compiler.m_ids = m_planner.m_compiler.m_ids;
+                planner.m_compiler.selectBoundary(position, previous);
+                planner.m_compiler.setContinuousPlanningEffort(m_planner.m_compiler.continuousPlanningEffort());
+                planner.m_compiler.m_cancel = &worker.cancel;
+                planner.m_nextWindow = m_planner.m_nextWindow;
+                planner.m_continuousBoundary = entry;
+                planner.m_emittedExit = emitted;
+                planner.m_movingPredecessor = predecessor;
+                planner.m_lastRollingVelocityFraction = fraction;
+                planner.m_diagnostics = m_planner.m_diagnostics;
+                planner.m_lastRollingFailure = m_planner.m_lastRollingFailure;
+                planner.m_failedPrefixes = std::move(m_planner.m_failedPrefixes);
+                planner.m_window = std::move(m_planner.m_window);
+                planner.m_windowTimingPieces = m_planner.m_windowTimingPieces;
+                planner.m_preparedWindow = std::move(m_planner.m_preparedWindow);
+                planner.m_preparedChain = m_chain;
+                planner.m_preparedChainEnded = m_ended;
+                planner.m_lastPreparedSlice = m_planner.m_lastPreparedSlice;
+                clearWorkingGeometry();
+                worker.wake.release();
+            } catch (...) {
+                m_worker.reset();
+                clearWorkingGeometry();
+                m_streamFailure = "could not start planning worker";
+            }
+
+            return Outcome::Pending;
+        }
         auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        collect(m_planner, std::move(result), seconds);
+        // A private solve advances only the epoch allocation. The selected
+        // entry stays in force until the matching executor observations.
+        m_planner.m_compiler.selectBoundary(position, previous);
+        m_planner.m_continuousBoundary = entry;
+        m_planner.m_emittedExit = emitted;
+        m_planner.m_movingPredecessor = predecessor;
+        m_planner.m_lastRollingVelocityFraction = fraction;
+        clearWorkingGeometry();
+
+        return Outcome::Pending;
+    }
+
+    void WindowPlanningCoordinator::collect(TrajectoryPlanner &planner, Result result, double seconds) {
         ++m_stats.solves;
-        m_stats.recoverySolves += m_alternative;
+        m_stats.recoverySolves += m_solveTarget.scope == WindowFailureScope::Restart;
         m_stats.solveSeconds += seconds;
         m_stats.maximumSolveSeconds = std::max(m_stats.maximumSolveSeconds, seconds);
         if (result && *result) {
@@ -269,6 +430,12 @@ namespace ngc {
             m_stats.candidate = (*result)->window->id;
         } else {
             ++m_stats.unsuccessfulSearches;
+        }
+        if (m_obsolete) {
+            m_stats.obsoleteFailures += !result;
+            m_stats.obsoleteCandidates += result && *result;
+            m_stats.candidate = 0;
+            return;
         }
         if (!result) {
             m_failure = result.error();
@@ -278,9 +445,9 @@ namespace ngc {
             const auto &window = *next.plan->window;
             if (const auto &stop = window.alternative) {
                 next.moving = Cursor{
-                    std::make_shared<const PreparedContinuousGeometry>(std::move(*m_planner.m_preparedWindow)),
-                    m_planner.m_continuousBoundary, *m_planner.m_emittedExit,
-                    std::get<PlanChunk>(next.plan->items.back()).branch, m_planner.m_lastRollingVelocityFraction};
+                    std::make_shared<const PreparedContinuousGeometry>(std::move(*planner.m_preparedWindow)),
+                    planner.m_continuousBoundary, *planner.m_emittedExit,
+                    std::get<PlanChunk>(next.plan->items.back()).branch, planner.m_lastRollingVelocityFraction};
                 // Alias the winning split. The owning plan pins the exact right
                 // piece even after the executor has returned its slot.
                 next.stopped = Cursor{{next.plan, &stop->remainder}, stop->rest, stop->rest,
@@ -302,16 +469,6 @@ namespace ngc {
                 m_failure = "uncertified stationary recovery entry";
             }
         }
-        // A private solve advances only the epoch allocation. The selected
-        // entry stays in force until the matching executor observations.
-        m_planner.m_compiler.selectBoundary(position, previous);
-        m_planner.m_continuousBoundary = entry;
-        m_planner.m_emittedExit = emitted;
-        m_planner.m_movingPredecessor = predecessor;
-        m_planner.m_lastRollingVelocityFraction = fraction;
-        clearWorkingGeometry();
-
-        return Outcome::Pending;
     }
 
     WindowFailureTarget WindowPlanningCoordinator::entryTarget() const {
@@ -325,6 +482,12 @@ namespace ngc {
     std::expected<WindowPlanningCoordinator::Outcome, WindowPlanningCoordinator::Failure> WindowPlanningCoordinator::finish() {
         if (m_closed) {
             return Outcome::Closed;
+        }
+        if (!ready()) {
+            return Outcome::Pending;
+        }
+        if (m_worker && m_worker->job) {
+            receive();
         }
         if (!std::exchange(m_solving, false)) {
             // No entry owns a protocol error. Keep it off the protected path.
@@ -453,6 +616,7 @@ namespace ngc {
     void WindowPlanningCoordinator::selectAlternative() {
         m_alternative = true;
         m_obsolete = m_solving;
+        cancelSolve();
         m_excess.reset();
         m_retryTarget = 0;
         m_retries = 0;
@@ -550,6 +714,16 @@ namespace ngc {
             return;
         }
         m_closed = true;
+        cancelSolve();
+        if (m_worker) {
+            m_worker->shutdown();
+            if (m_worker->job) {
+                const auto &planner = m_worker->job->planner;
+                m_planner.m_compiler.m_ids = planner.m_compiler.m_ids;
+                m_planner.m_nextWindow = planner.m_nextWindow;
+            }
+            m_worker.reset();
+        }
         m_planner.m_failedPrefixes.clear();
         if (m_alternative) {
             selectBoundary(*m_active->stopped);

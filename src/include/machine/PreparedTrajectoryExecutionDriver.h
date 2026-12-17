@@ -28,6 +28,7 @@ namespace ngc {
         std::atomic<bool> &m_cancelled;
         TrajectoryPlanner m_planner;
         PlanningWindowBackend *m_windows;
+        WindowWorkerOptions m_worker;
         std::unique_ptr<WindowExecution> m_chain;
         bool m_entering = false;
         DemandGeneration m_precedingDemand = 0;
@@ -374,6 +375,10 @@ namespace ngc {
             return m_backendReady;
         }
 
+        void configureWindowWorker(WindowWorkerOptions options) {
+            m_worker = std::move(options);
+        }
+
         void setLimits(const TrajectoryLimits &limits) { m_planner.setLimits(limits); }
         void setContinuousPlanningEffort(const ContinuousPlanningEffort &effort) {
             m_planner.setContinuousPlanningEffort(effort);
@@ -672,7 +677,7 @@ namespace ngc {
             if (m_entering) {
                 const auto owner = m_windows->ownership();
                 if (owner == WindowOwnership::Windows) {
-                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand);
+                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand, m_worker);
                     m_entering = false;
                 } else if (owner == WindowOwnership::Legacy) {
                     m_entering = false;

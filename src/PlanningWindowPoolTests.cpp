@@ -19,6 +19,7 @@
 #include <chrono>
 #include <format>
 #include <iostream>
+#include <semaphore>
 #include <stdexcept>
 #include <thread>
 #include <unordered_set>
@@ -158,6 +159,83 @@ namespace {
             check(!entered.empty() && markers.size() == 1 && completed == 1, "entered first window");
         }
     };
+
+    struct WorkerGate {
+        std::binary_semaphore reached{0};
+        std::binary_semaphore release{0};
+        std::atomic<bool> escaped{false};
+
+        WindowWorkerOptions block(WindowFailureScope target, bool after) {
+            return {true, [this, target, after](WindowFailureScope scope, bool completed, const std::atomic<bool> &) {
+                if (scope == target && completed == after) {
+                    reached.release();
+                    if (!release.try_acquire_for(std::chrono::seconds(5))) {
+                        escaped = true;
+                    }
+                }
+            }};
+        }
+    };
+
+    void workerControl(WindowFailureScope target, bool hold) {
+        WorkerGate gate;
+        DriverFixture f;
+        f.driver.configureWindowWorker(gate.block(target, hold));
+        f.start();
+        SessionCommandQueue commands;
+        ProgramExecutionController controller(f.demand, f.driver, commands);
+        controller.begin(1);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(4);
+        while (!gate.reached.try_acquire_for(std::chrono::microseconds(50))) {
+            check(std::chrono::steady_clock::now() < deadline, "missing worker checkpoint");
+            f.service();
+            f.sim.advanceTick();
+            if (target == WindowFailureScope::Restart && !f.entered.empty() && !f.driver.supplyHeld()) {
+                // Withhold all delivery through the moving decision and rest.
+                for (unsigned i = 0; i < 60000 && f.sim.currentSnapshot().state == BackendState::Running; ++i) {
+                    f.sim.advanceTick();
+                }
+            }
+        }
+        if (target == WindowFailureScope::Moving) {
+            for (unsigned i = 0; i < 250; ++i) {
+                f.sim.advanceTick();
+            }
+            check(f.sim.currentSnapshot().commanded.velocity.length() > 0, "moving control requires motion");
+        }
+        check(f.driver.supplyHeld() == (target == WindowFailureScope::Restart), "worker entry route");
+        const auto control = [&](auto command, ExecutorDemandMode mode) {
+            const auto prior = f.demand.lastGeneration();
+            check(commands.tryPush(command), "enqueue while worker blocked");
+            controller.service(f.sim.currentSnapshot(), false);
+            check(f.demand.lastGeneration() > prior && f.demand.mode() == mode, "publish before worker release");
+            f.sim.advanceTick();
+            const auto snapshot = f.sim.currentSnapshot();
+            check(snapshot.demandAccepted && snapshot.demandedMode == mode
+                && snapshot.acknowledgedDemandGeneration == f.demand.lastGeneration() && !gate.escaped,
+                "executor consumes demand before worker release");
+        };
+        if (hold) {
+            control(FeedHold{}, ExecutorDemandMode::FeedHold);
+            for (unsigned i = 0; i < 5000 && !controller.paused(); ++i) {
+                f.service(false);
+                f.sim.advanceTick();
+                controller.service(f.sim.currentSnapshot(), false);
+            }
+            check(controller.paused() && f.sim.currentSnapshot().state == BackendState::Held, "pause during solve");
+            control(Resume{}, ExecutorDemandMode::Run);
+        }
+        control(Stop{}, ExecutorDemandMode::Stop);
+        f.service(false);
+        gate.release.release();
+        for (unsigned i = 0; i < 10000 && !f.driver.epochDrained(); ++i) {
+            f.sim.advanceTick();
+            f.service(false);
+        }
+        check(!gate.escaped && f.driver.epochDrained() && f.driver.epochFence()->result == EpochResult::Stopped
+            && !f.driver.windowOutstanding() && !f.driver.planningDiagnostics().windows.liveTickets,
+            "worker Stop drains after cancellation");
+    }
 
     void sessionFenceOrder() {
         MachineConfiguration configuration;
@@ -883,6 +961,67 @@ namespace {
         const auto branch = std::get<PlanChunk>(plan->items.back()).branch;
 
         return {1, plan->window->id, WindowDecision{branch, successor ? WindowChoice::Successor : WindowChoice::Alternative, successor}};
+    }
+
+    void workerException() {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {}, {true, [](WindowFailureScope, bool, const std::atomic<bool> &) {
+            throw std::runtime_error("injected worker failure");
+        }});
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(owner.append(lineSlice(i)).value(), "worker exception input");
+        }
+        check(owner.solve() == Outcome::Pending, "submit exception fixture");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (!owner.ready()) {
+            check(std::chrono::steady_clock::now() < deadline, "worker exception timeout");
+            std::this_thread::sleep_for(std::chrono::microseconds(50));
+        }
+        const auto result = owner.finish();
+        check(!result && result.error().target.scope == WindowFailureScope::Epoch && !owner.candidate(),
+            "worker exception surfaces through epoch protection");
+    }
+
+    void workerSelection(bool fail, bool before) {
+        WorkerGate gate;
+        TrajectoryLimits limits;
+        if (fail) {
+            limits.axisPosition.maximum.x = 12.1;
+        }
+        TrajectoryPlanner planner{limits, 2};
+        Coordinator owner(planner, {}, gate.block(WindowFailureScope::Moving, !before));
+        const auto finish = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!owner.ready()) {
+                check(std::chrono::steady_clock::now() < deadline, "worker completion timeout");
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+
+            return owner.finish();
+        };
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(owner.append(lineSlice(i)).value(), "worker initial geometry");
+        }
+        check(owner.solve() == Outcome::Pending && finish() == Outcome::Candidate, "worker initial candidate");
+        const auto a = owner.candidate();
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)), "worker activation");
+        check(owner.append(lineSlice(5)).value() && owner.append(lineSlice(6)).value()
+            && owner.end({1, 7, 1}).has_value() && owner.solve() == Outcome::Pending, "worker successor");
+        check(gate.reached.try_acquire_for(std::chrono::seconds(3)) && owner.observe(fork(a))
+            && owner.finish() == Outcome::Pending && owner.solve() == Outcome::Waiting, "pin obsolete input");
+        gate.release.release();
+        check(finish() == Outcome::Obsolete && !owner.candidate() && !gate.escaped, "discard obsolete work");
+        const auto &stats = planner.diagnostics().windows;
+        check(stats.obsoleteCandidates == (!before && !fail) && stats.obsoleteFailures == (!before && fail),
+            "account late candidate or proof failure");
+        check(owner.solve() == Outcome::Pending, "fresh recovery work");
+        const auto recovered = finish();
+        if (fail) {
+            check(!recovered && recovered.error().target.scope == WindowFailureScope::Restart, "current recovery proof fails");
+        } else {
+            check(recovered == Outcome::Candidate && owner.recovery()->window->id == (before ? 2 : 3)
+                && !owner.bindUpload({1, 1, 2}, 1), "spend obsolete IDs and require verified rest");
+        }
     }
 
     void cursorSelection(bool activationFirst) {
@@ -5192,6 +5331,14 @@ int main(int argc, char **argv) {
         sessionWindows();
         sessionRecovery(false);
         sessionRecovery(true);
+        for (const auto target : {WindowFailureScope::Initial, WindowFailureScope::Moving, WindowFailureScope::Restart}) {
+            workerControl(target, false);
+            workerControl(target, true);
+        }
+        workerException();
+        workerSelection(false, true);
+        workerSelection(false, false);
+        workerSelection(true, false);
         sessionFailure(false);
         sessionFailure(true);
         driverHoldBeforeAdmission();

@@ -1954,6 +1954,7 @@ namespace ngc {
         std::vector<GeometryPiece> pieces;
         auto timingPieceCount=std::size_t{0};
         for (const auto &prepared : geometry.pieces) {
+            checkCancellation();
             timingPieceCount += prepared.timingPieceCount();
         }
         pieces.reserve(timingPieceCount);
@@ -1974,6 +1975,7 @@ namespace ngc {
             return found->second;
         };
         for(const auto &prepared:geometry.pieces) {
+            checkCancellation();
             if(!prepared.curve||prepared.length()<=1e-12||prepared.programmedFeed<=0.0)
                 return std::unexpected("prepared continuous path contains an invalid piece");
             if(prepared.geometricSamples.size()<2)
@@ -2492,6 +2494,7 @@ namespace ngc {
                 // boundary states. Keep only a bounded set for the current piece.
                 std::array<std::pair<TimeBoundary, KinematicPathState>, 8> endpoints;
                 for (std::size_t pieceIndex = 0; pieceIndex < pieces.size(); ++pieceIndex) {
+                    checkCancellation();
                     const auto &piece = pieces[pieceIndex];
                     const auto &boundaries = pieceTiming[pieceIndex];
                     const auto pieceDuration = boundaries.back().time;

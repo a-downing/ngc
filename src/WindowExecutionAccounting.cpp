@@ -294,9 +294,9 @@ namespace ngc {
         return true;
     }
 
-    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand)
+    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand, WindowWorkerOptions worker)
         : m_backend(backend), m_planner(planner), m_demand(demand), m_stats(planner.m_diagnostics.windows),
-          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}), m_accounting(m_stats), m_epoch(epoch) { }
+          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}, std::move(worker)), m_accounting(m_stats), m_epoch(epoch) { }
 
     WindowExecution::~WindowExecution() {
         cancel();
@@ -703,7 +703,9 @@ namespace ngc {
         if (rejection && !cancelledForFailure && !m_abandoning && !(*rejection == Status::Stale && m_coordinator.selectedAlternative())) {
             fail(std::format("executor rejected planning window: status={}", static_cast<int>(*rejection)));
         }
-        if (m_pending && !m_abandoning && !m_protection) {
+        if (m_abandoning || m_protection || m_error) {
+            m_coordinator.cancelSolve();
+        } else if (m_pending && m_coordinator.ready()) {
             m_pending = false;
             if (auto result = m_coordinator.finish(); !result) {
                 protect(std::move(result.error()));

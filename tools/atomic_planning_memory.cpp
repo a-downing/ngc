@@ -105,7 +105,8 @@ namespace {
     }
 
     void simulate(const char *path, const char *mode, bool preserve) {
-        const bool shared = std::string_view(mode) == "shared";
+        const bool asynchronous = std::string_view(mode) == "worker";
+        const bool shared = asynchronous || std::string_view(mode) == "shared";
         auto configuration = loadMachineConfiguration("machine.toml").value();
         configuration.machineExecutor.reset();
         ToolTable tools;
@@ -114,7 +115,7 @@ namespace {
         for (auto name : {"autoload/hello.ngc", "autoload/world.ngc", "autoload/tool_change.ngc", path}) {
             programs.emplace_back(readFile(name).value(), name);
         }
-        MachineSessionManager worker(configuration, shared ? SimulationWindowMode::Shared : SimulationWindowMode::Legacy);
+        MachineSessionManager worker(configuration, shared ? SimulationWindowMode::Shared : SimulationWindowMode::Legacy, {.enabled = asynchronous});
         auto authority = worker.state().authority;
         worker.setTickMultiplier(50);
         ContinuousPlanningEffort effort;
@@ -187,7 +188,7 @@ int main(int argc, char **argv) {
     } else if (argc == 4) {
         const auto state = std::string_view(argv[3]);
         check(state == "preserve" || state == "reset", "state");
-        check(std::string_view(argv[2]) == "legacy" || std::string_view(argv[2]) == "shared", "mode");
+        check(std::string_view(argv[2]) == "legacy" || std::string_view(argv[2]) == "shared" || std::string_view(argv[2]) == "worker", "mode");
         stateMode = argv[3];
         simulate(argv[1], argv[2], state == "preserve");
     } else {

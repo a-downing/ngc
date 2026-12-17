@@ -897,6 +897,33 @@ namespace {
             && terminal.programOperation == ProgramOperationPresentation::Failed, "final snapshot must preserve peer loss after join");
     }
 
+    void testWorkerPeerLoss(const std::filesystem::path &peer) {
+        using namespace ngc;
+        std::atomic<bool> cancelled{false};
+        const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
+        MachineSessionManager manager(SharedMachinePeerForTesting{
+            .executable = peer,
+            .exitAfterHandshake = 1500ms,
+            .worker = {true, [&](WindowFailureScope, bool, const std::atomic<bool> &stop) {
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
+                    std::this_thread::sleep_for(1ms);
+                }
+                cancelled = stop.load();
+            }}
+        }, machine);
+        const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
+        require(manager.powerOn(authority) && manager.start(authority, {{"G90 G64 P0.001\nG1 X5 F60\n", "loss.ngc"}}, {}),
+            "start worker before peer loss");
+        const auto lost = waitForMachine(manager, [](const auto &s) {
+            return s.powerState == MachinePowerState::Unavailable && s.status == SimulationStatus::Error;
+        }, "worker peer loss");
+        manager.join();
+        require(cancelled && !lost.trajectoryPlanning.windows.fence && !lost.trajectoryPlanning.windows.liveTickets
+            && !lost.trajectoryPlanning.windows.commits && !manager.powerOn(authority)
+            && manager.snapshot().powerState == MachinePowerState::Unavailable, "peer loss cancels and joins private solve");
+    }
+
     void testConfiguredMachineSessionRunsThroughIpcExecutor(
         const std::filesystem::path &peer,
         const bool realtime) {
@@ -2463,6 +2490,7 @@ int main(const int argc, char **argv) {
         if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
             testSharedManagerLoss(argv[1], false);
             testSharedManagerLoss(argv[1], true);
+            testWorkerPeerLoss(argv[1]);
             testSharedMachineManager(argv[1]);
             std::cout << "Machine IPC window manager passed\n";
 

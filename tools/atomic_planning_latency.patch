@@ -31,17 +31,69 @@
 +#include "LatencyProbe.h"
  #include "machine/WindowPlanningCoordinator.h"
 
- #include <stdexcept>
-@@ -258,7 +259,9 @@
-         if (m_retryTarget) {
-             m_planner.m_lastRollingFailure.clear();
+ #include <semaphore>
+@@ -91,6 +92,7 @@
+         std::counting_semaphore<2> wake{0};
+         std::atomic<bool> cancel{false};
+         std::atomic<bool> done{false};
++        unsigned long serial = 0;
+         std::optional<Job> job;
+         WindowWorkerOptions options;
+         std::jthread thread;
+@@ -102,6 +104,8 @@
+                     return;
+                 }
+                 auto &work = *job;
++                latency::recovery = work.target.scope == WindowFailureScope::Restart ? work.target.predecessor : 0;
++                latency::mark("beginJob", work.target.epoch, serial);
+                 const auto started = std::chrono::steady_clock::now();
+                 try {
+                     if (options.checkpoint) {
+@@ -118,6 +122,7 @@
+                     work.exception = std::current_exception();
+                 }
+                 work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
++                latency::mark("quiet", work.target.epoch, serial, cancel.load(), work.planner.m_nextWindow);
+                 done.store(true, std::memory_order_release);
+             }
+         }) { }
+@@ -136,11 +141,14 @@
+
+     void WindowPlanningCoordinator::cancelSolve() {
+         if (m_worker && m_worker->job) {
+-            m_worker->cancel.store(true, std::memory_order_relaxed);
++            if (!m_worker->cancel.exchange(true)) {
++                latency::mark("cancel", m_epoch, m_worker->serial);
++            }
+         }
+     }
+
+     void WindowPlanningCoordinator::receive() {
++        latency::mark("receive", m_epoch, m_worker->serial, m_obsolete);
+         auto &job = *m_worker->job;
+         auto &planner = job.planner;
+         // No other allocator can run while the chain owns the epoch.
+@@ -390,6 +398,10 @@
+                 planner.m_preparedChainEnded = m_ended;
+                 planner.m_lastPreparedSlice = m_planner.m_lastPreparedSlice;
+                 clearWorkingGeometry();
++                static unsigned long serial = 0;
++                worker.serial = ++serial;
++                latency::mark("job", m_epoch, worker.serial, unsigned(job.target.scope), job.target.predecessor, job.sequence,
++                    planner.m_nextWindow, planner.m_windowTimingPieces, sizeof(Worker));
+                 worker.wake.release();
+             } catch (...) {
+                 m_worker.reset();
+@@ -399,7 +411,9 @@
+
+             return Outcome::Pending;
          }
 +        latency::recovery = m_alternative ? m_active->plan->window->id : 0;
          auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
 +        latency::recovery = 0;
          const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-         ++m_stats.solves;
-         m_stats.recoverySolves += m_alternative;
+         collect(m_planner, std::move(result), seconds);
+         // A private solve advances only the epoch allocation. The selected
 --- a/src/include/machine/ExecutorDemandController.h
 +++ b/src/include/machine/ExecutorDemandController.h
 @@ -1,4 +1,5 @@

@@ -23,7 +23,41 @@ def read(path):
     result, accepted, reads, obsolete, failures, alternatives, supplies, restarts, tickets, fence, *error = lines[-1].split()
     row.update(outcome=result, accepted=accepted, reads=reads, obsolete=obsolete, obsoleteFailures=failures,
                alternatives=alternatives, supplies=supplies, restarts=restarts, tickets=tickets, fence=fence, error=" ".join(error))
+    memory = next((e for e in records if e.name == "memory"), None)
+    if memory:
+        row.update(peakKiB=memory.generation, retainedBytes=memory.mode, solves=memory.id, commits=memory.branch,
+                   solveSeconds=memory.speed, normalSeconds=memory.acceleration, alternativeSeconds=memory.rate)
+    run = next((e for e in records if e.name == "publish" and e.mode == 2), None)
+    visible = next((e for e in records if e.name == "visible"), None)
+    if run and visible:
+        row["runToVisibleUs"] = round((visible.time - run.time) / 1000, 3)
     entry = next((e for e in records if e.name == "entry"), None)
+    jobs = [e for e in records if e.name in ("job", "beginJob", "cancel", "quiet", "receive")]
+    if jobs:
+        base = entry.time if entry else records[0].time
+        slots = {}
+        for event in jobs:
+            key = event.epoch, event.generation
+            slot = slots.setdefault(key, {})
+            if event.name in slot:
+                raise ValueError(f"{path}: duplicate {event.name} for {key}")
+            slot[event.name] = event.time
+        previous = None
+        for key, slot in slots.items():
+            if previous is not None and previous.get("receive", float("inf")) > slot["job"]:
+                raise ValueError(f"{path}: multiple jobs in flight")
+            if not slot["job"] <= slot["beginJob"] <= slot["quiet"] <= slot.get("receive", float("inf")):
+                raise ValueError(f"{path}: incomplete or out-of-order worker handoff for {key}")
+            previous = slot
+        row["jobs"] = "|".join(f"{(e.time-base)/1000:.3f}:{e.name}:{e.epoch}:{e.generation}:{e.mode}:{e.id}:{e.branch}:{int(e.speed)}:{int(e.acceleration)}" for e in jobs)
+        row["workerBytes"] = int(jobs[0].rate)
+        cancellations = {e.generation: e.time for e in jobs if e.name == "cancel"}
+        row["cancelUs"] = "|".join(f"{e.generation}:{(e.time-cancellations[e.generation])/1000:.3f}"
+                                  for e in jobs if e.name == "quiet" and e.generation in cancellations)
+    if "-complete-" in path.name:
+        if result != "completed" or int(tickets) or fence != "0":
+            raise ValueError(f"{path}: incomplete throughput trial")
+        return dict(row, response="throughput")
     if not entry:
         return dict(row, response="miss" if result in ("timeout", "completed") else "unrequested")
 
@@ -74,7 +108,7 @@ def read(path):
         return dict(row, response="superseded" if superseded else "unmatched")
 
     # Do not conflate the later cleanup Stop with a measured Hold.
-    peer = "-peer-" in path.name
+    peer = "-peer-" in path.name or "-peerworker-" in path.name
     stages = ["queued", "dispatch", "publish"]
     stages += ["forward", "peerAck", "peerRest"] if peer else ["tick", "ack", "rest"]
     stages += ["observed", "matched", "paused" if entry.mode == 3 else "visible", "joined"]
@@ -93,7 +127,7 @@ def read(path):
     return row
 
 
-rows = [read(path) for path in sorted(Path(sys.argv[1]).iterdir()) if path.is_file()]
+rows = [read(path) for folder in sys.argv[1:] for path in sorted(Path(folder).iterdir()) if path.is_file()]
 writer = csv.DictWriter(sys.stdout, list(dict.fromkeys(k for row in rows for k in row)), lineterminator="\n")
 writer.writeheader()
 writer.writerows(rows)

@@ -1,9 +1,10 @@
-#include "LatencyProbe.h"
+#include <LatencyProbe.h>
 #include "machine/MachineSessionManager.h"
 #include "machine/ToolTable.h"
 #include "utils.h"
 
 #include <print>
+#include <sys/resource.h>
 #include <string_view>
 
 int main(int argc, char **argv) {
@@ -14,7 +15,8 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    const bool machine = argv[2] == "peer"sv;
+    const bool machine = std::string_view(argv[2]).starts_with("peer");
+    const WindowWorkerOptions options{.enabled = std::string_view(argv[2]).ends_with("worker")};
     const bool hold = argv[4] == "hold"sv;
     const std::string_view target = argv[5];
     latency::delay = target == "obsolete" || target == "alternative" || target == "recovery";
@@ -37,11 +39,12 @@ int main(int argc, char **argv) {
     if (machine) {
         host = std::make_unique<MachineSessionManager>(SharedMachinePeerForTesting{
             .executable = std::filesystem::absolute("../bin/ngc_ipc_test_peer.exe"),
-            .deferPlanningAfterCommit = [&] { return starve.load(); }
+            .deferPlanningAfterCommit = [&] { return starve.load(); },
+            .worker = options
         }, config);
     } else {
         config.machineExecutor.reset();
-        host = std::make_unique<MachineSessionManager>(config, argv[2] == "shared"sv ? SimulationWindowMode::Shared : SimulationWindowMode::Legacy);
+        host = std::make_unique<MachineSessionManager>(config, argv[2] == "legacy"sv ? SimulationWindowMode::Legacy : SimulationWindowMode::Shared, options);
     }
     auto &worker = *host;
     const auto authority = machine ? worker.selectControlTarget(MachineControlTarget::Machine).value() : worker.state().authority;
@@ -61,6 +64,7 @@ int main(int argc, char **argv) {
         }
     });
     const auto deadline = std::chrono::steady_clock::now() + 8s;
+    std::optional<std::chrono::steady_clock::time_point> ended;
     bool requested = false;
     bool resumed = false;
     const char *result = "timeout";
@@ -94,7 +98,11 @@ int main(int argc, char **argv) {
         if (!requested && snapshot.status == SimulationStatus::Paused) {
             (void)worker.resume(authority);
         }
-        if (!requested && ((target == "stationary" && (solve == 1 || solve == 4) && !speed)
+        if (target == "late" && solve == 4 && !ended) {
+            ended = std::chrono::steady_clock::now();
+        }
+        if (!requested && ((ended && solve == 4 && std::chrono::steady_clock::now() - *ended >= 30ms)
+                || (target == "stationary" && (solve == 1 || solve == 4) && !speed)
                 || (target == "initial" && (solve == 1 || solve == 4))
                 || (target == "ended" && solve == 4)
                 || ((target == "busy" || target == "outside") && !solve && speed > 0)
@@ -127,6 +135,9 @@ int main(int argc, char **argv) {
     const auto final = worker.snapshot();
     const auto &w = final.trajectoryPlanning.windows;
     host.reset();
+    rusage usage{};
+    getrusage(RUSAGE_SELF, &usage);
+    latency::mark("memory", w.epoch, usage.ru_maxrss, w.peakBytes, w.solves, w.commits, w.solveSeconds, w.normalSeconds, w.alternativeSeconds);
     latency::dump();
     std::println("{} {} {} {} {} {} {} {} {} {} {}", result, requested, reads, w.obsoleteCandidates, w.obsoleteFailures,
         w.alternatives, w.supplyRests, w.restartActivations, w.liveTickets, w.fence ? int(*w.fence) : -1, final.error);

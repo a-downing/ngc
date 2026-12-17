@@ -44,6 +44,7 @@ struct SharedMachinePeerForTesting {
     std::filesystem::path executable;
     std::chrono::milliseconds exitAfterHandshake{};
     std::function<bool()> deferPlanningAfterCommit{};
+    WindowWorkerOptions worker{};
 };
 
 namespace detail {
@@ -394,7 +395,7 @@ public:
             const MachineControlTarget target = MachineControlTarget::Simulation,
             const bool useConfiguredMachineExecutor = false,
             ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy,
-            const SharedMachinePeerForTesting *peer = nullptr)
+            const SharedMachinePeerForTesting *peer = nullptr, WindowWorkerOptions worker = {})
         : m_deferPlanningAfterCommit(peer ? peer->deferPlanningAfterCommit : nullptr),
           m_runtime(configuration, useConfiguredMachineExecutor,
               target == MachineControlTarget::Simulation ? windows : ngc::SimulationWindowMode::Legacy, peer),
@@ -409,6 +410,9 @@ public:
         m_controlAuthority.target = target;
         copyRuntimeTimingSnapshot();
         m_machineSession.presentationTracker().reset(sessionPresentation());
+        if (peer || (target == MachineControlTarget::Simulation && windows == SimulationWindowMode::Shared)) {
+            m_machineSession.driver().configureWindowWorker(peer ? peer->worker : std::move(worker));
+        }
         m_machineSession.configureJogging(configuration.axes, configuration.joints);
         m_machineSession.configureHoming(
             configuration.axes, configuration.joints, configuration.homing);
@@ -2256,8 +2260,8 @@ public:
               unit, limits, timing)) {}
 
     explicit MachineSessionManager(const ngc::MachineConfiguration &configuration,
-            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy)
-        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, windows))
+            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy, WindowWorkerOptions worker = {})
+        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, windows, nullptr, std::move(worker)))
 #ifdef __linux__
           , m_machine(configuration.machineExecutor
               ? std::make_unique<detail::MachineSessionHost>(

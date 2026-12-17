@@ -614,6 +614,7 @@ namespace ngc {
             TrajectoryCompiler probe(m_compiler.limits());
             probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
             probe.setProgressCallback(m_compiler.progressCallback());
+            probe.m_cancel = m_compiler.m_cancel;
             probe.reset(1, boundary.position);
             auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
             const auto &stats = probe.lastTimeLawDiagnostics();
@@ -888,6 +889,7 @@ namespace ngc {
                     return std::unexpected(std::format(
                         "continuous chunk {} predecessor branch {} does not match expected {}",
                         chunkIndex,chunk.predecessorBranch,predecessor));
+                m_compiler.checkCancellation();
                 if (auto verified = verifyContinuousNormalMotion(chunk, limits(), m_compiler.continuousPlanningEffort().quinticServoPeriod); !verified) {
                     return std::unexpected(std::format("chunk {}: {}", chunkIndex, verified.error()));
                 }
@@ -1615,6 +1617,7 @@ namespace ngc {
                     }
 
                     for (unsigned attempt = 0; attempt < 6; ++attempt) {
+                        m_compiler.checkCancellation();
                         const auto velocityFraction = initialVelocityFraction * std::pow(0.5, attempt);
                         const auto velocity = split->velocityLimit * velocityFraction;
                         if (velocity < split->velocityLimit * 0.01) {

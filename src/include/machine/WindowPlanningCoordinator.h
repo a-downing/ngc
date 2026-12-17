@@ -1,9 +1,17 @@
 #pragma once
 
+#include <functional>
+
 #include "machine/PlanningWindowBackend.h"
 #include "machine/TrajectoryPlanner.h"
 
 namespace ngc {
+    struct WindowWorkerOptions {
+        bool enabled = false;
+        // Test synchronization only. Runs on the worker, outside all session locks.
+        std::function<void(WindowFailureScope, bool completed, const std::atomic<bool> &cancelled)> checkpoint{};
+    };
+
     // NRT owner for one continuous chain. The driver retains stream sequencing,
     // protected messages and publication. The planner is exclusively borrowed
     // through the chain so legacy items share its epoch and ID allocator.
@@ -30,7 +38,7 @@ namespace ngc {
             unsigned markers = Pool::MARKERS;
         };
 
-        explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits);
+        explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker = {});
         ~WindowPlanningCoordinator();
         WindowPlanningCoordinator(const WindowPlanningCoordinator &) = delete;
         WindowPlanningCoordinator &operator=(const WindowPlanningCoordinator &) = delete;
@@ -40,9 +48,11 @@ namespace ngc {
         std::expected<bool, std::string> append(PreparedGeometrySlice &&slice);
         std::expected<void, std::string> end(const PreparedContinuousEnd &end);
 
-        // Solve synchronously, then drain decisions and controls before finish.
+        // Solve or submit, then drain decisions and controls before finish.
         // No result (including an error) can be acted on before finish.
         Outcome solve();
+        bool ready() const;
+        void cancelSolve();
         std::expected<Outcome, Failure> finish();
         WindowFailureTarget entryTarget() const;
         // The publisher binds its private reservation before staging. Keep
@@ -106,6 +116,12 @@ namespace ngc {
         std::optional<std::string> m_streamFailure;
         std::optional<std::string> m_failure;
 
+        struct Worker;
+        WindowWorkerOptions m_options;
+        std::unique_ptr<Worker> m_worker;
+        using Result = std::expected<std::unique_ptr<PlannedExecution>, std::string>;
+        void collect(TrajectoryPlanner &planner, Result result, double seconds);
+        void receive();
         void clearWorkingGeometry();
         void selectBoundary(const Cursor &cursor);
         void load();

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <expected>
@@ -699,6 +700,17 @@ namespace ngc {
         TrajectoryLimits m_limits;
         ContinuousPlanningEffort m_continuousPlanningEffort;
         PhysicalIds m_ids;
+        friend class WindowPlanningCoordinator;
+        friend class TrajectoryPlanner;
+        struct Cancelled { };
+        const std::atomic<bool> *m_cancel = nullptr;
+
+        void checkCancellation() const {
+            if (m_cancel && m_cancel->load(std::memory_order_relaxed)) {
+                throw Cancelled{};
+            }
+        }
+
         BranchSequence m_previousBranch = 0;
         position_t m_position{};
         std::function<void()> m_progressCallback;
@@ -724,6 +736,7 @@ namespace ngc {
             return m_lastTimeLawDiagnostics;
         }
         void reportProgress() const {
+            checkCancellation();
             if(m_progressCallback) m_progressCallback();
         }
         // Reserve identifiers for a verified stop compiled in a fresh local
