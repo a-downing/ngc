@@ -1,0 +1,119 @@
+--- a/src/PlanningWindowPool.cpp
++++ b/src/PlanningWindowPool.cpp
+@@ -346,6 +346,33 @@
+
+     Pool::PlanningWindowPool(const std::uint64_t session, const double maximumReferenceSecondsPerTick)
+         : m_session(session), m_tick(maximumReferenceSecondsPerTick), m_slots(std::make_unique<Slot[]>(SLOTS)) {
++        const auto layout = []<class T>(const char *name) {
++            std::println("LAYOUT {} {} {}", name, sizeof(T), alignof(T));
++        };
++        layout.operator()<PlanChunk>("PlanChunk");
++        layout.operator()<ExecutionItem>("ExecutionItem");
++        layout.operator()<AxisPolynomialSpan>("AxisPolynomialSpan");
++        layout.operator()<ScheduledEvent>("ScheduledEvent");
++        layout.operator()<ExecutionMarker>("ExecutionMarker");
++        layout.operator()<PlannedExecution>("PlannedExecution");
++        layout.operator()<ContinuousWindow>("ContinuousWindow");
++        layout.operator()<OnPathStop>("OnPathStop");
++        layout.operator()<TimedCommandActivation>("TimedCommandActivation");
++        layout.operator()<Range>("Range");
++        layout.operator()<Descriptor>("Descriptor");
++        layout.operator()<Handle>("Handle");
++        layout.operator()<Disposition>("Disposition");
++        layout.operator()<Report>("Report");
++        layout.operator()<Slot>("Slot");
++        layout.operator()<Ticket>("Ticket");
++        layout.operator()<PlanningWindowPool>("PlanningWindowPool");
++        layout.operator()<ExecutionEvent>("ExecutionEvent");
++        layout.operator()<WindowEvent>("WindowEvent");
++        layout.operator()<WindowFailureReply>("WindowFailureReply");
++        layout.operator()<window_transport::Reserve>("window_transport::Reserve");
++        layout.operator()<window_transport::Request>("window_transport::Request");
++        layout.operator()<window_transport::Reply>("window_transport::Reply");
++        layout.operator()<window_transport::Upload>("window_transport::Upload");
+     }
+
+     static std::expected<window_transport::Reserve, Pool::Failure> describePlan(const PlannedExecution &plan, const Pool::Identity id) {
+--- a/src/TrajectoryCompiler.cpp
++++ b/src/TrajectoryCompiler.cpp
+@@ -3867,6 +3867,11 @@
+             record.spatialFixed = completed;
+         }
+         result->timeLaw = record;
++        const auto bytes = []<class T>(const std::vector<T> &v) {
++            return v.capacity() * sizeof(T);
++        };
++        std::println("MATERIAL chunks={} emitted={} shadow={} splits={}", bytes(result->chunks),
++            bytes(normalSpans), bytes(quintic.shadowSpans), result->chunks.size() - (normalSpans.size() + 255) / 256);
+         result->timeLaw.compilation = completed;
+         return result;
+     }
+--- a/src/include/machine/TrajectoryPlanner.h
++++ b/src/include/machine/TrajectoryPlanner.h
+@@ -1424,6 +1424,7 @@
+                         std::move(items), std::move(inputs), std::move(continuous->activations));
+                     planned->window = std::move(window);
+                     planned->completesThrough = std::move(continuous->completesThrough);
++                    std::println("COPY window={} bytes={}", m_nextWindow, continuous->chunks.capacity() * sizeof(PlanChunk));
+                     ++m_nextWindow;
+
+                     return planned;
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -283,6 +283,39 @@
+                 next.stopped = Cursor{{next.plan, &stop->remainder}, stop->rest, stop->rest,
+                     stop->chunks.back().branch, std::nullopt};
+             }
++            const auto arrays = [](const PlannedExecution &plan) {
++                const auto &stop = plan.window->alternative;
++                return plan.items.capacity() * sizeof(ExecutionItem) + (stop ? stop->chunks.capacity() * sizeof(PlanChunk) : 0);
++            };
++            struct Range {
++                unsigned spans = 0, tails = 0, markers = 0, outputs = 0;
++                unsigned maxSpans = 0, maxTail = 0, maxMarkers = 0;
++
++                void add(const PlanChunk &chunk) {
++                    spans += chunk.normalMotion.size;
++                    tails += chunk.stopTail.size;
++                    markers += chunk.markers.size;
++                    outputs += chunk.events.size;
++                    maxSpans = std::max(maxSpans, chunk.normalMotion.size);
++                    maxTail = std::max(maxTail, chunk.stopTail.size);
++                    maxMarkers = std::max(maxMarkers, chunk.markers.size);
++                }
++            };
++            Range n, a;
++            for (const auto &item : next.plan->items) {
++                n.add(std::get<PlanChunk>(item));
++            }
++            if (window.alternative) {
++                for (const auto &chunk : window.alternative->chunks) {
++                    a.add(chunk);
++                }
++            }
++            std::println("PAYLOAD window={} normal={} alternative={} spans={} altSpans={} tails={} altTails={} markers={} altMarkers={} "
++                "outputs={} maxSpans={} maxTail={} maxMarkers={} arrays={} active={} recovery={}",
++                window.id, next.plan->items.size(), window.alternative ? window.alternative->chunks.size() : 0,
++                n.spans, a.spans, n.tails, a.tails, n.markers, a.markers, n.outputs + a.outputs,
++                std::max(n.maxSpans, a.maxSpans), std::max(n.maxTail, a.maxTail), std::max(n.maxMarkers, a.maxMarkers),
++                arrays(*next.plan), m_active ? arrays(*m_active->plan) : 0, m_alternative);
+             const auto incoming = m_active && !m_alternative ? m_active->normalSuffix : Pool::Work{};
+             const auto measured = Pool::measure(*next.plan, m_limits.referencePeriod, incoming,
+                 std::min(m_limits.chunks, Pool::CHUNKS), std::min(m_limits.markers, Pool::MARKERS));
+--- a/src/TrajectoryCompiler.cpp
++++ b/src/TrajectoryCompiler.cpp
+@@ -1,3 +1,4 @@
++#include <print>
+ #include "machine/TrajectoryCompiler.h"
+ #include "machine/ArcInterpolation.h"
+ #include "utils.h"
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -500,6 +500,7 @@
+         if (m_solving && m_failure) {
+             ++m_stats.obsoleteFailures;
+         } else if (m_next) {
++            std::println("OBSOLETE window={}", m_next->plan->window->id);
+             ++m_stats.obsoleteCandidates;
+         }
+         m_stats.candidate = 0;

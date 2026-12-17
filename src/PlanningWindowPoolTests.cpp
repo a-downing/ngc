@@ -1091,6 +1091,55 @@ namespace {
         throw std::runtime_error("capacity retries exceeded bound");
     }
 
+    PreparedContinuousGeometry gentleGeometry(unsigned count) {
+        std::vector<PreparedCommandRecord> commands;
+        position_t from{};
+        for (unsigned i = 1; i <= count; ++i) {
+            const double t = i / 10000.0;
+            const auto rounded = [](double value) { return std::round(value * 1e12) / 1e12; };
+            const position_t to{rounded(std::sin(t)), rounded(1 - std::cos(t)), 0, 0, 0, 0};
+            auto &record = commands.emplace_back();
+            record.id = i;
+            record.command = MoveLine{from, to, 180};
+            record.metadata = {ExecutablePathMode::Continuous, 0.00001};
+            from = to;
+        }
+        auto geometry = prepareContinuousGeometry(commands, 0.00001, {});
+        check(geometry && geometry->pieces.size() == 2 * count - 1, "gentle curve preparation");
+
+        return std::move(*geometry);
+    }
+
+    void gentleCapacity(bool over) {
+        TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        TrajectoryPlanner planner(limits);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+        Coordinator owner(planner, {});
+        auto geometry = gentleGeometry(over ? 2560 : 2559);
+        check(owner.append({.epoch = 1, .sequence = 1, .chain = 1, .commands = std::move(geometry.commands),
+            .pieces = std::move(geometry.pieces)}).value() && owner.end({1, 2, 1}).has_value(), "retain gentle chain");
+        for (unsigned attempt = 0; attempt <= 5; ++attempt) {
+            check(owner.solve() == Outcome::Pending, "bounded gentle search");
+            const auto result = owner.finish();
+            const auto &stats = planner.diagnostics().windows;
+            if (!over) {
+                const auto plan = owner.candidate();
+                check(result == Outcome::Candidate && plan && !plan->window->alternative && plan->items.size() == Pool::CHUNKS
+                    && plan->activations.size() == 2559 && !stats.capacityRejections, "exact terminal chunk budget");
+                return;
+            }
+            if (attempt < 5) {
+                check(result == Outcome::Waiting && !owner.candidate(), "yield between earlier-cut searches");
+            } else {
+                check(!result && result.error().message.contains("required=41 allowed=40")
+                    && result.error().message.contains("proof failure") && stats.capacityRetries == 5
+                    && stats.capacityRejections == 1 && !owner.candidate(), "terminal excess and failed rolling proofs");
+            }
+        }
+    }
+
     void denseHistory() {
         TrajectoryLimits limits;
         limits.pathJerk = 500;
@@ -1102,20 +1151,8 @@ namespace {
         previous.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
         Coordinator old(previous, {.messages = 64});
 
-        std::vector<PreparedCommandRecord> commands;
-        position_t from{};
-        for (unsigned i = 1; i <= 2100; ++i) {
-            const double t = i / 10000.0;
-            const auto rounded = [](double value) { return std::round(value * 1e12) / 1e12; };
-            const position_t to{rounded(std::sin(t)), rounded(1 - std::cos(t)), 0, 0, 0, 0};
-            auto &record = commands.emplace_back();
-            record.id = i;
-            record.command = MoveLine{from, to, 180};
-            record.metadata = {ExecutablePathMode::Continuous, 0.00001};
-            from = to;
-        }
-        auto geometry = prepareContinuousGeometry(commands, 0.00001, {});
-        check(geometry && geometry->pieces.size() == 4199, "gentle curve preparation");
+        auto geometry = gentleGeometry(2100);
+        const auto &commands = geometry.commands;
 
         // Cut after the first retained line and each following group of
         // 32 junction blends and retained lines. Repeat the shared anchor.
@@ -1124,7 +1161,7 @@ namespace {
             const auto last = std::min<std::size_t>(commands.size() - 1, first + 32);
             PreparedGeometrySlice slice{.epoch = 1, .sequence = ++sequence, .chain = 1,
                 .commands = {commands.begin() + first, commands.begin() + last + 1},
-                .pieces = {geometry->pieces.begin() + (first ? 2 * first + 1 : 0), geometry->pieces.begin() + 2 * last + 1}};
+                .pieces = {geometry.pieces.begin() + (first ? 2 * first + 1 : 0), geometry.pieces.begin() + 2 * last + 1}};
             if (first) {
                 slice.commands.front().presentationActivation = false;
             }
@@ -1151,8 +1188,8 @@ namespace {
             && owner.finish().value() == Outcome::Candidate, "gentle terminal solve");
         const auto plan = owner.candidate();
         const auto &stats = planner.diagnostics().windows;
-        check(plan && !plan->window->alternative && plan->activations.size() == commands.size()
-            && (plan->window->normalExit.position - from).length() < 1e-8 && stats.peakMessages == 66
+        check(plan && plan->items.size() == 33 && !plan->window->alternative && plan->activations.size() == commands.size()
+            && (plan->window->normalExit.position - std::get<MoveLine>(commands.back().command).to()).length() < 1e-8 && stats.peakMessages == 66
             && stats.peakTimingPieces == 8397 && stats.peakCommands == 4265 && !stats.capacityRetries,
             "terminal result covers the full dense chain once");
     }
@@ -1188,6 +1225,142 @@ namespace {
             "candidate must fit as future active history");
     }
 
+    // Keep the same line and timing piece while varying activation density.
+    PreparedGeometrySlice stationLine(unsigned i, PreparedCommandId &id, unsigned count, bool coincident = false) {
+        auto slice = lineSlice(i);
+        auto &piece = slice.pieces.front();
+        piece.primaryCommand = id + 1;
+        piece.sourceCommands.clear();
+        piece.activationStations.clear();
+        slice.commands.clear();
+        const auto position = [i, count](unsigned j) {
+            return position_t{8.0 * (i - 1) + 8.0 * j / count, 0, 0, 0, 0, 0};
+        };
+        for (unsigned j = 0; j < count; ++j) {
+            auto &command = slice.commands.emplace_back();
+            command.id = ++id;
+            command.command = MoveLine{position(j), position(j + 1), 60};
+            command.metadata = {ExecutablePathMode::Continuous, 0.01};
+            piece.sourceCommands.push_back(id);
+            piece.activationStations.push_back({id, coincident ? 0.0 : 8.0 * j / count});
+        }
+        piece.completesThrough = id;
+
+        return slice;
+    }
+
+    void markerPressure(bool whole, bool over) {
+        TrajectoryLimits limits;
+        if (whole) {
+            limits.lookaheadDuration = std::numeric_limits<double>::infinity();
+        }
+        TrajectoryPlanner planner(limits);
+        // Also exceed the traversal budget on the whole-chain rejection.
+        // The diagnostic must still agree with the reservation count.
+        Coordinator owner(planner, {.referencePeriod = whole && over ? 100.0 : 0.001});
+        PreparedCommandId id = 0;
+        for (unsigned i = 1; i <= 64; ++i) {
+            check(owner.append(stationLine(i, id, 64 + (i == 64 && over))).value(), "retain marker-rich line");
+        }
+        check(owner.solve() == Outcome::Waiting && owner.end({1, 65, 1}).has_value(), "below two targets");
+        const auto &stats = planner.diagnostics().windows;
+        check(owner.solve() == Outcome::Pending, "terminal marker solve");
+        const auto result = owner.finish();
+        if (!over) {
+            const auto plan = owner.candidate();
+            check(result == Outcome::Candidate && plan && !plan->window->alternative && plan->activations.size() == Pool::MARKERS
+                && plan->items.size() >= 16 && !stats.capacityRejections, "marker-driven packet splits fit exactly");
+            return;
+        }
+        check(!owner.candidate() && stats.capacityRejections == 1, "oversized result stays private");
+        if (whole) {
+            check(!result && result.error().message.contains("marker capacity exceeded: required=4097 allowed=4096")
+                && !stats.capacityRetries && !planner.diagnostics().rollingBoundaryCandidates, "whole chain rejects without rolling");
+            return;
+        }
+
+        check(result == Outcome::Waiting && owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate,
+            "earlier proved moving cut after terminal excess");
+        const auto plan = owner.candidate();
+        const auto &window = *plan->window;
+        const auto &chunk = std::get<PlanChunk>(plan->items.front());
+        check(window.id == 2 && window.entry.position.length() == 0 && window.normalExit.velocity.length() > 0
+            && window.normalExit.position.x >= 8 && window.normalExit.position.x < 512 && window.alternative
+            && chunk.id > 16 && chunk.normalMotion[0].id > 16 && chunk.markers[0].id > id
+            && stats.capacityRetries == 1, "progress at original entry with fresh physical identifiers");
+        const auto &stop = *window.alternative;
+        check(plan->activations.size() + stop.activations.size() + std::ranges::count(stop.remainder.commands, true,
+            &PreparedCommandRecord::presentationActivation) == id, "both ranges and exact S remainder preserve activation ownership");
+        check(owner.bindUpload(activated(plan).handle) && owner.observe(activated(plan)) && owner.observe(fork(plan))
+            && owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate, "solve from selected S");
+        const auto restart = owner.recovery();
+        check(restart && !restart->window->alternative && (restart->window->entry.position - stop.rest.position).length() < 1e-8
+            && std::abs(restart->window->normalExit.position.x - 512) < 1e-8
+            && restart->activations.size() + plan->activations.size() + stop.activations.size() == id, "exact recovery through end");
+    }
+
+    void movingExcess(bool obsolete) {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {.markers = 3});
+        PreparedCommandId id = 0;
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(owner.append(stationLine(i, id, i == 3 ? 64 : 1)).value(), "append dense successor");
+        }
+        check(owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate, "first moving plan fits");
+        const auto a = owner.candidate();
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)) && owner.end({1, 5, 1}).has_value()
+            && owner.solve() == Outcome::Pending, "private moving solve");
+        const auto &stats = planner.diagnostics().windows;
+        check(stats.capacityRejections == 1 && !owner.candidate(), "moving excess withheld");
+        if (obsolete) {
+            check(owner.observe(fork(a)) && owner.finish() == Outcome::Obsolete && stats.obsoleteCandidates == 1,
+                "alternative selection discards obsolete excess");
+        } else {
+            const auto result = owner.finish();
+            check(!result && result.error().target.scope == WindowFailureScope::Moving
+                && result.error().target.predecessor == a->window->id && result.error().message.contains("allowed=3")
+                && owner.observe(fork(a)), "current moving excess names predecessor until late selection");
+        }
+        check(owner.solve() == Outcome::Pending, "recovery from S has its own budget");
+        const auto result = owner.finish();
+        check(!result && result.error().target.scope == WindowFailureScope::Restart && stats.capacityRejections == 2
+            && !owner.recovery(), "fresh recovery excess inhibits restart");
+    }
+
+    void protectedMarkerFailure() {
+        DriverFixture f;
+        f.start(2, false);
+        PreparedCommandId id = 3;
+        f.send(stationLine(3, id, 257, true));
+        f.send(stationLine(4, id, 1));
+        f.send(PreparedContinuousEnd{.chain = 1});
+        for (unsigned i = 0; i < 60000 && !f.driver.error(); ++i) {
+            f.service(true, true);
+            f.sim.advanceTick();
+        }
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        const auto snapshot = f.sim.currentSnapshot();
+        check(f.driver.failedPosition() && f.driver.error() && f.driver.error()->contains("required=257 allowed=256")
+            && stats.latchedFailures == 1 && stats.failedRests == 1 && stats.alternatives == 1 && !stats.restartActivations
+            && !stats.liveTickets && !stats.capacityRetries && snapshot.state == BackendState::Held
+            && snapshot.commanded.position.x > 8 && snapshot.commanded.position.x < 16
+            && snapshot.commanded.velocity.length() == 0 && f.markers.size() == 2,
+            "unsplittable successor fails at protected rest with only selected markers");
+    }
+
+    void unsplittableMarkers() {
+        TrajectoryPlanner planner;
+        Coordinator owner(planner, {});
+        PreparedCommandId id = 0;
+        check(owner.append(stationLine(1, id, 257, true)).value() && owner.end({1, 2, 1}).has_value()
+            && owner.solve() == Outcome::Pending, "coincident activation solve");
+        const auto result = owner.finish();
+        const auto &stats = planner.diagnostics().windows;
+        check(!result && result.error().message.contains("within emitted span")
+            && result.error().message.contains("required=257 allowed=256") && !stats.capacityRetries
+            && !stats.capacityRejections && !owner.candidate(), "indivisible execution span fails during compilation");
+    }
+
     void overlappingCommandHistory(bool originalBudget) {
         TrajectoryPlanner planner{{}, 2};
         Coordinator::Limits limits;
@@ -1204,25 +1377,7 @@ namespace {
         PreparedCommandId id = 4;
         constexpr unsigned count = 1368;
         for (unsigned i = 5; i <= 8; ++i) {
-            auto slice = lineSlice(i);
-            auto &piece = slice.pieces.front();
-            piece.primaryCommand = id + 1;
-            piece.sourceCommands.clear();
-            piece.activationStations.clear();
-            slice.commands.clear();
-            const auto position = [i](unsigned j) {
-                return position_t{8.0 * (i - 1) + 8.0 * j / count, 0, 0, 0, 0, 0};
-            };
-            for (unsigned j = 0; j < count; ++j) {
-                auto &command = slice.commands.emplace_back();
-                command.id = ++id;
-                command.command = MoveLine{position(j), position(j + 1), 60};
-                command.metadata = {ExecutablePathMode::Continuous, 0.01};
-                piece.sourceCommands.push_back(id);
-                piece.activationStations.push_back({id, 8.0 * j / count});
-            }
-            piece.completesThrough = id;
-            check(owner.append(std::move(slice)).value(), "dense later records fit entry budget");
+            check(owner.append(stationLine(i, id, count)).value(), "dense later records fit entry budget");
         }
 
         const auto &stats = planner.diagnostics().windows;
@@ -3687,6 +3842,75 @@ namespace {
         check(!peer.pool.hasTickets(), "release peer ticket");
     }
 
+    Plan dividedPackets(const Fixture &f, unsigned count, unsigned markers) {
+        auto plan = packets(f, count, markers);
+        auto &stop = plan->window->alternative.emplace();
+        const unsigned normal = count / 2;
+        const unsigned first = markers * normal / count;
+        for (unsigned i = normal; i < count; ++i) {
+            stop.chunks.push_back(std::get<PlanChunk>(plan->items[i]));
+        }
+        for (unsigned i = first; i < markers; ++i) {
+            auto activation = plan->activations[i];
+            activation.input -= first;
+            activation.chunk -= normal;
+            stop.activations.push_back(activation);
+            stop.geometry.commands.emplace_back();
+        }
+        plan->items.resize(normal);
+        plan->inputs.erase(plan->inputs.begin() + first, plan->inputs.end());
+        plan->activations.resize(first);
+
+        return plan;
+    }
+
+    void combinedCapacity(const Fixture &f) {
+        peerEquivalent(f, dividedPackets(f, 40, 4096));
+        Pool local(17, 0.001);
+        PeerFixture peer;
+        for (const bool chunks : {true, false}) {
+            const auto plan = dividedPackets(f, chunks ? 41 : 40, chunks ? 4096 : 4097);
+            const auto expected = chunks ? Status::ChunkCapacity : Status::MarkerCapacity;
+            const auto limit = chunks ? Pool::CHUNKS : Pool::MARKERS;
+            const auto excess = [&](const Pool::Failure &failure) {
+                return failure.status == expected && failure.required == limit + 1 && failure.allowed == limit;
+            };
+            check(excess(local.reserve(plan, identity(plan)).error()) && excess(transport::describe(*plan, identity(plan)).error())
+                && !local.hasTickets(), "combined excess before local reservation or frontend transfer");
+            if (chunks) {
+                check(excess(peer.pool.reservePeer(reservation(plan)).error()) && !peer.pool.hasTickets(),
+                    "peer rejects 20 plus 21 before allocation");
+            } else {
+                const auto h = peer.stage(plan);
+                check(peer.finish(h) == expected && !peer.pool.admit(boundary(plan)) && peer.finish(h, true) == Status::Ok,
+                    "peer recounts 2048 plus 2049 before publication");
+                peer.acknowledge(h);
+            }
+        }
+
+        const auto full = packets(f, 1, 256);
+        auto &chunk = std::get<PlanChunk>(full->items.front());
+        SpanId id = 2;
+        while (chunk.normalMotion.size < MAX_NORMAL_SPANS_PER_CHUNK) {
+            auto span = chunk.normalMotion[0];
+            span.id = ++id;
+            check(chunk.normalMotion.push(span), "fill normal array");
+        }
+        while (chunk.stopTail.size < MAX_STOP_SPANS_PER_CHUNK) {
+            auto span = chunk.stopTail[0];
+            span.id = ++id;
+            check(chunk.stopTail.push(span), "fill independent tail");
+        }
+        peerEquivalent(f, full);
+        check(!chunk.normalMotion.push({}) && !chunk.stopTail.push({}) && !chunk.markers.push({}), "fixed array overflow");
+        for (unsigned i = 0; i < MAX_EVENTS_PER_CHUNK; ++i) {
+            check(chunk.events.push({0, SpindleEvent{}}), "physical event array");
+        }
+        check(!chunk.events.push({}), "event array overflow");
+        const auto h = submit(local, full, f.planner, Status::Invalid);
+        check(local.cancel(h) == Status::Ok && !local.admit(boundary(full)), "scheduled outputs cannot enter continuous windows");
+    }
+
     void peerOwnership(const Fixture &f) {
         PeerFixture peer;
         auto &pool = peer.pool;
@@ -3746,7 +3970,7 @@ namespace {
             check(writer.finish(h, true) == Status::Ok, "cancel rejected peer upload");
             writer.acknowledge(h);
         };
-        for (unsigned i = 0; i < 14; ++i) {
+        for (unsigned i = 0; i < 17; ++i) {
             auto plan = timed(f, 1, 1, 1);
             auto &chunk = plan->window->alternative->chunks.front();
             switch (i) {
@@ -3767,6 +3991,9 @@ namespace {
                     chunk.normalMotion[0].origin.x = chunk.branchState.position.x = 1;
                     chunk.stopTail[0].origin.x = chunk.stopState.position.x = plan->window->alternative->rest.position.x = 1;
                     break;
+                case 14: chunk.stopTail.size = MAX_STOP_SPANS_PER_CHUNK + 1; break;
+                case 15: chunk.markers.size = MAX_EXECUTION_MARKERS_PER_CHUNK + 1; break;
+                case 16: chunk.events.size = MAX_EVENTS_PER_CHUNK + 1; break;
             }
             reject(peer, plan, Status::Invalid);
         }
@@ -4046,6 +4273,15 @@ int main() {
         exhaustedHistory();
         historyBytes();
         denseHistory();
+        gentleCapacity(false);
+        gentleCapacity(true);
+        markerPressure(true, false);
+        markerPressure(true, true);
+        markerPressure(false, true);
+        movingExcess(false);
+        movingExcess(true);
+        unsplittableMarkers();
+        protectedMarkerFailure();
         boundedSearch(false, false);
         boundedSearch(false, true);
         boundedSearch(true, false);
@@ -4063,6 +4299,7 @@ int main() {
         ownership(fixture);
         rejection(fixture);
         capacity(fixture);
+        combinedCapacity(fixture);
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
         peerOwnership(fixture);

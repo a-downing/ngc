@@ -29,7 +29,9 @@ def run(directory, fixture, rate, mode, executable):
             shutil.copyfile(INPUTS / name, Path(scratch) / name)
         shutil.copytree(INPUTS / "autoload", Path(scratch) / "autoload")
         cmd = [executable, program, str(limit), str(rate), mode]
-        with subprocess.Popen(cmd, cwd=scratch, stdout=output, stderr=subprocess.STDOUT) as child:
+        # Combining buffered stdout with stderr can splice trace records into METRIC lines.
+        with tempfile.TemporaryFile(dir=scratch, mode="w+") as trace, subprocess.Popen(
+                cmd, cwd=scratch, stdout=output, stderr=trace) as child:
             deadline = time.monotonic() + 3600
             while True:
                 pid, status, usage = os.wait4(child.pid, os.WNOHANG)
@@ -40,6 +42,8 @@ def run(directory, fixture, rate, mode, executable):
                     child.kill()
                     raise TimeoutError(log)
                 time.sleep(0.1)
+            trace.seek(0)
+            shutil.copyfileobj(trace, output)
     row = dict(fixture=fixture, rate=rate, mode=mode, limit=limit, peakKiB=usage.ru_maxrss,
                user=usage.ru_utime, system=usage.ru_stime)
     for line in log.read_text().splitlines():
@@ -62,10 +66,13 @@ def main():
     build.add_argument("--history", action="store_true", help="use prepared history probes")
     parser.add_argument("--modes", nargs="+", choices=("legacy", "shared"), default=("legacy", "shared"))
     build.add_argument("--trace", action="store_true", help="use separate investigative build")
+    build.add_argument("--payload", action="store_true", help="use executable payload probes")
     args = parser.parse_args()
     binary_root = ROOT.with_name("phase7-trace") if args.trace else ROOT
     if args.history:
         binary_root = ROOT.with_name("phase7-history")
+    if args.payload:
+        binary_root = ROOT.with_name("phase7-payload")
     executable = binary_root / "bin/ngc_simulation_diagnostic"
     args.directory.mkdir(parents=True)
     with (args.directory / "sha256").open("x") as manifest:

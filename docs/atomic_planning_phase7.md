@@ -1,6 +1,6 @@
 # Phase 7 · Planning window validation
 
-[Phase 7.2.1 retained history](#phase-721-retained-geometry-and-planning-history) · [History measurements](atomic_planning_history.csv)
+[Phase 7.2.1 retained history](#phase-721-retained-geometry-and-planning-history) · [History measurements](atomic_planning_history.csv) · [Phase 7.2.2 executable sizing](#phase-722-executable-window-and-slot-sizing) · [Payload measurements](atomic_planning_payload.csv)
 
 ## Phase 7.1 · Legacy and Shared Simulation performance
 
@@ -376,3 +376,114 @@ The focused suite passed. Both consecutive Release runs passed **18/21** in 147.
 **Phase 7.2.1 is complete for the bounded coordinator history and Linux Simulation fixture scope.** The next proposed stage is **7.2.2, executable window and slot sizing**, including combined normal and alternative payloads, oversized and unsplittable cases and bounded retry progress. Event reservations, conservative per-tick traversal, IPC staging, total simultaneous memory and locked-memory validation remain open. Before enablement, account separately for presentation and other downstream history, transport-held references and transient allocation peaks on the target host.
 
 Legacy remains the default. Shared stays opt-in. No change to ABI 13, protective demand, RT code, verified motion, delivery, recovery or lifecycle invariants was required. The hardware-free IPC regressions and prior configured RT execution and deadline-fault tests on CPUs 15 and 3 retain their own scopes. These Simulation measurements do not qualify Machine. No physical execution, commissioning, host configuration change, performance optimization or control-latency verification was performed.
+
+## Phase 7.2.2 Executable window and slot sizing
+
+**Retain two slots, 40 chunks and 4,096 markers per complete window.** These bounds cover the Linux Simulation fixtures with the current partitioner. They deliberately exclude some valid geometry. A slightly longer gentle curve demonstrates the limit. Increasing capacity until that example passes would only move the boundary. Shared remains opt-in and Legacy remains the default.
+
+### Linux Release layout and admission limits
+
+The [layout measurements](atomic_planning_layout.csv) come from a Linux x86-64 Release build with Clang 22.1.8 on top of `5dc9239`. All sizes below are bytes. All listed records have alignment 8 except the pool object, which has alignment 64.
+
+| Storage | Bytes | Contents |
+| --- | ---: | --- |
+| PlanChunk | 98,408 | 256 normal and 16 independent tail polynomials at 336 each, 256 markers at 24, 16 scheduled events at 32 and 360 other bytes including counts and padding |
+| Slot | 3,936,912 | 3,936,320 in 40 chunks, 576 for the descriptor including both 16-byte range summaries, two 8-byte generation cells |
+| Slot array | 7,873,824 | Two complete slots, aligned to 8 |
+| PlanningWindowPool | 1,984 | Includes two 40-byte tickets, ingress and reply channels, indices, handles and other control state |
+| Pool plus array | 7,875,808 | Excludes allocator overhead, peer state and the surrounding executor |
+| Ingress and reply records | 24 and 128 | Handle and report respectively. Each report includes a 96-byte disposition and 32 bytes of progress. The embedded rings store three and nine records including sentinels |
+| Separate executor channels | 176, 608, 184 | WindowEvent, ExecutionEvent and WindowFailureReply respectively, before any channel wrapper |
+| Transport values | 488, 536, 64, 98,440 | Reserve, Request, Reply and indexed Upload respectively. Only the last contains a chunk |
+
+The [pool](../src/PlanningWindowPool.cpp) stores the normal range followed by its on-path alternative. Terminal plans have no alternative. The moving exit selects either that alternative or a different resident window. An alternative uses ordinary execution spans and has its own independent tails. Each packet needs nonempty normal motion and an independently verified stop, including stationary padding where applicable. The 16-entry array is reserved for that stop. Retain its limits and proof even at internal seams. [Phase 1](atomic_planning_phase1.md#deterministic-tests) already found an on-path stop fitting X 1.31 while the independent tail exceeded it.
+
+* One slot physically reserves 10,240 normal execution spans, 640 independent tail execution spans, 10,240 marker records and 640 scheduled events. Across both ranges together, admission allows only 4,096 markers and **zero scheduled events**. Continuous packet proof and publication reject any such event. Standalone spindle operations retain their existing ordered execution path. They contribute no continuous packet splits. The physical array still costs 20,480 bytes per slot. Tail storage costs 215,040 bytes per slot before counts.
+* The [compiler](../src/TrajectoryCompiler.cpp) packetizes actual emitted polynomials after materialization and activation resolution. A packet closes on either the polynomial limit or the next indivisible group of markers exceeding remaining space. Each resulting packet requires another tail. Sum the two independently packetized ranges. Rounding the combined execution span count up to packets can underestimate both a range boundary and marker-driven splits.
+* For C occupied packets, P normal execution spans across both ranges, T independent tail execution spans and M markers, occupied fixed storage is `98,408 C`. The report's `used` estimate excludes unused array elements but keeps the packet headers and padding. It is `360 C + 336 (P + T) + 24 M`, at most **3,768,384** bytes per admitted slot. Across both slots the corresponding bound is 7,536,768 bytes. These are structural upper bounds. Seam, traversal, event and proof gates may exclude particular combinations. Neither occupancy measure adds to the already allocated slots.
+* One active owner and one speculative successor can fill both slots. A third descriptor cannot enter before activation and reclamation permit it. One slot would prevent overlapping active and ready motion. An extra slot would cost another 3,936,912 bytes without authorizing a second descendant. One additional packet per slot costs 196,816 bytes across the pair. Raising the logical marker limit would consume more event credits without changing the inline arrays. Even now a full single window charges up to 4,217 route events and two individually legal windows can encounter event pressure.
+
+### NRT copies and simultaneous ownership
+
+A `PlannedExecution` header measures 1,208 bytes including embedded optional storage for the 920-byte window and its 448-byte stop. A timed activation is 40 bytes. Count the backing vectors separately from these headers. The coordinator, stationary remainder alias, upload, local ticket and execution accounting can all reference the **same** plan. They do not each allocate a copy. Staging writes a separate complete packet to the resident slot. The peer validates its own staged bytes. Final dispositions and ordered effect drain release associations independently of slot return.
+
+For N normal and A alternative packets, populated plan arrays use `98,416 N + 98,408 A` bytes. Two fitting plans therefore have at most 7,873,280 bytes of populated elements. Together with the pool and both slots that gives a conservative 15,749,088 bytes for these specific owners before vector slack, headers and transient copies. Actual NRT allocation follows vector **capacity**. The [payload probe](../tools/atomic_planning_payload.patch) samples these capacities once per verified result before classification. It also records the active plan, including when retained for recovery. The [payload CSV](atomic_planning_payload.csv) reports each plan’s capacity in `peak_arrays` as a run maximum. Its `peak_pair` includes both arrays of each distinct owner. It does not assert that either slot was still occupied at that instant.
+
+[Finalization](../src/include/machine/TrajectoryPlanner.h) transfers the alternative vector and constructs a new ExecutionItem vector from the normal PlanChunk vector. Moving fixed arrays leaves their source storage live through assembly. `peak_finalizing` includes the source normal vector once, with the active and candidate arrays. At 40 populated normal packets this copy alone adds 3,936,320 bytes. Private results may exceed admission limits before rejection. The two-plan calculation excludes detached tickets, prepared history, nested metadata, solver memory and allocation overhead.
+
+The separate `MATERIAL` probe samples successful compilations including trial routes. It records simultaneous capacity bytes for result packets, emitted polynomials and materialization shadow records. `at_material_*` comes from the largest sum at one such return. `maxExtraPackets` measures packets above the ceiling of the emitted execution span count divided by 256 for one compilation. Another successful proof can coexist during a search. These samples exclude failed intermediate passes and other scratch allocations. Gentle reached 3,247,464 + 2,822,736 + 13,032,144 = **19,102,344** bytes in these three vectors. Its subsequent finalization reached 6,495,192 bytes in packet arrays. Adding those peaks would count the same packets twice. The [7.2.1 allocation probe](atomic_planning_history.csv) observed 94,190,265 bytes across the whole gentle planning pass. That broader measurement overlaps these allocations too.
+
+### Measurements and execution comparisons
+
+The runs cover 970 verified Shared results, including obsolete candidates. Blank obsolete maxima mean no matching candidate. Columns prefixed `peak_` are independent maxima. Fields grouped under `at_chunks`, `at_combinedMarkers` and `at_used` describe individual witnesses. The table gives independent maxima across both ranges. The last column is the combined backing capacity of the active and speculative packet vectors.
+
+| Simulation input | Chunks | Markers | Normal execution spans | Tail execution spans | Used bytes | NRT pair bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Gentle, both rates | 33 | 2,100 | 8,401 | 161 | 2,939,112 | 3,247,728 |
+| Dense line, 1x | 4 | 200 | 805 | 10 | 280,080 | 787,296 |
+| Dense line, 50x | 4 | 193 | 774 | 10 | 269,496 | 787,296 |
+| Both 30k feeds, 50x | 7 | 1,381 | 924 | 49 | 360,192 | 1,377,808 |
+| Adaptive, 50x | 7 | 176 | 1,421 | 37 | 496,296 | 1,279,392 |
+| Pockets, 50x | 6 | 503 | 1,338 | 34 | 474,552 | 984,128 |
+| 100k regular, 50x | 12 | 2,828 | 969 | 85 | 426,336 | 1,968,272 |
+| 100k sparse, 50x | 8 | 1,614 | 924 | 56 | 360,192 | 1,574,640 |
+| 1.2M sparse, 50x | 12 | 2,854 | 987 | 87 | 433,344 | 2,263,552 |
+
+The per-packet maxima reached 256 execution spans, 256 markers and ten independent tail execution spans. The largest marker-driven increase in one compiled range was eight packets above the polynomial-only minimum. Sparse 1.2M window 93 used seven normal and five alternative packets, with 542 + 445 execution spans, 57 + 29 independent tail execution spans and 1,591 + 1,263 markers. Pockets window 9 split its 503 markers almost evenly, 250 + 253. Checking one range at a time would miss this demand.
+
+The [7.1 primary](atomic_planning_phase7.csv) Shared 1.2M peak was 2,888 markers in a run peaking at 12 packets. The [trace](atomic_planning_phase7_trace.csv) reached 2,854 before history failure. The retained Legacy 1.2M solve series peaked at 14 packets and 3,141 markers including alternatives that Legacy never uploaded. That larger population also fits the proposed slot counts. In Shared, 40 packets leave seven above Gentle and 4,096 markers leave 1,208 above the largest observed marker total. Including Legacy leaves 955 markers. This margin accommodates variation in cuts and proof lengths. The boundary tests below show why neither number guarantees arbitrary inputs.
+
+All completed repeats matched retained Legacy marker totals and final XYZABC within 1e-8. Uninterrupted completions matched the aggregate normal fingerprint. The [report](../tools/atomic_planning_payload.py) independently reconciles the candidate counts against 7.1 instrumentation, removes explicitly obsolete IDs and joins selected alternatives by window ID. On these completed runs the remaining plans all activated. Their normal effects plus selected alternative effects match entered and completed packets, execution spans and continuous markers. The partial Stop sample is excluded from that identity.
+
+* Gentle matched `7400498195169737329` at 1x and 50x. The dense line repeated `13794247130610835163` at 1x and the prior Shared `11746994122792915371` at 50x with 11 alternatives, ten restarts and one exhausted closure. Both 30k feeds, Adaptive and Pockets completed without supply rest.
+* Regular 100k at 50x spent 5.104 s copying snapshots 6,437 times. It selected 20 alternatives and discarded one candidate. Sparse 100k spent 0.091 s in 52 copies, took 74 successors and matched Legacy without an alternative. Both crossed 100,004 markers, including 406 from selected alternatives in the regular run. The polling interval changes contention and which histories coexist. Copy time overlaps other work.
+* Sparse 1.2M at 50x completed in 121.312 s wall with 15.827 s in 412 copies. Of 697 verified candidates, 608 activated and 89 became obsolete. Discarded candidates reached 11 packets and 2,565 markers. All 5,230 entered packets completed. There were 393 successors, 214 alternatives and 214 restarts. Of 1,200,004 markers, 1,200,001 were continuous including 5,176 on alternatives. XYZ ended at (2.3622047244094486, 2.952755905511811, −0.19685039370078738) inches with ABC zero. The 20-second 1x sample repeated the 7.2.1 Stop position, 2,437 markers and `5193644948906325104`.
+* The 50x full fingerprint `15920047625673237568` includes discarded work. The [7.2.1 history runs](atomic_planning_history.csv) had 151 sparse and 544 regular alternatives. Different selections change subsequent entries. Use the retained regular full run for comparison. This stage repeated full accelerated playback with sparse observation and compared both polling intervals on 100k. No supply delay was injected in the benchmark. These spontaneous accelerated Simulation results do not establish Machine behavior or worst-case timing.
+
+### Admission, progress and regression coverage
+
+The planner preflight previously checked traversal before finishing its marker count. A simultaneous traversal excess could hide a whole-window excess that reservation would report. The shared NRT count check now runs before traversal in preflight and supplies local and frontend reservation with the same combined counts. The peer sees only range lengths at Reserve. Both writers independently verify the resident bytes at publication, including packet sizes, markers, identifiers, finite PVA, dynamics, positions, branch links and independent stops. Local associations are checked against the staged packets and frontend associations before transfer. Admission still rechecks the moving seam and event availability. Busy storage and deferred event admission wait for service. Neither triggers a smaller solve.
+
+[Coordinator](../src/WindowPlanningCoordinator.cpp) retries start from the original exact entry, spending the verified candidate's physical IDs. Each retry yields for observations and controls. The lower target halves down to two timing pieces, with the previous target excluded. Splitting a line leaves a remainder, so a two-piece minimum ensures progress past at least one complete piece. Each pass keeps at most eight cuts and six speed attempts per cut with up to two suffix probes per attempt. The five-retry limit bounds the additional search to 240 cut/speed pairs. No new stationary boundary is permitted. A demonstrated excess describes a specific plan. Exhaustion cannot prove that no other partition exists. The final retry now reports its last proof failure when available without attributing an earlier attempt's error to that pass.
+
+The [focused suite](../src/PlanningWindowPoolTests.cpp) separates injected pressure from fixture observations.
+
+* `gentleCapacity` extends the same rounded gentle curve. With 2,559 commands it produces a terminal 40-packet plan. At 2,560 it needs 41. The five smaller searches fail proof, ending with an unreachable prefix exit speed on Linux. No partial plan is exposed. `denseHistory` still verifies the original 33-packet case.
+* `markerPressure` distributes 4,096 stations over 64 lines, below the ordinary 700-piece threshold. One more marker in whole-chain mode reports 4,097 required and 4,096 allowed even with injected traversal pressure. Rolling mode proves an earlier moving cut in one retry with fresh chunk, execution span, marker and window IDs. Selecting its alternative and solving from S preserves all activations and reaches X 512. `boundedSearch` retains its smaller injected budgets.
+* `unsplittableMarkers` puts 257 stations on one emitted execution span. The compiler reports 257 required and 256 allowed before a complete candidate exists. `protectedMarkerFailure` places this pressure after a valid moving entry. The driver reaches trusted rest, credits only two selected markers, latches one failure and drains without restart. `movingExcess` exercises obsolete and current private results, late selection and a fresh failure scoped to restart.
+* `combinedCapacity` compares local and peer admission with 20 + 20 packets and 2,048 + 2,048 markers. It rejects 20 + 21 packets and 2,048 + 2,049 markers independently. A full packet exercises 256 normal execution spans, 16 tail execution spans and 256 markers. The 16 physical scheduled event entries fit the array but invalidate continuous publication. The suite also checks one-over writes, malformed peer lengths, private cancellation, admission pressure, disposition drain, generation reuse, stale access, protective demand and epoch fences.
+
+Prepared history retains its separate 128 slices, 16,384 timing pieces, 16,384 records per entry, 32,768 combined and 64 MiB guards. History failure does not consume an executable retry. No benchmark repeat had a capacity rejection, latched failure or outstanding ticket at teardown.
+
+### Reproduction on Linux
+
+Use a fresh diagnostic tree and result directories. Reuse the isolated 7.1 inputs after checking the manifest, or generate them once with `python3 tools/atomic_planning_inputs.py build/phase7/inputs` in a fresh tree. The original Rosette lacks G64. The generator inserts it and translates coordinates only in isolated copies. Each child gets a private working directory. The runner keeps stderr separate until exit to prevent buffered diagnostics from splitting metric lines. No ordering between the two streams is inferred. Only the disposable Simulation tree includes the probes. The retained rows contain its binary digest. Some compilation and focused tests overlapped the observations, so use these results for sizing and execution checks.
+
+```sh
+d=build/phase7-payload
+python3 tools/atomic_planning_source.py --payload
+cmake -S "$d/source" -B "$d/bin" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$d/bin" --target ngc_simulation_diagnostic -j8
+python3 tools/atomic_planning_phase7.py "$d/pairs" --payload --fixtures gentle linear --rates 1 50
+NGC_BENCH_SPARSE=1 python3 tools/atomic_planning_phase7.py "$d/sparse" --payload --fixtures full --rates 50 --modes shared
+python3 tools/atomic_planning_phase7.py "$d/regular" --payload --fixtures 3600 1828.8 adaptive adaptive_pockets 100k --rates 50 --modes shared
+python3 tools/atomic_planning_phase7.py "$d/sample" --payload --fixtures full --rates 1 --modes shared
+NGC_BENCH_SPARSE=1 python3 tools/atomic_planning_phase7.py "$d/observer" --payload --fixtures 100k --rates 50 --modes shared
+python3 -B tools/atomic_planning_payload.py "$d"/{pairs,sparse,regular,sample,observer} \
+    --layout "$d/layout.csv" > "$d/payload.csv"
+```
+
+### Release verification and scope
+
+With benchmarks idle, run both suites consecutively even after a nonzero result. The exclusion avoids invoking the physical executable.
+
+```sh
+cmake --build build -j8
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc722-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc722-release2.log
+```
+
+The focused suite passed. Both consecutive Release runs passed **18/21** in 148.31 s and 148.29 s. All three IPC suites passed twice. Removing only trailing elapsed times gave exact matches with the corresponding 7.2.1 logs. The same first failures remain in `ngc_tests` (moving Simulation snapshots), `ngc_mesa_tests` (following-error latch) and `ngc_physical_backend_tests` (rejected Huanyang startup Stop). Later cases in those executables remain unverified. Regeneration reproduced the four instrumented source files and both CSVs byte for byte. The original Rosette, operator tool tables, real_parameters.var and prompt.md retained their pre-run digests.
+
+**Phase 7.2.2 is complete for Linux Release executable sizing and the stated Simulation and hardware-free regression scope.** The next proposed stage is **7.2.3, event reservation and blocked-drain progress**. Conservative per-tick traversal, IPC staging, total simultaneous memory and locked-memory sufficiency remain separate resource checks. ABI 13, RT execution, independent protective demand, history guards and selection rules are unchanged. No physical backend, commissioning, host changes or control-latency verification were involved. These measurements do not qualify Machine.

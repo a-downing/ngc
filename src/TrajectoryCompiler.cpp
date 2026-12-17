@@ -3691,7 +3691,7 @@ namespace ngc {
             const auto span = packetRanges.error();
             return std::unexpected(std::format(
                 "continuous trajectory execution-marker capacity exceeded "
-                "within emitted span {}: required markers={} capacity={}",
+                "within emitted span {}: required={} allowed={}",
                 span, spanMarkerCounts[span],
                 MAX_EXECUTION_MARKERS_PER_CHUNK));
         }
@@ -3745,7 +3745,7 @@ namespace ngc {
                 if(stop->size()>MAX_STOP_SPANS_PER_CHUNK)
                     return std::unexpected(std::format(
                         "continuous trajectory moving stop tail exceeds fixed capacity for packet {} at "
-                        "staged span {}: required spans={} capacity={}",
+                        "staged span {}: required={} allowed={}",
                         result->chunks.size()-1,range.pastLastSpan,
                         stop->size(),MAX_STOP_SPANS_PER_CHUNK));
                 for(const auto &span:*stop) (void)chunk.stopTail.push(span);
@@ -3834,7 +3834,7 @@ namespace ngc {
             if (markers.size() > MAX_EXECUTION_MARKERS_PER_CHUNK) {
                 return std::unexpected(std::format(
                     "continuous trajectory execution-marker capacity exceeded "
-                    "for packet {}: required markers={} capacity={}",
+                    "for packet {}: required={} allowed={}",
                     chunk, markers.size(),
                     MAX_EXECUTION_MARKERS_PER_CHUNK));
             }

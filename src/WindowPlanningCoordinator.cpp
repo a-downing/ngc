@@ -255,6 +255,9 @@ namespace ngc {
         const auto started = std::chrono::steady_clock::now();
         const auto upper = m_attemptedTarget;
         m_attemptedTarget = m_retryTarget ? m_retryTarget : std::min(m_planner.m_rollingTarget, m_planner.m_windowTimingPieces);
+        if (m_retryTarget) {
+            m_planner.m_lastRollingFailure.clear();
+        }
         auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
         ++m_stats.solves;
@@ -350,6 +353,9 @@ namespace ngc {
                 return Outcome::Waiting;
             } else {
                 m_failure = std::format("bounded capacity search exhausted after {} retries: {}", m_retries, *m_excess);
+                if (m_retryTarget && !m_planner.lastRollingFailure().empty()) {
+                    *m_failure += std::format(". Last earlier-cut proof failure: {}", m_planner.lastRollingFailure());
+                }
             }
         }
         if (m_failure) {

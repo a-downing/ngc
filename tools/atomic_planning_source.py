@@ -10,12 +10,15 @@ mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--phase7", action="store_true", help="build the paired Linux Simulation diagnostic")
 mode.add_argument("--trace", action="store_true", help="Phase 7 with branch and sample growth probes")
 mode.add_argument("--history", action="store_true", help="Phase 7 trace with prepared history accounting")
+mode.add_argument("--payload", action="store_true", help="Phase 7 trace with executable payload probes")
 args = parser.parse_args()
-trace = args.trace or args.history
+trace = args.trace or args.history or args.payload
 phase7 = args.phase7 or trace
 base = "phase7" if phase7 else "atomic"
 if trace:
     base = "phase7-history" if args.history else "phase7-trace"
+if args.payload:
+    base = "phase7-payload"
 dest = Path("build") / base / "source"
 dest.mkdir(parents=True, exist_ok=False)
 for name in ("src", "tools", "tests"):
@@ -36,6 +39,8 @@ if trace:
     patches.append("phase7_trace")
 if args.history:
     patches.append("history")
+if args.payload:
+    patches.append("payload")
 for patch in patches:
     subprocess.run(["git", "apply", f"--directory={dest.as_posix()}",
                     f"tools/atomic_planning_{patch}.patch"], check=True)

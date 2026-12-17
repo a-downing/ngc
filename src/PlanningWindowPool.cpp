@@ -229,6 +229,39 @@ namespace ngc {
         }
     }
 
+    // Check the complete materialized payload before traversal. A local tick
+    // violation must not hide an independently oversized window.
+    static std::optional<Pool::Failure> checkPayload(const PlannedExecution &plan, unsigned chunks, unsigned markerLimit) {
+        using Failure = Pool::Failure;
+        using Status = Pool::Status;
+        const auto &stop = plan.window->alternative;
+        const auto count = plan.items.size() + (stop ? stop->chunks.size() : 0);
+        if (count > chunks) {
+            return Failure{Status::ChunkCapacity, count, chunks};
+        }
+        std::size_t markers = 0;
+        for (const auto &item : plan.items) {
+            const auto *chunk = std::get_if<PlanChunk>(&item);
+            if (!chunk || !chunk->markers.validSize()) {
+                return Failure{Status::Invalid};
+            }
+            markers += chunk->markers.size;
+        }
+        if (stop) {
+            for (const auto &chunk : stop->chunks) {
+                if (!chunk.markers.validSize()) {
+                    return Failure{Status::Invalid};
+                }
+                markers += chunk.markers.size;
+            }
+        }
+        if (markers > markerLimit) {
+            return Failure{Status::MarkerCapacity, markers, markerLimit};
+        }
+
+        return {};
+    }
+
     std::expected<Pool::Work, std::string> Pool::measure(const PlannedExecution &plan, double tick,
             Work predecessor, unsigned chunks, unsigned markers) {
         const auto &stop = plan.window->alternative;
@@ -236,8 +269,12 @@ namespace ngc {
         const auto excess = [](const char *name, std::size_t required, std::size_t allowed) {
             return std::format("window {} capacity exceeded: required={} allowed={}", name, required, allowed);
         };
-        if (count > chunks) {
-            return std::unexpected(excess("chunk", count, chunks));
+        if (auto failure = checkPayload(plan, chunks, markers)) {
+            if (failure->status == Status::Invalid) {
+                return std::unexpected("invalid verified planning window");
+            }
+            const auto resource = failure->status == Status::ChunkCapacity ? "chunk" : "marker";
+            return std::unexpected(excess(resource, failure->required, failure->allowed));
         }
         const auto workError = [&](Work work) {
             constexpr auto maximum = Work::limits();
@@ -255,19 +292,14 @@ namespace ngc {
         };
         Traversal path;
         Work suffix;
-        unsigned total = 0;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &chunk = i < plan.items.size() ? std::get<PlanChunk>(plan.items[i]) : stop->chunks[i - plan.items.size()];
-            total += chunk.markers.size;
             if (auto overflow = path.packet(chunk, tick)) {
                 return std::unexpected(workError(*overflow));
             }
             if (i + 1 == plan.items.size()) {
                 suffix = path.suffix;
             }
-        }
-        if (total > markers) {
-            return std::unexpected(excess("marker", total, markers));
         }
         const auto seam = predecessor + path.incoming();
         if (!seam.fits()) {
@@ -362,29 +394,12 @@ namespace ngc {
                 || (id.entry != Entry::Moving && window.predecessor)) {
             return std::unexpected(Failure{Status::Invalid});
         }
-        const auto count = plan.items.size() + (stop ? stop->chunks.size() : 0);
-        if (count > Pool::CHUNKS) {
-            return std::unexpected(Failure{Status::ChunkCapacity, count, Pool::CHUNKS});
-        }
-        std::size_t markers = 0;
-        for (const auto &item : plan.items) {
-            const auto *chunk = std::get_if<PlanChunk>(&item);
-            if (!chunk) {
-                return std::unexpected(Failure{Status::Invalid});
-            }
-            markers += chunk->markers.size;
-        }
-        if (stop) {
-            for (const auto &chunk : stop->chunks) {
-                markers += chunk.markers.size;
-            }
-        }
-        if (markers > Pool::MARKERS) {
-            return std::unexpected(Failure{Status::MarkerCapacity, markers, Pool::MARKERS});
+        if (auto failure = checkPayload(plan, Pool::CHUNKS, Pool::MARKERS)) {
+            return std::unexpected(*failure);
         }
 
         return window_transport::Reserve{
-            id, static_cast<unsigned>(plan.items.size()), static_cast<unsigned>(count - plan.items.size()),
+            id, static_cast<unsigned>(plan.items.size()), static_cast<unsigned>(stop ? stop->chunks.size() : 0),
             window.entry, window.normalExit, stop ? stop->rest : window.normalExit,
             std::get<PlanChunk>(plan.items.front()).predecessorBranch};
     }
