@@ -401,10 +401,10 @@ namespace ngc {
                 && !std::holds_alternative<FaultResetRequest>(request)) {
             return SubmitResult::Full;
         }
-        const auto previous = m_queuedControls.fetch_add(
+        const auto previous = m_controlTickets.fetch_add(
             1, std::memory_order_acq_rel);
         if (previous >= CONTROL_CAPACITY) {
-            m_queuedControls.fetch_sub(1, std::memory_order_acq_rel);
+            m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
 
             return SubmitResult::Full;
         }
@@ -412,13 +412,20 @@ namespace ngc {
             return SubmitResult::Submitted;
         }
 
-        m_queuedControls.fetch_sub(1, std::memory_order_acq_rel);
+        m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
 
         return SubmitResult::Full;
     }
 
     bool ProductionExecutorCore::tryTakeEvent(ExecutionEvent &event) noexcept {
-        return m_events.tryPop(event);
+        if (!m_events.tryPop(event)) {
+            return false;
+        }
+        if (m_windowStorage && std::holds_alternative<RequestCompleted>(event)) {
+            m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
+        }
+
+        return true;
     }
 
     bool ProductionExecutorCore::tryTakeSnapshot(
@@ -437,7 +444,7 @@ namespace ngc {
 
         discardIngress();
         ExecutionEvent event;
-        while (m_events.tryPop(event)) { }
+        while (tryTakeEvent(event)) { }
         ExecutionSnapshot snapshot;
         static_cast<void>(m_snapshots.consumeLatest(snapshot));
 
@@ -724,7 +731,11 @@ namespace ngc {
                 continue;
             }
 
-            m_queuedControls.fetch_sub(1, std::memory_order_acq_rel);
+            // Window-capable cores retain the ticket through reply dequeue,
+            // including rejections and cancellations during a protective stop.
+            if (!m_windowStorage) {
+                m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
+            }
             serviceControl(record.control);
         }
     }
@@ -1137,7 +1148,6 @@ namespace ngc {
                     && m_demandEstablished
                     && m_demand.mode == ExecutorDemandMode::Disabled;
                 if (success) {
-                    discardIngress();
                     resetExecutionState(
                         BackendState::Disabled, m_snapshot.epoch);
                 }
@@ -1196,6 +1206,11 @@ namespace ngc {
 
             if (!demandOwned) {
                 emit(RequestCompleted{value.id, success});
+                if constexpr (std::same_as<T, FaultResetRequest>) {
+                    if (success) {
+                        discardIngress();
+                    }
+                }
             }
         }, request);
     }
@@ -3026,8 +3041,12 @@ namespace ngc {
             if (record.kind == IngressKind::PublishedPlan) {
                 accountForDequeued(record.planSlot);
                 release(record.planSlot);
+            } else if (m_windowStorage) {
+                std::visit([&](const auto &request) {
+                    emit(RequestCompleted{request.id, false});
+                }, record.control);
             } else {
-                m_queuedControls.fetch_sub(1, std::memory_order_acq_rel);
+                m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
             }
         }
     }

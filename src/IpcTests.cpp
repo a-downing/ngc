@@ -1438,6 +1438,7 @@ sub _tool_change[#tool_number] {
         for (EpochId epoch : {1, 2}) {
             require(windows.registerEpoch(epoch, demand.lastGeneration()), "register before Stop");
             serviceUntil([&] { return windows.registrationStatus() == PlanningWindowPool::Status::Ok; });
+            require(backend.trySubmit(EnableRequest{epoch}) == SubmitResult::Full, "registered service control entered IPC");
             require(demand.request(epoch, ExecutorDemandMode::Run), "Run registered epoch");
             const auto waitForDemand = [&] {
                 ExecutionSnapshot snapshot;

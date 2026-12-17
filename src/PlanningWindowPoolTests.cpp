@@ -1603,7 +1603,7 @@ namespace {
     }
 
     // Constant polynomials isolate resource accounting from geometry search.
-    Plan packets(const Fixture &f, const unsigned count, const unsigned markers) {
+    Plan packets(const Fixture &f, const unsigned count, const unsigned markers, bool emptyFirst = false) {
         auto plan = std::make_shared<PlannedExecution>(*f.first);
         plan->window->alternative.reset();
         plan->window->normalExit = {};
@@ -1625,7 +1625,10 @@ namespace {
             interval.degree = ExecutionPolynomialDegree::Cubic;
             interval.id += count;
             chunk.stopTail.push(interval);
-            for (unsigned j = markers * i / count; j < markers * (i + 1) / count; ++j) {
+            const auto through = [&](unsigned chunks) {
+                return emptyFirst ? markers * (chunks ? chunks - 1 : 0) / (count - 1) : markers * chunks / count;
+            };
+            for (unsigned j = through(i); j < through(i + 1); ++j) {
                 check(chunk.markers.push({j + 1, 0, 0}), "marker fixture");
                 plan->activations.push_back({j, i + 1, i, j + 1, 0});
             }
@@ -2351,6 +2354,64 @@ namespace {
         const auto s = limited->currentSnapshot();
         check(limited->windowPool()->returned(h) && s.faultCode == SOFT_LIMIT_INVARIANT_FAULT
             && s.commanded.position.x <= 0.1 + 1e-9, "RT position limit");
+    }
+
+    void blockedControlReplies(const Fixture &f) {
+        auto core = executor();
+        auto &pool = *core->windowPool();
+        const auto plan = timed(f, 1, 1, 1);
+        const auto h = submit(pool, plan, f.planner);
+        core->servoTick();
+        const auto submitReset = [&](unsigned id) {
+            return core->trySubmit(FaultResetRequest{id}) == SubmitResult::Submitted;
+        };
+        for (unsigned i = 1; i <= 16; ++i) {
+            check(submitReset(i), "stale reset ticket");
+            core->servoTick();
+        }
+        check(!submitReset(17), "undrained rejections spent twice");
+        ExecutionEvent event;
+        const auto completed = [&](unsigned id, bool success) {
+            check(core->tryTakeEvent(event), "missing control reply");
+            const auto &reply = std::get<RequestCompleted>(event);
+            check(reply.request == id && reply.succeeded == success, "control completion order");
+        };
+        completed(1, false);
+        check(submitReset(17) && !submitReset(18), "dequeue replenishes one ticket");
+        core->servoTick();
+        for (unsigned i = 2; i <= 17; ++i) {
+            completed(i, false);
+        }
+
+        for (unsigned i = 1; i <= 32; ++i) {
+            demand(*core, 2 * i, ExecutorDemandMode::FeedHold);
+            core->servoTick();
+            demand(*core, 2 * i + 1, ExecutorDemandMode::Run);
+            core->servoTick();
+        }
+        for (unsigned i = 18; i <= 33; ++i) {
+            check(submitReset(i), "pending reset ticket");
+        }
+        core->servoTick();
+        core->latchEmergencyStop();
+        check(pool.returned(h) && core->outputState().safeOutputsRequired && !submitReset(34), "protect with blocked replies");
+        for (unsigned i = 0; i < 32; ++i) {
+            check(core->tryTakeEvent(event) && std::get<BackendHeld>(event).reason == BackendHoldReason::FeedHold, "missing hold");
+        }
+        for (unsigned i = 18; i <= 33; ++i) {
+            completed(i, false);
+        }
+        check(core->tryTakeEvent(event) && std::holds_alternative<BackendFault>(event) && !core->tryTakeEvent(event), "single protected fault");
+        demand(*core, 66, ExecutorDemandMode::Disabled);
+        check(submitReset(34) && submitReset(35), "post-fault tickets");
+        core->servoTick();
+        completed(34, true);
+        completed(35, false);
+        check(!core->tryTakeEvent(event) && core->currentSnapshot().state == BackendState::Disabled, "reset cancellation");
+        reply(pool, h, Status::Ok, plan);
+        reply(pool, h, Status::Activated, plan);
+        reply(pool, h, Status::Retired, plan);
+        check(effects(*core).size() == 2, "interruption fabricated route completion");
     }
 
     void lifecyclePressure(const Fixture &f) {
@@ -3099,6 +3160,8 @@ namespace {
             b.core->servoTick();
         }
         b.pump(70);
+        const auto &routes = b.channels->routes;
+        check(routes.head == 64 && !routes.tail, "route ring must fill before failure");
         b.take<std::monostate>();
         check(proxy.requestFailure({1, WindowFailureScope::Moving, 1}).value() == 1
             && !proxy.requestFailure({1, WindowFailureScope::Epoch}), "independent failure ticket");
@@ -3123,7 +3186,22 @@ namespace {
             if (i == 82) {
                 check(b.take<WindowFailureReply>().status == WindowFailureStatus::Latched, "latch dependencies");
             }
-            check(b.take<WindowEvent>().window == 1 && !retained.expired(), "premature association release");
+            const auto event = b.take<WindowEvent>();
+            check(event.window == 1 && !retained.expired(), "premature association release");
+            const auto chunk = i / 5 + 1;
+            if (i == 165) {
+                check(std::get<WindowRest>(event.effect).supply, "missing protected supply rest");
+            } else if (i % 5 == 0) {
+                check(std::get<ChunkAccepted>(event.effect).chunk == chunk, "proxy acceptance");
+            } else if (i % 5 <= 2) {
+                const auto &marker = std::get<ExecutionMarkerReached>(event.effect);
+                check(marker.chunk == chunk && marker.marker == 2 * (chunk - 1) + i % 5 && marker.parameter == i % 5 - 1, "proxy marker");
+            } else if (i % 5 == 3) {
+                const auto choice = chunk == 33 ? WindowChoice::Complete : chunk == 32 ? WindowChoice::Alternative : WindowChoice::Internal;
+                check(std::get<WindowDecision>(event.effect).choice == choice, "proxy branch");
+            } else {
+                check(std::get<ChunkRetired>(event.effect).chunk == chunk, "proxy retirement");
+            }
         }
         check(b.take<Proxy::Disposition>().value.status == Status::Retired, "retirement dependencies");
         check(retained.expired() && b.take<WindowFailureReply>().status == WindowFailureStatus::AtRest, "failed rest dependencies");
@@ -3842,10 +3920,12 @@ namespace {
         check(!peer.pool.hasTickets(), "release peer ticket");
     }
 
-    Plan dividedPackets(const Fixture &f, unsigned count, unsigned markers) {
+    Plan dividedPackets(const Fixture &f, unsigned count, unsigned markers, unsigned normal = 0) {
         auto plan = packets(f, count, markers);
         auto &stop = plan->window->alternative.emplace();
-        const unsigned normal = count / 2;
+        if (!normal) {
+            normal = count / 2;
+        }
         const unsigned first = markers * normal / count;
         for (unsigned i = normal; i < count; ++i) {
             stop.chunks.push_back(std::get<PlanChunk>(plan->items[i]));
@@ -3862,6 +3942,151 @@ namespace {
         plan->activations.resize(first);
 
         return plan;
+    }
+
+    enum class DenseCase { Exact, DrainOne, Miss, Failure };
+
+    void denseAdmission(const Fixture &f, DenseCase scenario) {
+        static_assert(Pool::ROUTE_EVENTS == 8128 && Core::EVENT_CAPACITY == 2104);
+        auto core = std::make_unique<Core>(0.125, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+        auto &writer = *core->planningWindows();
+        check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "dense registration");
+        demand(*core, 1, ExecutorDemandMode::Run);
+        core->serviceImmediate();
+
+        // A normal costs 3993 + 117. Leave N's first packet empty of
+        // markers so the independent seam traversal proof also fits.
+        const auto first = dividedPackets(f, 40, 4096, 39);
+        const bool over = scenario == DenseCase::DrainOne || scenario == DenseCase::Miss;
+        const auto next = packets(f, 40, over ? 3898 : 3897, true);
+        next->window->id = 2;
+        next->window->predecessor = 1;
+        for (auto &item : next->items) {
+            auto &chunk = std::get<PlanChunk>(item);
+            chunk.id += 40;
+            chunk.branch = chunk.id;
+            chunk.predecessorBranch = chunk.id == 41 ? 39 : chunk.id - 1;
+            chunk.normalMotion[0].id += 80;
+            chunk.stopTail[0].id += 80;
+            for (auto &marker : chunk.markers) {
+                marker.id += 4096;
+            }
+        }
+        for (auto &activation : next->activations) {
+            activation.marker += 4096;
+            activation.span += 80;
+        }
+
+        const auto a = submit(writer, first, f.planner);
+        core->servoTick();
+        const auto n = submit(writer, next, f.planner);
+        core->servoTick();
+        reply(writer, a, Status::Ok, first);
+        reply(writer, a, Status::Activated, first);
+        Pool::Disposition disposition;
+        std::shared_ptr<const PlannedExecution> associations;
+        if (over) {
+            check(!writer.poll(disposition, associations) && !writer.returned(n), "one over must defer");
+        }
+        const bool drained = scenario == DenseCase::DrainOne;
+        if (drained) {
+            WindowEvent event;
+            check(writer.tryTakeWindowEvent(event) && std::get<ChunkAccepted>(event.effect).chunk == 1, "release one credit");
+            core->servoTick();
+        }
+        if (scenario != DenseCase::Miss) {
+            reply(writer, n, Status::Ok, next);
+        }
+        const bool failed = scenario == DenseCase::Failure;
+        if (failed) {
+            check(writer.requestFailure({1, WindowFailureScope::Moving, 1}) == 1, "protect admitted fork");
+        }
+
+        // No more dequeue from any ordered channel through guaranteed rest.
+        for (unsigned i = 0; i < 640; ++i) {
+            core->servoTick();
+        }
+        const bool supply = failed || scenario == DenseCase::Miss;
+        const auto snapshot = observe(*core);
+        check(snapshot.phase == (failed ? WindowPhase::FailedRest : supply ? WindowPhase::SupplyHeld : WindowPhase::Terminal)
+            && snapshot.execution.state == BackendState::Held && snapshot.execution.demandAccepted
+            && snapshot.execution.acknowledgedDemandGeneration == 1 && writer.returned(a) && writer.returned(n)
+            && !writer.requestLegacy(1, supply ? 1 : 0), "blocked dense route settlement");
+        if (supply) {
+            reply(writer, n, failed ? Status::Revoked : Status::Stale, next);
+        }
+        reply(writer, a, Status::Retired, first);
+        if (!supply) {
+            reply(writer, n, Status::Activated, next);
+            reply(writer, n, Status::Retired, next);
+        }
+        check(!writer.poll(disposition, associations), "duplicate dense disposition");
+
+        const auto events = effects(*core);
+        check(events.size() == (supply ? 4217 : 8128), "dense route high water");
+        unsigned index = 0;
+        const auto verify = [&](const PlanChunk &chunk, unsigned window, WindowChoice choice) {
+            const auto take = [&]() -> const WindowEvent & {
+                const auto &event = events.at(index++);
+                check(event.epoch == 1 && event.window == window, "dense effect owner");
+
+                return event;
+            };
+            if (!drained || chunk.id != 1) {
+                check(std::get<ChunkAccepted>(take().effect).chunk == chunk.id, "dense acceptance");
+            }
+            for (const auto &marker : chunk.markers) {
+                const auto &reached = std::get<ExecutionMarkerReached>(take().effect);
+                check(reached.chunk == chunk.id && reached.marker == marker.id && reached.span == chunk.normalMotion[0].id
+                    && reached.parameter == marker.parameter, "dense marker identity");
+            }
+            const auto &decision = std::get<WindowDecision>(take().effect);
+            check(decision.choice == choice && decision.branch == chunk.branch && decision.successor == (choice == WindowChoice::Successor ? 2 : 0)
+                && std::get<ChunkRetired>(take().effect).chunk == chunk.id, "dense branch and retirement");
+        };
+        for (const auto &item : first->items) {
+            const auto &chunk = std::get<PlanChunk>(item);
+            verify(chunk, 1, chunk.id != 39 ? WindowChoice::Internal : supply ? WindowChoice::Alternative : WindowChoice::Successor);
+        }
+        if (supply) {
+            verify(first->window->alternative->chunks.front(), 1, WindowChoice::Complete);
+        } else {
+            for (const auto &item : next->items) {
+                const auto &chunk = std::get<PlanChunk>(item);
+                verify(chunk, 2, chunk.id == 80 ? WindowChoice::Complete : WindowChoice::Internal);
+            }
+        }
+        const auto &rest = std::get<WindowRest>(events.at(index++).effect);
+        const auto stationary = [](const MotionState &s) {
+            return s.position.length() == 0 && s.velocity.length() == 0 && s.acceleration.length() == 0;
+        };
+        check(index == events.size() && rest.supply == supply && stationary(rest.commanded) && stationary(snapshot.execution.commanded),
+            "dense stationary PVA");
+        if (failed) {
+            WindowFailureReply failure;
+            ExecutionEpochFence fence;
+            check(writer.pollFailure(failure) && failure.status == WindowFailureStatus::Latched && failure.request == 1
+                && writer.pollFailure(failure) && failure.status == WindowFailureStatus::AtRest && failure.request == 1
+                && stationary(failure.commanded) && !writer.pollFailure(failure) && writer.pollFence(fence)
+                && fence.result == EpochResult::PlanningFailed && fence.failureRequest == 1 && !writer.pollFence(fence)
+                && core->outputState().safeOutputsRequired, "dense protected fence");
+        }
+    }
+
+    void alternativeBudget(const Fixture &f) {
+        Pool pool(123, 0.001);
+        const auto first = timed(f, 1, 3, 0.01);
+        const auto next = timed(f, 1, 0, 0.01, 4);
+        std::get<PlanChunk>(next->items.front()).predecessorBranch = 1;
+        const auto a = submit(pool, first, f.planner);
+        check(pool.admit(boundary(first)) == Status::Ok && pool.activate(a, boundary(first)) == Status::Ok, "alternative budget entry");
+        const auto n = submit(pool, next, f.planner);
+        auto moving = boundary(next);
+        moving.emittedNormal = 2;
+        moving.occupied = Pool::ROUTE_EVENTS - 18;
+        check(pool.admit(moving) == Status::EventPressure, "larger alternative still reserved");
+        --moving.occupied;
+        check(pool.admit(moving) == Status::Ok && pool.revoke(n) && pool.retire(a, {}), "alternative exact fit");
     }
 
     void combinedCapacity(const Fixture &f) {
@@ -4299,6 +4524,10 @@ int main() {
         ownership(fixture);
         rejection(fixture);
         capacity(fixture);
+        alternativeBudget(fixture);
+        for (auto scenario : {DenseCase::Exact, DenseCase::DrainOne, DenseCase::Miss, DenseCase::Failure}) {
+            denseAdmission(fixture, scenario);
+        }
         combinedCapacity(fixture);
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
@@ -4358,6 +4587,7 @@ int main() {
         pressure(fixture);
         independentFaults(fixture);
         lifecyclePressure(fixture);
+        blockedControlReplies(fixture);
         std::cout << "Chunk " << sizeof(PlanChunk) << ", descriptor " << sizeof(Pool::Descriptor)
             << ", slot " << Pool::slotBytes() << ", handle " << sizeof(Pool::Handle) << ", disposition " << sizeof(Pool::Disposition) << '\n';
     } catch (const std::exception &error) {

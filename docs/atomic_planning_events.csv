@@ -1,0 +1,5 @@
+case,a_normal_chunks,a_normal_markers,a_alternative_chunks,a_alternative_markers,n_chunks,n_markers,occupied_at_first_check,emitted_normal_at_first_check,required_including_occupied,first_admission,route_pops_before_rest,n_disposition,rest,unread_routes_at_rest
+Exact,39,3993,1,103,40,3897,103,103,8128,Ok,0,Retired,Terminal,8128
+DrainOne,39,3993,1,103,40,3898,103,103,8129,EventPressure,1,Retired,Terminal,8128
+Miss,39,3993,1,103,40,3898,103,103,8129,EventPressure,0,Stale,SupplyHeld,4217
+Failure,39,3993,1,103,40,3897,103,103,8128,Ok,0,Revoked,FailedRest,4217

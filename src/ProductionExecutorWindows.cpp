@@ -223,7 +223,7 @@ namespace ngc {
             // entry. Include any item still waiting for the next ingress batch.
             const bool allowed = stationary() && m_snapshot.state == BackendState::Held
                 && !hasExecution() && !m_queuedExecutionItems.load(std::memory_order_acquire)
-                && !m_queuedControls.load(std::memory_order_acquire) && !m_events.occupied()
+                && !m_controlTickets.load(std::memory_order_acquire) && !m_events.occupied()
                 && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation()
                 && m_snapshot.epoch == w.requestedEpoch && w.requestedEpoch != w.failedEpoch;
             if (allowed) {

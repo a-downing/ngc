@@ -19,7 +19,10 @@ namespace ngc::window_transport {
     }
 
     SubmitResult FrontendBackend::trySubmit(const ControlRequest &request) noexcept {
-        if (m_lost || m_owner != WindowOwnership::Legacy || m_registration == Status::Pending) {
+        // A control refused by the registered core would otherwise pin
+        // the peer's pending control and every subsequent entry request.
+        if (m_lost || m_owner != WindowOwnership::Legacy || m_registration == Status::Pending
+                || (m_registration == Status::Ok && !deliveryDrained() && !std::holds_alternative<FaultResetRequest>(request))) {
             return SubmitResult::Full;
         }
         const auto result = m_legacy.trySubmit(request);

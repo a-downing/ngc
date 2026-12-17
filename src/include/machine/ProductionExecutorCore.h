@@ -502,7 +502,7 @@ namespace ngc {
         LatestValueMailbox<ExecutionSnapshot> m_snapshots;
         std::atomic<std::uint64_t> m_queuedNormalMotionNanoseconds{0};
         std::atomic<std::uint32_t> m_queuedExecutionItems{0};
-        std::atomic<std::uint32_t> m_queuedControls{0};
+        std::atomic<std::uint32_t> m_controlTickets{0};
         std::atomic<DemandGeneration> m_lastPublishedDemandGeneration{0};
         ExecutorDemand m_demand;
         ExecutionSnapshot m_snapshot;
