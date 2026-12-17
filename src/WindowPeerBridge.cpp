@@ -3,6 +3,11 @@
 #include <stdexcept>
 
 namespace ngc::window_transport {
+#ifdef NGC_IPC_TEST_PEER
+    bool deferTestFence(const ExecutionEpochFence &fence) noexcept;
+    bool deferTestLatch(const WindowFailureReply &reply) noexcept;
+#endif
+
     PeerBridge::PeerBridge(ProductionExecutorCore &core, Channels &channels, const Handshake &offer, const TrajectoryLimits &limits)
         : m_windows(core.m_sharedWindows ? *core.m_windowStorage : throw std::invalid_argument("shared window core required")),
           m_core(core), m_channels(channels), m_snapshots(channels.snapshots) {
@@ -36,6 +41,11 @@ namespace ngc::window_transport {
             }
             m_fence = Ordered<ExecutionEpochFence>{report.through, report.fence};
         }
+#ifdef NGC_IPC_TEST_PEER
+        if (m_fence && deferTestFence(m_fence->value)) {
+            return true;
+        }
+#endif
         if (m_fence && ipcTryPush(m_channels.fences, *m_fence)) {
             m_fence.reset();
         }
@@ -120,6 +130,11 @@ namespace ngc::window_transport {
             if (m_sent.failures >= UINT64_MAX - 1) {
                 return false;
             }
+#ifdef NGC_IPC_TEST_PEER
+            if (deferTestLatch(m_failureReply->value)) {
+                return true;
+            }
+#endif
             if (ipcTryPush(m_channels.failureReplies, *m_failureReply)) {
                 ++m_sent.failures;
                 m_failureReply.reset();

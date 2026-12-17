@@ -2,7 +2,7 @@
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Phase 5](atomic_planning_phase5.md)
 
-[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. Earlier sections describe the boundaries at their respective stages.
+[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. [Stage 6.8c.1](#stage-68c1-ordered-delivery-under-pressure), [6.8c.2](#stage-68c2-private-upload-and-finish-interruption) and [6.8c.3](#stage-68c3-protected-failure-interruption-and-shutdown) exercise delivery, upload and protected failure interruptions across processes. Earlier sections describe the boundaries at their respective stages.
 
 ## Stage 6.1 portable transport contract
 
@@ -367,3 +367,44 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 | Complete permitted suite | 134.48 s | 134.31 s |
 
 After removing elapsed times, each complete log matched its corresponding 6.8c.1 log. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No configured RT test, physical Mesa execution, hardware command or commissioning was performed.
+
+## Stage 6.8c.3 protected failure interruption and shutdown
+
+The five [Linux cases](../src/IpcTests.cpp) share one entry sequence and cover the remaining ordinary-scheduler interruption points together. Each starts a fresh ABI 13 connection to the explicitly shared [hardware-free Machine peer](../tools/ngc_ipc_test_peer.cpp). Legacy execution remains the default.
+
+### Controlling the interruption
+
+The prepared driver submits one terminal window with 1,100 commands. After observing chunk entry, the frontend withholds ordered reads until the route ring fills and uses Feed Hold to suspend the active cursor inside the route. A prepared stream failure now has a stable selected window, more than 64 earlier route effects and two earlier dispositions. The test checks that the latch identifies the same request, epoch, window and held position. The frontend can keep servicing snapshots and protective demand independently.
+
+Only the test peer builds the [NRT bridge](../src/WindowPeerBridge.cpp) with capture notifications. Two optional delays require the non-realtime shared observer. After the mapping announcement, the inherited nonblocking pipe signals capture of the requested record. The bridge retains its existing pending copy and continues the rest of each service pass. No test control crosses the shared ABI or enters the servo. The observer reads stable published records and atomic counters through the second mapping. The runtime remains the only frontend consumer.
+
+### Outcomes and dependencies
+
+- **Stop before latch acknowledgement.** Hold the core's Latched reply in the peer before wire publication. Request Stop only after the capture signal and verify the reply ring is empty at that point. Capture of the Stopped fence releases the pending latch. Stationary Stop acknowledgement at the held position precedes ordered consumption.
+- **Stop after latch acknowledgement.** Require the frontend to drain the earlier effects before reporting the cause. Resume and observe acknowledged forward motion, then request Stop. The executor abandons the remaining route and stops short of its endpoint.
+- **Shutdown during protection.** After the same acknowledged Resume and moving observation, stop the external runtime directly. Require a checked, fault-free Disabled result at rest short of the endpoint and PeerStopped. The observation mapping retains the exact released, unacquired generation. The frontend still has an unresolved logical ticket and no verified failed position or epoch drain. Connection shutdown does not promise delivery of pending records.
+- **Verified failed rest.** Resume through the selected endpoint with ordered reads suspended. Check the matching AtRest transaction, all 1,100 activations and completions, the failed position, original cause and PlanningFailed fence.
+- **Loss between capture and forwarding.** Retain the captured PlanningFailed fence in the peer. Drain through verified failed rest, independent return acquisition and acknowledged handoff to legacy ownership. The controller still owns the operation. Kill the peer before it forwards the fence. Require BackendUnavailable, controller error, no delivered seal, no successful drain and no verified shutdown.
+
+Both Stop cases require Latched followed by Interrupted, partial command progress and a Stopped fence without a failed-rest request. Interrupted depends on the latch and precedes retirement. At verified failed rest, retirement depends on the latch and AtRest depends on retirement. Both fences cover three dispositions and two failure replies. The tests check the exact storage generation independently before the frontend resumes service. The proxy acquires the return and seal while a logical ticket remains outstanding. Final release requires ordered delivery and the matching terminal observation.
+
+### Remaining Stage 6.8 boundary
+
+No further ordinary Linux subdivision is needed for these interruption points. The pre-acknowledgement delay occurs after core latch and before forwarding. The manually stepped portable tests continue to cover teardown before servo consumption. The validated-parent cleanup rule and the disposable frontend regression from 6.8c.2 remain unchanged. Configured RT-host acceptance of shared execution, locked memory, scheduling and deadline faults remains separate. Keep physical selection disabled.
+
+### Linux Release verification
+
+The focused `ngc_ipc_window_tests` run passed in 45.84 s. Two consecutive Clang/Ninja Release runs with simulated UDP loopback access each passed 18 of 21 permitted tests.
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.26 s | 50.28 s |
+| `ngc_ipc_window_tests` | 45.85 s | 45.84 s |
+| `ngc_ipc_tests` | 42.71 s | 42.70 s |
+| Complete permitted suite | 146.60 s | 146.58 s |
+
+After removing elapsed times, `/tmp/ngc68c3-release1.log` and `/tmp/ngc68c3-release2.log` each matched the corresponding 6.8c.2 log in full. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No configured RT-host test, physical Mesa execution, hardware command or commissioning was performed.

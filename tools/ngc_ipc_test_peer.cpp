@@ -32,6 +32,22 @@
 #include "machine/HostedExecutorRuntime.h"
 
 namespace {
+    // Only the NRT peer loop touches these after startup. Notify once on
+    // capture, then keep servicing every channel except the selected output.
+    enum class Delay { None, LatchUntilStop, FailedFence };
+    Delay delay = Delay::None;
+    int capturePipe = -1;
+
+    void notifyCapture(char kind) noexcept {
+        if (capturePipe >= 0) {
+            if (write(capturePipe, &kind, 1) != 1) {
+                std::terminate();
+            }
+            close(capturePipe);
+            capturePipe = -1;
+        }
+    }
+
     constexpr double TEMPORARY_TRIGGER_DISTANCE = 0.5;
     constexpr std::size_t SIMULATED_UDP_PAYLOAD_SIZE = 256;
 
@@ -46,6 +62,7 @@ namespace {
         std::optional<std::filesystem::path> backendConfiguration;
         bool nonRealtime = false;
         std::optional<int> observerPipe;
+        Delay delay = Delay::None;
         bool failSafeOutputs = false;
         std::optional<SimulatedUdpConfiguration> simulatedUdp;
     };
@@ -72,6 +89,10 @@ namespace {
                 options.backendConfiguration = value();
             } else if (option == "--window-observer-pipe") {
                 options.observerPipe = std::stoi(std::string(value()));
+            } else if (option == "--delay-latch-until-stop") {
+                options.delay = Delay::LatchUntilStop;
+            } else if (option == "--delay-failed-fence") {
+                options.delay = Delay::FailedFence;
             } else if (option == "--no-consume") {
                 options.ipc.consume = false;
             } else if (option == "--non-realtime") {
@@ -650,7 +671,14 @@ namespace {
                     || write(*options.observerPipe, name.data(), name.size()) != static_cast<ssize_t>(name.size())) {
                 throw std::runtime_error("cannot notify shared window test observer");
             }
-            close(*options.observerPipe);
+            if (options.delay == Delay::None) {
+                close(*options.observerPipe);
+            } else {
+                delay = options.delay;
+                capturePipe = *options.observerPipe;
+            }
+        } else if (options.delay != Delay::None) {
+            throw std::runtime_error("window delay requires an observer");
         }
 
         // Hosted shutdown calls establishSafeOutputs after joining the servo.
@@ -679,6 +707,29 @@ namespace {
         }
 
         return result;
+    }
+}
+
+namespace ngc::window_transport {
+    bool deferTestLatch(const WindowFailureReply &reply) noexcept {
+        if (delay == Delay::LatchUntilStop && reply.status == WindowFailureStatus::Latched) {
+            notifyCapture('L');
+            return true;
+        }
+
+        return false;
+    }
+
+    bool deferTestFence(const ExecutionEpochFence &fence) noexcept {
+        if (delay == Delay::LatchUntilStop && fence.result == EpochResult::Stopped) {
+            delay = Delay::None;
+        }
+        if (delay == Delay::FailedFence && fence.result == EpochResult::PlanningFailed) {
+            notifyCapture('F');
+            return true;
+        }
+
+        return false;
     }
 }
 

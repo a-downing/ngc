@@ -250,7 +250,9 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         NAME ngc_physical_backend_tests
         COMMAND ngc_physical_backend_tests)
 
-    add_executable(ngc_ipc_test_peer tools/ngc_ipc_test_peer.cpp)
+    # Only the hardware-free executable links the instrumented NRT bridge.
+    add_executable(ngc_ipc_test_peer tools/ngc_ipc_test_peer.cpp src/WindowPeerBridge.cpp)
+    target_compile_definitions(ngc_ipc_test_peer PRIVATE NGC_IPC_TEST_PEER)
     target_include_directories(ngc_ipc_test_peer PRIVATE src)
     target_link_libraries(
         ngc_ipc_test_peer PRIVATE ngc_core ngc_configuration)

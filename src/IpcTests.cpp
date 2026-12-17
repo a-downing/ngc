@@ -1504,7 +1504,7 @@ sub _tool_change[#tool_number] {
         }
     }
 
-    // Inspect only atomic progress counters. The runtime remains the sole
+    // Inspect atomic counters and stable published records. The runtime remains the sole
     // consumer of every ring, return cell and snapshot mailbox.
     class WindowObserver {
         int m_pipe[2]{};
@@ -1519,6 +1519,10 @@ sub _tool_change[#tool_number] {
         ~WindowObserver() {
             close(m_pipe[0]);
             close(m_pipe[1]);
+        }
+
+        bool capture(char &kind) const {
+            return read(m_pipe[0], &kind, 1) == 1;
         }
 
         const std::string &name() const { return m_memory.name(); }
@@ -1560,7 +1564,11 @@ sub _tool_change[#tool_number] {
         }
     }
 
-    enum class WindowCase { FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, Loss, StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal };
+    enum class WindowCase {
+        BeforeLatch, AfterLatch, ProtectedShutdown, FailedRest, CapturedFenceLoss,
+        FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, Loss,
+        StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal
+    };
 
     void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario, int supervisor = -1) {
         using namespace ngc;
@@ -1569,7 +1577,14 @@ sub _tool_change[#tool_number] {
         std::optional<WindowObserver> observer;
         const bool partial = scenario == WindowCase::FrontendLoss || scenario == WindowCase::PrivateStop;
         const bool submitted = scenario == WindowCase::SubmittedStop;
-        if (partial || submitted || scenario == WindowCase::StopAckFirst || scenario == WindowCase::DrainFirst
+        const bool protection = scenario == WindowCase::BeforeLatch || scenario == WindowCase::AfterLatch
+            || scenario == WindowCase::ProtectedShutdown || scenario == WindowCase::FailedRest || scenario == WindowCase::CapturedFenceLoss;
+        if (scenario == WindowCase::BeforeLatch) {
+            options.peerArguments.push_back("--delay-latch-until-stop");
+        } else if (scenario == WindowCase::CapturedFenceLoss) {
+            options.peerArguments.push_back("--delay-failed-fence");
+        }
+        if (protection || partial || submitted || scenario == WindowCase::StopAckFirst || scenario == WindowCase::DrainFirst
                 || scenario == WindowCase::LossBeforeStop || scenario == WindowCase::BlockedLoss || scenario == WindowCase::LossAfterSeal) {
             observer.emplace(options);
         }
@@ -1707,6 +1722,174 @@ sub _tool_change[#tool_number] {
             require(lifecycle.disableAndStop().has_value(), "shutdown after private Stop");
         };
 
+        const auto losePeer = [&] {
+            const auto pid = static_cast<pid_t>(regionView->peerProcessId);
+            siginfo_t info{};
+            require(pid > 1 && waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && !info.si_pid,
+                "expected live test child");
+            require(kill(pid, SIGKILL) == 0, "terminate blocked test peer");
+            waitForWindow([&] { return !runtime.connected(); }, "blocked peer exit");
+            serviceOrdered();
+            require(scenario == WindowCase::CapturedFenceLoss ? completed == lines : completed < lines, "unexpected progress on peer loss");
+            require(lost && controller.state() == ProgramExecutionState::Error && !driver.epochFence() && !driver.epochDrained()
+                && !backend.planningWindows()->deliveryDrained() && !runtime.stop(),
+                "lost peer cannot settle blocked delivery");
+        };
+
+        const auto interruptProtection = [&] {
+            const auto &wire = regionView->windows;
+            const bool early = scenario == WindowCase::BeforeLatch;
+            const bool stop = early || scenario == WindowCase::AfterLatch;
+            const bool blocked = scenario == WindowCase::CapturedFenceLoss;
+            const auto awaitCapture = [&](char expected) {
+                char kind{};
+                waitForWindow([&] { return observer->capture(kind); }, "peer capture notification");
+                require(kind == expected, "wrong peer capture point");
+            };
+
+            // Accumulate more effects than the wire can hold. Freeze a live
+            // cursor so neither an unread latch nor a slow reader can lose it.
+            waitForWindow([&] {
+                backend.tryTakeSnapshot(snapshot);
+
+                return snapshot.commanded.position.x >= 0.06 && snapshot.activeChunk && snapshot.commanded.velocity.x > 0;
+            }, "moving terminal route");
+            require(commands.tryPush(FeedHold{}), "hold entered route");
+            waitForWindow([&] {
+                backend.tryTakeSnapshot(snapshot);
+                controller.service(snapshot, false);
+
+                return controller.state() == ProgramExecutionState::Paused;
+            }, "suspend selected route");
+            const auto held = snapshot.commanded.position.x;
+            waitForWindow([&] {
+                return (observed(wire.routes.head) + 1) % wire.routes.values.size() == observed(wire.routes.tail);
+            }, "route pressure before failure");
+            const auto active = lastPublished(wire.dispositions).value;
+            const auto &cell = wire.returns.cells.at(active.handle.slot);
+            require(snapshot.activeChunk && held < lines * distance && active.status == PlanningWindowPool::Status::Activated
+                && stats.liveTickets == 1 && !observed(cell.released) && !observed(wire.fences.head), "held route still owns storage");
+            send(PreparedFailure{.error = "Machine preparation failed"});
+            cancelled.store(true);
+            serviceOrdered();
+            require(observed(wire.failures.head) == 1 && !stats.latchedFailures, "independent failure submission");
+            const auto request = lastPublished(wire.failures);
+            require(request.request && request.target.epoch == 1 && request.target.scope == WindowFailureScope::Epoch, "stream failure identity");
+
+            if (early) {
+                awaitCapture('L');
+                require(!observed(wire.failureReplies.head) && !driver.protectedFailure(), "latch must still be private");
+                requestStop();
+                acknowledgeStop();
+            }
+            waitForWindow([&] { return observed(wire.failureReplies.head) != 0; }, "wire latch");
+            // Two replies fit without wrap and no frontend read has run.
+            window_transport::Ordered<WindowFailureReply> latch;
+            std::memcpy(&latch, wire.failureReplies.values[0].data(), sizeof(latch));
+            require(latch.value.status == WindowFailureStatus::Latched && latch.value.request == request.request
+                && latch.value.epoch == 1 && latch.value.window == active.id.window && latch.value.commanded.position.x == held
+                && latch.through.routes > 64 && latch.through.dispositions == 2 && !latch.through.failures, "latch dependencies");
+            if (!early) {
+                serviceOrdered();
+                require(!stats.latchedFailures && !driver.protectedFailure(), "latch overtook earlier route effects");
+                waitForWindow([&] {
+                    serviceOrdered();
+
+                    return stats.latchedFailures == 1;
+                }, "ordered failure acknowledgement");
+                require(driver.protectedFailure() == "Machine preparation failed" && stats.liveTickets == 1
+                    && !observed(cell.released) && !observed(wire.fences.head) && !stats.failedRests, "latch cannot finish a held route");
+                require(commands.tryPush(Resume{}), "resume protected route");
+                waitForWindow([&] {
+                    backend.tryTakeSnapshot(snapshot);
+                    controller.service(snapshot, false);
+
+                    return snapshot.demandedMode == ExecutorDemandMode::Run && snapshot.demandAccepted
+                        && snapshot.acknowledgedDemandGeneration == demand.lastGeneration() && snapshot.activeChunk
+                        && snapshot.commanded.position.x > held + 0.05 && snapshot.commanded.velocity.x > 0;
+                }, "protected motion after Resume");
+                if (scenario == WindowCase::ProtectedShutdown) {
+                    const auto result = runtime.stop();
+                    require(result && result->state == BackendState::Disabled && !result->faultCode
+                        && result->commanded.position.x >= snapshot.commanded.position.x && result->commanded.position.x < lines * distance
+                        && !result->commanded.velocity.length() && !result->commanded.acceleration.length()
+                        && static_cast<IpcConnectionState>(observed(regionView->connectionState)) == IpcConnectionState::PeerStopped, "checked shutdown during protection");
+                    require(observed(cell.released) == active.handle.generation && !observed(cell.acquired)
+                        && stats.liveTickets == 1 && !driver.epochFence() && !driver.epochDrained() && !driver.failedPosition()
+                        && !stats.failedRests && completed < lines, "shutdown cannot settle protected execution");
+                    return;
+                }
+                if (stop) {
+                    requestStop();
+                    acknowledgeStop();
+                }
+            }
+
+            if (blocked) {
+                awaitCapture('F');
+            }
+            waitForWindow([&] {
+                return observed(wire.failureReplies.head) == 2 && observed(wire.dispositions.head) == 3
+                    && observed(cell.released) == active.handle.generation && (blocked || observed(wire.fences.head));
+            }, "terminal failure reply, retirement and return");
+            const auto terminal = lastPublished(wire.failureReplies);
+            const auto retired = lastPublished(wire.dispositions);
+            require(terminal.value.status == (stop ? WindowFailureStatus::Interrupted : WindowFailureStatus::AtRest)
+                && terminal.value.request == request.request && terminal.value.epoch == 1 && terminal.value.window == active.id.window
+                && terminal.through.covers(latch.through) && terminal.through.failures == 1 && terminal.through.dispositions == (stop ? 2 : 3),
+                "terminal failure dependencies");
+            require(retired.value.handle == active.handle && retired.value.id == active.id && retired.value.status == PlanningWindowPool::Status::Retired
+                && retired.through.dispositions == 2 && retired.through.failures == (stop ? 2 : 1)
+                && retired.through.routes == terminal.through.routes && retired.through.covers(latch.through) && !observed(cell.acquired) && stats.liveTickets == 1
+                && !driver.epochDrained() && controller.active(), "storage return cannot settle disposition");
+            if (blocked) {
+                // Drain even the verified rest and handoff. Only the captured
+                // seal is missing when the child disappears.
+                waitForWindow([&] {
+                    serviceOrdered();
+
+                    return driver.failedPosition().has_value();
+                }, "failed rest while forwarding is blocked");
+                require(!observed(wire.fences.head) && !backend.planningWindows()->sealed() && !driver.epochFence()
+                    && !driver.epochDrained() && controller.active() && !controller.stoppedPosition() && !stats.liveTickets
+                    && stats.failedRests == 1 && driver.failedRequest() == request.request && completed == lines
+                    && observed(cell.acquired) == active.handle.generation, "failed rest cannot replace captured fence");
+                losePeer();
+                return;
+            }
+            const auto fence = lastPublished(wire.fences);
+            require(fence.value.session == active.handle.session && fence.value.epoch == 1 && fence.value.generation == demand.lastGeneration()
+                && fence.value.result == (stop ? EpochResult::Stopped : EpochResult::PlanningFailed)
+                && fence.value.failureRequest == (stop ? 0 : request.request) && fence.through.covers(terminal.through)
+                && fence.through.covers(retired.through) && fence.through.failures == 2 && fence.through.dispositions == 3,
+                "epoch fence must cover both replies and retirement");
+            serviceOrdered();
+            require(observed(cell.acquired) == active.handle.generation && backend.planningWindows()->sealed() && !driver.epochFence()
+                && stats.liveTickets == 1 && !stats.failedRests && !stats.interruptedFailures, "return and seal must precede failure delivery");
+            waitForWindow([&] {
+                serviceOrdered();
+                if (driver.epochFence()) {
+                    require(!stats.liveTickets && stats.interruptedFailures + stats.failedRests == 1, "fence overtook failure settlement");
+                }
+
+                return driver.epochDrained();
+            }, "protected operation drain");
+            require(stats.latchedFailures == 1 && !stats.staleFailures && !stats.liveTickets && stats.fence == fence.value.result
+                && controller.stoppedPosition() && !controller.active() && backend.planningWindows()->ownership() == WindowOwnership::Legacy,
+                "protected operation ownership release");
+            if (stop) {
+                require(stats.interruptedFailures == 1 && !stats.failedRests && !driver.failedPosition() && completed < lines
+                    && controller.state() == ProgramExecutionState::StopComplete && controller.stoppedPosition()->x < lines * distance
+                    && (early ? controller.stoppedPosition()->x == held : controller.stoppedPosition()->x > held), "Stop overrides protected completion");
+            } else {
+                require(!stats.interruptedFailures && stats.failedRests == 1 && driver.failedRequest() == request.request
+                    && controller.error() == "Machine preparation failed" && completed == lines && activated == lines
+                    && controller.stoppedPosition()->x == terminal.value.commanded.position.x
+                    && std::abs(controller.stoppedPosition()->x - lines * distance) < 1e-8, "verified failed rest");
+            }
+            require(lifecycle.disableAndStop().has_value(), "shutdown after failure drain");
+        };
+
         const auto interruptBlockedDelivery = [&] {
             const auto &region = *regionView;
             const auto &wire = region.windows;
@@ -1726,18 +1909,6 @@ sub _tool_change[#tool_number] {
             require(!observed(returned->acquired) && stats.liveTickets && !driver.epochFence(), "premature ticket settlement");
 
             require(observed(wire.fences.head) == observed(wire.fences.tail), "unexpected fence before Stop");
-            const auto losePeer = [&] {
-                const auto pid = static_cast<pid_t>(region.peerProcessId);
-                siginfo_t info{};
-                require(pid > 1 && waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && !info.si_pid,
-                    "expected live test child");
-                require(kill(pid, SIGKILL) == 0, "terminate blocked test peer");
-                waitForWindow([&] { return !runtime.connected(); }, "blocked peer exit");
-                serviceOrdered();
-                require(lost && controller.state() == ProgramExecutionState::Error && !driver.epochFence() && !driver.epochDrained()
-                    && !backend.planningWindows()->deliveryDrained() && completed < lines && !runtime.stop(),
-                    "lost peer cannot settle blocked delivery");
-            };
             if (scenario == WindowCase::LossBeforeStop) {
                 losePeer();
                 return;
@@ -1822,6 +1993,10 @@ sub _tool_change[#tool_number] {
                 require(commands.tryPush(Stop{}), "Stop pending publication");
                 interrupted = true;
             } else if (!interrupted && stats.enteredChunks) {
+                if (protection) {
+                    interruptProtection();
+                    return;
+                }
                 if (pressure || scenario == WindowCase::Recovery) {
                     // Stop consuming every ordered channel. Only the ordinary
                     // snapshot mailbox remains active while the peer runs.
@@ -1991,7 +2166,8 @@ int main(const int argc, char **argv) {
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesLegacy(argv[1]);
             testWindowSession(argv[1]);
-            for (const auto scenario : {WindowCase::PrivateStop, WindowCase::SubmittedStop, WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,
+            for (const auto scenario : {WindowCase::BeforeLatch, WindowCase::AfterLatch, WindowCase::ProtectedShutdown, WindowCase::FailedRest, WindowCase::CapturedFenceLoss,
+                    WindowCase::PrivateStop, WindowCase::SubmittedStop, WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,
                     WindowCase::StopAckFirst, WindowCase::DrainFirst, WindowCase::LossBeforeStop, WindowCase::BlockedLoss, WindowCase::LossAfterSeal}) {
                 testWindowDriver(argv[1], scenario);
             }
