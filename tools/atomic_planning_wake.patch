@@ -1,0 +1,331 @@
+--- a/src/include/machine/WindowPlanningCoordinator.h
++++ b/src/include/machine/WindowPlanningCoordinator.h
+@@ -1,16 +1,42 @@
+ #pragma once
+
++#include <condition_variable>
+ #include <functional>
++#include <mutex>
+
+ #include "machine/PlanningWindowBackend.h"
+ #include "machine/TrajectoryPlanner.h"
+
+ namespace ngc {
++    // Single program waiter. A signal can precede wait entry and signals
++    // coalesce. No session lock or job access from the notifying worker.
++    class ProgramWake {
++        std::mutex m_mutex;
++        std::condition_variable m_cv;
++        bool m_pending = false;
++
++    public:
++        void signal() {
++            {
++                std::scoped_lock lock(m_mutex);
++                m_pending = true;
++            }
++            m_cv.notify_one();
++        }
++
++        void wait(std::chrono::duration<double> timeout) {
++            std::unique_lock lock(m_mutex);
++            m_cv.wait_for(lock, timeout, [&] { return m_pending; });
++            m_pending = false;
++        }
++    };
++
+     struct WindowWorkerOptions {
+         bool enabled = false;
+         // Test synchronization only. Runs on the worker, outside all session locks.
+         std::function<void(WindowFailureScope, bool completed, const std::atomic<bool> &cancelled)> checkpoint{};
+         std::function<void()> timingCheckpoint{};
++        ProgramWake *wake = nullptr;
+     };
+
+     // NRT owner for one continuous chain. The driver retains stream sequencing,
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -124,6 +124,9 @@
+                 work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+                 latency::mark("quiet", work.target.epoch, serial, cancel.load(), work.planner.m_nextWindow);
+                 done.store(true, std::memory_order_release);
++                if (options.wake) {
++                    options.wake->signal();
++                }
+             }
+         }) { }
+
+--- a/src/include/machine/MachineSessionManager.h
++++ b/src/include/machine/MachineSessionManager.h
+@@ -309,6 +309,27 @@
+
+     mutable std::mutex m_mutex;
+     std::condition_variable m_cv;
++    // Outlives the session, including any worker join during destruction.
++    std::optional<ProgramWake> m_programWake;
++
++    void notifyHost() {
++        m_cv.notify_all();
++        if (m_programWake) {
++            m_programWake->signal();
++        }
++    }
++
++    template<class Predicate>
++    void waitProgram(std::unique_lock<std::mutex> &lock, std::chrono::duration<double> timeout, Predicate ready) {
++        if (!m_programWake) {
++            m_cv.wait_for(lock, timeout, ready);
++        } else if (!ready()) {
++            lock.unlock();
++            m_programWake->wait(timeout);
++            lock.lock();
++        }
++    }
++
+     std::thread m_thread;
+     mutable std::mutex m_timedSnapshotMutex;
+     std::condition_variable m_timedSnapshotCv;
+@@ -412,7 +433,11 @@
+         copyRuntimeTimingSnapshot();
+         m_machineSession.presentationTracker().reset(sessionPresentation());
+         if (peer || (target == MachineControlTarget::Simulation && windows == SimulationWindowMode::Shared)) {
+-            m_machineSession.driver().configureWindowWorker(peer ? peer->worker : std::move(worker));
++            auto options = peer ? peer->worker : std::move(worker);
++            if (options.enabled) {
++                options.wake = &m_programWake.emplace();
++            }
++            m_machineSession.driver().configureWindowWorker(std::move(options));
+         }
+         m_machineSession.configureJogging(configuration.axes, configuration.joints);
+         m_machineSession.configureHoming(
+@@ -472,7 +497,7 @@
+         m_powerResultReady = false;
+         m_pendingPowerOperation = PowerOperation::On;
+         m_snapshot.powerState = ngc::MachinePowerState::Starting;
+-        m_cv.notify_all();
++        notifyHost();
+         m_cv.wait(lock, [&] {
+             return m_powerResultReady || m_join;
+         });
+@@ -484,7 +509,7 @@
+         const auto result = m_powerResult;
+         m_powerRequestActive = false;
+         m_powerResultReady = false;
+-        m_cv.notify_all();
++        notifyHost();
+
+         return result;
+     }
+@@ -512,7 +537,7 @@
+         m_powerResultReady = false;
+         m_pendingPowerOperation = PowerOperation::Off;
+         m_snapshot.powerState = ngc::MachinePowerState::Stopping;
+-        m_cv.notify_all();
++        notifyHost();
+         m_cv.wait(lock, [&] {
+             return m_powerResultReady || m_join;
+         });
+@@ -524,7 +549,7 @@
+         const auto result = m_powerResult;
+         m_powerRequestActive = false;
+         m_powerResultReady = false;
+-        m_cv.notify_all();
++        notifyHost();
+
+         return result;
+     }
+@@ -547,7 +572,7 @@
+             : "GUI emergency stop is latched";
+         m_snapshot.emergencyStopActiveSources |= emergencyStopSourceMask(source);
+         m_snapshot.emergencyStopLatchedSources |= emergencyStopSourceMask(source);
+-        m_cv.notify_all();
++        notifyHost();
+
+         return true;
+     }
+@@ -556,7 +581,7 @@
+         std::scoped_lock lock(m_mutex);
+         m_runtime.releaseEmergencyStop(source);
+         m_snapshot.emergencyStopActiveSources &= ~emergencyStopSourceMask(source);
+-        m_cv.notify_all();
++        notifyHost();
+     }
+
+     std::expected<void, std::string> resetEmergencyStop() {
+@@ -659,7 +684,7 @@
+         m_snapshot.activity = ngc::SimulationActivity::Program;
+         m_snapshot.programOperation = ngc::ProgramOperationPresentation::Running;
+         m_snapshot.operatorAlert.reset();
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -690,7 +715,7 @@
+         m_snapshot.status = ngc::SimulationStatus::Running;
+         m_snapshot.activity = ngc::SimulationActivity::Homing;
+         m_snapshot.error.clear();
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -734,7 +759,7 @@
+         m_snapshot.activity = ngc::SimulationActivity::Jogging;
+         m_snapshot.jogging = true;
+         m_snapshot.lastJogStopReason.reset();
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -751,7 +776,7 @@
+             return renewal && renewal->jog == jog;
+         })) return true;
+         if (!m_machineSession.coordinator().commands().tryPush(ngc::RenewJog { request, jog })) return false;
+-        m_cv.notify_all();
++        notifyHost();
+         return true;
+     }
+
+@@ -770,7 +795,7 @@
+             return false;
+         });
+         if (!m_machineSession.coordinator().commands().tryPush(ngc::SetJogVelocity { request })) return false;
+-        m_cv.notify_all();
++        notifyHost();
+         return true;
+     }
+
+@@ -824,7 +849,7 @@
+             return stop && stop->jog == jog;
+         })) return true;
+         if (!m_machineSession.coordinator().commands().tryPush(ngc::StopJog { request, jog })) return false;
+-        m_cv.notify_all();
++        notifyHost();
+         return true;
+     }
+
+@@ -857,7 +882,7 @@
+         }
+         m_snapshot.status = ngc::SimulationStatus::Holding;
+         m_snapshot.programOperation = ngc::ProgramOperationPresentation::FeedHoldPending;
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -886,7 +911,7 @@
+             m_snapshot.status = ngc::SimulationStatus::Running;
+             m_snapshot.programOperation = ngc::ProgramOperationPresentation::Running;
+             m_snapshot.operatorAlert.reset();
+-            m_cv.notify_all();
++            notifyHost();
+
+             return {};
+         }
+@@ -895,7 +920,7 @@
+         }
+         m_snapshot.status = ngc::SimulationStatus::Running;
+         m_snapshot.programOperation = ngc::ProgramOperationPresentation::Resuming;
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -921,7 +946,7 @@
+         if (m_snapshot.activity == ngc::SimulationActivity::Program) {
+             m_snapshot.programOperation = ngc::ProgramOperationPresentation::Stopping;
+         }
+-        m_cv.notify_all();
++        notifyHost();
+
+         return {};
+     }
+@@ -1278,7 +1303,7 @@
+                 m_machineSession.coordinator().commands().clear();
+                 (void)m_machineSession.coordinator().commands().tryPush(ngc::Stop {});
+             }
+-            m_cv.notify_all();
++            notifyHost();
+         }
+         m_thread.join();
+         {
+@@ -1296,7 +1321,7 @@
+             }
+             m_snapshot.powerState = m_machineSession.coordinator().powerState();
+             m_snapshot.machineActivity = m_machineSession.coordinator().activity();
+-            m_cv.notify_all();
++            notifyHost();
+         }
+     }
+
+@@ -1759,7 +1784,7 @@
+                             : "Session failed to power off";
+                     }
+                 }
+-                m_cv.notify_all();
++                notifyHost();
+                 continue;
+             }
+             auto dispatched = m_machineSession.dispatchNextOperation();
+@@ -2042,7 +2067,8 @@
+                     copyTimingSnapshot();
+                     m_runtime.releaseRefillOpportunity();
+                     // External faults and peer loss have no local condition-variable notification.
+-                    m_cv.wait_for(lock, std::chrono::milliseconds(16), [&] {
++                    nrtRefillGuard.release();
++                    waitProgram(lock, std::chrono::milliseconds(16), [&] {
+                         return m_join || m_machineSession.coordinator().powerState() != MachinePowerState::On
+                             || !m_machineSession.coordinator().commands().empty();
+                     });
+@@ -2140,7 +2166,7 @@
+                     continue;
+                 }
+                 nrtRefillGuard.release();
+-                m_cv.wait_for(lock,
++                waitProgram(lock,
+                                std::chrono::duration<double>(m_runtime.servoPeriod()),
+                                [&] {
+                                    return m_join
+--- a/src/IpcTests.cpp
++++ b/src/IpcTests.cpp
+@@ -873,7 +873,7 @@
+     void testSharedManagerLoss(const std::filesystem::path &peer, const bool pause) {
+         using namespace ngc;
+         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
+-        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
++        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms, .worker = {.enabled = true}}, machine);
+         const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
+         require(manager.powerOn(authority) && manager.start(authority, {{"G90 G64 P0.001\nG1 X5 F60\n", "loss.ngc"}}, {}),
+             "start Machine before peer loss");
+@@ -2487,6 +2487,29 @@
+
+             return 0;
+         }
++        if (argc == 3 && std::string_view(argv[2]) == "--worker-wake") {
++            using namespace std::chrono_literals;
++            ngc::ProgramWake wake;
++            wake.signal();
++            wake.signal();
++            const auto before = std::chrono::steady_clock::now();
++            wake.wait(3s);
++            require(std::chrono::steady_clock::now() - before < 2s, "retain signal before wait");
++            const auto after = std::chrono::steady_clock::now();
++            wake.wait(10ms);
++            require(std::chrono::steady_clock::now() - after >= 10ms, "consume coalesced signals once");
++            std::jthread notifier([&] {
++                std::this_thread::sleep_for(10ms);
++                wake.signal();
++            });
++            wake.wait(3s);
++            require(std::chrono::steady_clock::now() - after < 2s, "wake waiting thread");
++            testSharedManagerLoss(argv[1], true);
++            testWorkerPeerLoss(argv[1]);
++            std::cout << "Worker wake and peer loss passed\n";
++
++            return 0;
++        }
+         if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
+             testSharedManagerLoss(argv[1], false);
+             testSharedManagerLoss(argv[1], true);

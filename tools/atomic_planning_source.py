@@ -12,6 +12,7 @@ mode.add_argument("--phase7", action="store_true", help="build the paired Linux 
 mode.add_argument("--trace", action="store_true", help="Phase 7 with branch and sample growth probes")
 mode.add_argument("--history", action="store_true", help="Phase 7 trace with prepared history accounting")
 mode.add_argument("--payload", action="store_true", help="Phase 7 trace with executable payload probes")
+parser.add_argument("--private-tempo", action="store_true", help="copy the PathTempo checkout for isolated instrumentation")
 parser.add_argument("--directory", help="fresh directory name under build")
 args = parser.parse_args()
 trace = args.trace or args.history or args.payload
@@ -40,6 +41,9 @@ if args.latency:
 cmake = Path("CMakeLists.txt").read_text()
 cmake = cmake.replace("set(IMGUI_DIR imgui)", f'set(IMGUI_DIR "{root.as_posix()}/imgui")')
 for name in ("glfw", "tomlplusplus", "path_tempo"):
+    if name == "path_tempo" and args.private_tempo:
+        shutil.copytree(name, dest / name, ignore=shutil.ignore_patterns(".git", "build"))
+        continue
     cmake = cmake.replace(f"add_subdirectory({name}", f'add_subdirectory("{root.as_posix()}/{name}" {name}')
 (dest / "CMakeLists.txt").write_text(cmake)
 patches = ["phase7"] if phase7 else ["trace"]

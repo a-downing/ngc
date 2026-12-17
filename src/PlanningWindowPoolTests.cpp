@@ -177,10 +177,22 @@ namespace {
         }
     };
 
-    void workerControl(WindowFailureScope target, bool hold) {
+    void workerControl(WindowFailureScope target, bool hold, bool duringTiming = false) {
         WorkerGate gate;
         DriverFixture f;
-        f.driver.configureWindowWorker(gate.block(target, hold));
+        auto options = gate.block(target, hold);
+        if (duringTiming) {
+            options.checkpoint = {};
+            options.timingCheckpoint = [&, checks = 0]() mutable {
+                if (++checks == 3) {
+                    gate.reached.release();
+                    if (!gate.release.try_acquire_for(std::chrono::seconds(5))) {
+                        gate.escaped = true;
+                    }
+                }
+            };
+        }
+        f.driver.configureWindowWorker(std::move(options));
         f.start();
         SessionCommandQueue commands;
         ProgramExecutionController controller(f.demand, f.driver, commands);
@@ -1252,6 +1264,87 @@ namespace {
         check(geometry && geometry->pieces.size() == 2 * count - 1, "gentle curve preparation");
 
         return std::move(*geometry);
+    }
+
+    void gentleWorker() {
+        const auto geometry = gentleGeometry(2100);
+        const auto solve = [&](bool worker, bool cancel) -> Coordinator::Plan {
+            WorkerGate gate;
+            unsigned checks = 0;
+            WindowWorkerOptions options{.enabled = worker};
+            if (cancel) {
+                options.timingCheckpoint = [&] {
+                    if (++checks == 256) {
+                        gate.reached.release();
+                        if (!gate.release.try_acquire_for(std::chrono::seconds(5))) {
+                            gate.escaped = true;
+                        }
+                    }
+                };
+            }
+
+            TrajectoryLimits limits;
+            limits.pathJerk = 500;
+            limits.lookaheadDuration = 5;
+            TrajectoryPlanner planner(limits);
+            planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+            Coordinator owner(planner, {}, std::move(options));
+            check(owner.append({.epoch = 1, .sequence = 1, .chain = 1, .commands = geometry.commands,
+                .pieces = geometry.pieces}).value() && owner.end({1, 2, 1}).has_value(), "retain worker gentle chain");
+            check(owner.solve() == Outcome::Pending, "submit dense solve");
+            if (cancel) {
+                check(gate.reached.try_acquire_for(std::chrono::seconds(4)), "reach dense timing checkpoint");
+                owner.cancelSolve();
+                check(!owner.ready() && owner.finish() == Outcome::Pending && !owner.candidate(), "pin cancelling dense job");
+                gate.release.release();
+            }
+
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!owner.ready()) {
+                check(std::chrono::steady_clock::now() < deadline, "dense worker timeout");
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+            if (cancel) {
+                owner.close();
+                check(!gate.escaped && checks == 256 && !owner.candidate() && !planner.diagnostics().windows.liveTickets,
+                    "cancel at first check without publishing or advancing to the next batch");
+                return {};
+            }
+            check(owner.finish() == Outcome::Candidate && owner.candidate(), "dense worker verified result");
+
+            return owner.candidate();
+        };
+
+        solve(true, true);
+        const auto reference = solve(false, false);
+        const auto result = solve(true, false);
+        check(!result->window->alternative && result->items.size() == reference->items.size()
+            && result->completesThrough == reference->completesThrough && result->activations.size() == 2100
+            && result->activations.size() == reference->activations.size(), "identical dense route coverage");
+        for (std::size_t i = 0; i < result->activations.size(); ++i) {
+            const auto &a = result->activations[i];
+            const auto &b = reference->activations[i];
+            check(a.input == b.input && a.marker == b.marker && a.chunk == b.chunk && a.span == b.span
+                && a.parameter == b.parameter, "identical dense activation");
+        }
+        const auto compare = [](const auto &left, const auto &right) {
+            check(left.size == right.size, "identical execution span count");
+            for (std::size_t i = 0; i < left.size; ++i) {
+                const auto &a = left[i];
+                const auto &b = right[i];
+                check(a.id == b.id && a.degree == b.degree && a.duration == b.duration && (a.origin - b.origin).length() == 0,
+                    "identical polynomial identity and timing");
+                for (std::size_t j = 0; j < a.coefficients.size(); ++j) {
+                    check((a.coefficients[j] - b.coefficients[j]).length() == 0, "identical polynomial coefficients");
+                }
+            }
+        };
+        for (std::size_t i = 0; i < result->items.size(); ++i) {
+            const auto &a = std::get<PlanChunk>(result->items[i]);
+            const auto &b = std::get<PlanChunk>(reference->items[i]);
+            compare(a.normalMotion, b.normalMotion);
+            compare(a.stopTail, b.stopTail);
+        }
     }
 
     void gentleCapacity(bool over) {
@@ -5335,6 +5428,7 @@ int main(int argc, char **argv) {
             workerControl(target, false);
             workerControl(target, true);
         }
+        workerControl(WindowFailureScope::Initial, false, true);
         workerException();
         workerSelection(false, true);
         workerSelection(false, false);
@@ -5367,6 +5461,7 @@ int main(int argc, char **argv) {
         exhaustedHistory();
         historyBytes();
         denseHistory();
+        gentleWorker();
         gentleCapacity(false);
         gentleCapacity(true);
         markerPressure(true, false);

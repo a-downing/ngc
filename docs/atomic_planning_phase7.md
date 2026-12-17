@@ -1211,3 +1211,356 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 All six focused suites passed in 143.68 s. Both consecutive permitted Release runs passed **19/21** in 164.44 and 164.38 s. Removing only the trailing elapsed seconds from each test and total line gave identical logs to the corresponding /tmp/ngc73-release1.log and /tmp/ngc73-release2.log. Both runs passed ngc_tests and all IPC suites. The existing first failures remain the Mesa following-error fixture and the Huanyang rejected startup Stop fixture. Cases after those failures in their executables remain unverified. The physical Mesa configuration test was excluded. ABI 13, the 7.2 capacities, exact Finish count and outward rounding, failed-start handling, control authority and checked shutdown remain unchanged.
 
 **Phase 7.4 is complete within the Linux prototype scope.** Keep synchronous Shared available for paired comparisons. Continue with the worker opt-in for Simulation and hardware-free testing. Next, isolate the long cancellation interval inside the gentle compilation with stage timing around PathTempo and proof calls. Evaluate bounded cancellation points there and measure whether waking the session on result readiness can reduce accelerated refill cost without adding lock dependencies. Recheck the outside-solve outliers and longer workloads under contention before considering wider use. No physical qualification, Windows result or worst-case response claim follows from these trials.
+
+## Phase 7.5 · Worker cancellation and refill latency
+
+**Keep cooperative cancellation inside PathTempo. Keep polling for now.**
+On the gentle late Stop, cancellation to quiescence fell from 115–119 ms
+to 2.12–2.45 ms in the stage probe. A separate wakeup experiment cut
+typical collection delay by about 0.6 ms but did not consistently improve
+50x playback. These are Linux Release observations on one host.
+
+### Where the worker spent the time
+
+The [stage trials](atomic_planning_stages.csv) use the
+[disposable probe](../tools/atomic_planning_stages.py) in private copies of
+both repositories. The baseline was NGC bdc92a3 and PathTempo 55547dd.
+Each child used Spatial planning and velocity-targeted smoothing. The
+gentle run ends with 2,100 lines and 8,397 timing pieces. The ended target
+requests control when the ended search first becomes observable. Late waits
+at least 30 ms into that search. Spatial and verify target actual work by
+observing a flag around the call. None delays the solver. The observer
+can miss a stage. Hold retains the job, so any subsequent cancellation
+belongs to the cleanup Stop or a route decision.
+
+* Baseline late Stop 0 cancelled job 62 at 8.606 us after API entry.
+  [TrajectoryCompiler](../src/TrajectoryCompiler.cpp) was inside
+  [PathPlanner::solve](../path_tempo/include/path_tempo/detail/PathPlanner.inl).
+  Input reduction had already finished. [solveLocal](../path_tempo/src/Planner.cpp)
+  was building the conservative velocity floor. Baseline transition solves,
+  sampled correction and a second pass followed. Spatial optimization took
+  45.137 ms elapsed and 44.974 ms of worker CPU. Transition validation and
+  repair setup followed. Group refinement took 29.423 ms elapsed and
+  29.329 ms of worker CPU. Time off CPU was small in those intervals.
+  The old first observing check was in reportProgress at materialization
+  entry, 116.428 ms after cancellation. Unwinding through PathTempo,
+  compiler temporaries and the planner to worker quiet took another
+  2.365 ms. The session had already acquired the fence at 6.364 ms
+  after entry. It finished the drain at 127.329 ms.
+* The first modification (poll) cut late Stop notice time to 52–64 us.
+  Directly targeting [spatial optimization](../path_tempo/src/Spatial.h)
+  still left 4.69–5.14 ms before the first check. The final version also
+  checks the initial jerk metrics and weight loops. The two targeted
+  Stops then noticed cancellation after 21–42 us.
+* Uninterrupted final trial 0 spent 44.767 ms in spatial optimization,
+  28.659 ms refining groups and 16.670 ms in the callback, including
+  12.923 ms in the per-piece proof region. These are nested in solve.
+  The packet region took 0.729 ms. After compilation, verification spent
+  78.658 ms checking normal packets and about 0.107 ms on the remaining
+  route checks. A normal packet already has a cancellation point at entry.
+  Interrupting this part can still cost most of a packet.
+
+| Gentle Stop target | Baseline cancellation to quiet, ms | Final cancellation to first observation, us | Final observation to quiet, ms | Final cancellation to quiet, ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ended | 0.029–0.086 | 19.6–183.8 | 0.016–0.019 | 0.035–0.202 |
+| Late | 114.97–118.79 | 5.3–72.8 | 2.117–2.373 | 2.122–2.446 |
+| Spatial | 85.74–89.57 | 21.2–42.2 | 2.875–3.066 | 2.917–3.087 |
+| Verify | unmeasured | 1,302–1,348 | 0.469–0.561 | 1.818–1.864 |
+
+Each range covers two observations of that interval. Final late Stop 0
+published at 8.055 us, cancelled at 8.576 us and noticed at 13.866 us.
+The planner left at 2.127 ms, and quiet followed at 2.131 ms. The executor
+acknowledged stationary rest at 2.480 ms with no braking required. The
+reader observed it at 2.725 ms. The controller matched and the driver
+acquired the fence near 3.183 ms. Worker join ran from 3.190 to 4.388 ms.
+Destroying the worker including the private job finished at 6.215 ms.
+Drain finished at 8.790 ms, Stop became visible at 9.015 ms and manager
+join finished at 12.501 ms. In the uninterrupted trial the session instead
+collected a current result and spent about 1.32 ms in receipt including
+adoption and capacity measurement. Resetting the job itself took 0.481 us.
+No addition of independent maxima gives a latency bound.
+
+### Cancellation contract
+
+The [manager and host](../src/include/machine/MachineSessionManager.h)
+validate authority and enqueue under their existing locks. On the host
+thread [MachineSession](../src/include/machine/MachineSession.h) services
+[controller demand](../src/ProgramExecutionController.cpp) before batch
+eligibility. The [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h)
+and [WindowExecution](../src/WindowExecutionAccounting.cpp) process ordered
+observations before classifying pending work and pumping publication.
+The 64-step budget still yields for controls. The
+[coordinator](../src/WindowPlanningCoordinator.cpp) signals cancellation
+on abandonment, protection, errors or irrevocable Alternative selection.
+Its worker sleeps on a semaphore between jobs. A single job exclusively
+owns the speculative planner, transferred cache and pinned input until
+the completion release/acquire or shutdown join. Peer loss can still
+wait for that join. Closing a chain also preserves the private ID high
+water marks. Hold alone never sets the flag.
+
+[PathPlanningSettings](../path_tempo/include/path_tempo/Planner.h) now
+accepts an optional synchronous checkpoint. NGC installs it only on
+cancellable private compilers, including suffix probes. It calls the
+existing atomic check, without invoking frontend progress callbacks.
+The solver polls at groups of 64 pieces or trial windows in the measured
+loops, including forward and reverse reachability, baseline transitions,
+spatial setup and barrier assembly, proposal validation and overlapping
+group refinement. It checks on repair rounds and before materialization.
+NGC adds checks during timing input conversion, packet construction and
+independent stop-tail verification. No numerical thresholds, search
+ordering or acceptance criteria changed. Rebuild the C++ dependency
+and its users together because the settings layout changed.
+
+A checkpoint exception unwinds local candidates and correction caches.
+Only the private cancellation type takes the cancellation path. Other
+exceptions still trigger epoch protection. An obsolete result cannot
+restore its cache or earn effects. An abandoned job is joined and discarded.
+There is no partial plan transfer, extra publication authority or new path
+to consume restart permission. The exact cursor, observed stationary rest,
+acknowledged Run generation, admission and activation checks remain in force.
+Individual station arrays, transition solves, some seed, sparse repair
+and non-Spatial loops, curve operations, route splits, reference scans,
+a packet proof, allocation and destruction can run between checks.
+Thread scheduling and synchronous session work can still delay service.
+
+The stage CSV follows 7.3 and 7.4 units. The last job is keyed by
+stageEpoch and stageJob. Its stages field stores elapsed us, event and
+cumulative worker CPU us separated by colons. The stage_ columns and
+elapsed values use API entry as zero, or final job posting on uninterrupted
+runs. The jobs field retains the 7.4 origin. noticeUs and unwindUs are
+paired differences. Quiet precedes completion release. Joining and
+disposing start samples were added for the final batch. Blank means
+unobserved or inapplicable. The extra steady clock, thread CPU clock,
+atomic flags and 32,768-record buffer perturb the stage trials. Wall
+minus CPU time includes sampling effects. No scheduling delay is attributed
+to a specific lock from those samples.
+
+### Control and contention
+
+The [control and refill CSV](atomic_planning_refill.csv) has 388 trials,
+including 112 uninterrupted runs, 152 Simulation braking samples, 88
+stationary samples, 32 peer samples and four missed overlaps. All ended
+with zero live tickets. The 292 main trials used two repetitions of each
+case. Base denotes the unmodified 7.4 sources. Poll and wake in this
+batch include the first cancellation change. The 96 additional trials
+numbered 100–123 and final stage runs include the spatial setup checks.
+The main trials use the smaller 7.4 recorder without the stage clocks.
+The first modified stage run overlapped the end of a preliminary pool
+check during startup. All full suite runs were separate from benchmarking.
+
+Each Simulation row below contains 20 natural overlaps, with matched
+Hold and Stop targets on linear moving, gentle ended and late, Adaptive
+initial and Rosette 30k moving above 0.4 in/s at 50x. Values run from API
+entry through demand publication. Executor acknowledgement refers to the
+target generation. All 20 worker publications per row preceded solve exit.
+
+| Mode | Median us | Maximum us | Acknowledged before exit |
+| --- | ---: | ---: | ---: |
+| Legacy | 29,785 | 253,341 | 0 |
+| Synchronous Shared | 31,663 | 256,470 | 0 |
+| Base worker | 6.828 | 541.570 | 12 |
+| Poll worker | 7.364 | 15.881 | 11 |
+| Wake experiment | 7.279 | 15.610 | 11 |
+
+The baseline maximum was a gentle late Stop queued at 1.002 us and
+dispatched at 541.519 us. The two base late Stops took 121.71–121.92 ms
+to quiesce after cancellation, versus 2.00–2.98 ms with poll. The largest
+base tail was 156.98 ms during cleanup after ended Hold. On poll the
+Rosette control ticks sampled 0.423–0.592 in/s before consumption.
+Adaptive initial controls reached publication within 8.146 us on poll.
+The ordinary-scheduler peer used the hardware-free executable. Poll moving
+Hold 0 published at 6.843 us and forwarded at 58.150 us. Peer observation
+first showed acceptance at 1.015 ms and rest at 68.910 ms. Frontend rest
+followed at 69.241 ms and visible pause at 70.230 ms. The actual consumption
+tick lies between forwarding and peer observation. These measurements do
+not establish drive behavior.
+
+The separate moving delay was 120 ms for obsolete and recovery. Synchronous
+Shared missed all four obsolete requests. Workers caught all four per
+variant on the alternative. Poll obsolete Stop 0 reached rest at 39.791 ms
+and visible Stop at 63.920 ms. The cancellation interval included 63.378 ms
+of residual work including sleep. Checks cannot interrupt that injection.
+Recovery controls overlapped planning from S on the alternative at 1x
+and at supply rest at 50x. Poll publication reached 18.145 and 7.494 us
+respectively. The separate supply Hold trials explicitly renewed Run and
+completed with 10 restart activations. These cases stay separate from the
+natural comparisons.
+
+| Outside-solve maximum publication, us | Linear 1x | Linear with reader | Rosette 100k 50x | 100k with reader |
+| --- | ---: | ---: | ---: | ---: |
+| Legacy | 62.118 | 38.584 | 343.243 | 327.142 |
+| Synchronous Shared | 209.378 | 61.176 | 29.356 | 150.947 |
+| Base worker | 106.743 | 18.014 | 8.496 | 125.288 |
+| Poll worker | 284.160 | 135.097 | 13.476 | 111.091 |
+| Wake experiment | 8.887 | 100.041 | 7.905 | 167.077 |
+
+Each cell covers four moving requests. The longer workload used the
+translated 100k prefix through at least 12 Shared commits. Legacy used
+more than 15,000 ticks and is a separate reference. The yielding 100k
+reader made 921,843–939,652 snapshot calls per poll trial. Poll 100k
+busy Hold 0 took 66.526 us to enqueue and 111.011 us to dispatch. Linear
+outside Hold 0 enqueued in 0.411 us but dispatched at 284.050 us. Both
+admission and service deserve attention. The observations include scheduling,
+snapshot copying and competition for locks. They cannot isolate mutex
+wait time. Outside describes the instant of entry only.
+
+### Result-ready experiment and decision
+
+The [disposable patch](../tools/atomic_planning_wake.patch) gives the
+program waiter a separate mutex, condition variable and one pending bit.
+The host constructs this object before starting its thread and keeps it
+alive through session destruction. Worker completion first releases done,
+then sets the bit and signals without touching the job, session, executor
+or host mutex. Host notifications also signal this waiter. A signal before
+wait entry remains pending, repeated signals coalesce and the predicate
+filters spurious wakes. A late signal for an already collected job can
+cause a redundant pass. The waiter releases the host lock before waiting
+and leaves the wake mutex before reacquiring the host lock. No reverse
+lock dependency is needed for join. A signal only schedules service.
+It cannot classify a result or bypass commands, ordered delivery, pause,
+failure, or restart checks.
+
+The ordinary servo-period and paused 16 ms timeouts remain for progress
+without notifications, including peer loss. The experiment releases the
+accelerated refill guard before either wait. Shared still allows ticks
+while solving, waiting for admission, returning storage and draining.
+The disposable peer tests exercised early and coalesced signals, a waiting
+thread, paused peer loss and join with a private solve blocked until
+cancellation. The main matrix includes Hold cleanup, Resume at supply rest
+and normal teardown. The wake patch was excluded from the production build.
+
+At 1x the two uninterrupted linear runs per Shared variant took 1.091–1.092 s
+with 24 commits and no supply rests. At 50x the first two poll samples
+took 353–372 ms and wake took 351–352 ms. To test that apparent difference
+the [follow-up](../tools/atomic_planning_refill.py) rotated the order of
+four children each round. Every follow-up had 12 solves, 11 commits,
+11 supply rests and 10 restart activations. Time covers Run publication
+through visible completion. Collection is quiet to receive.
+
+| 24 trials per variant at 50x | Elapsed range, ms | Median elapsed, ms | Median recorded solves, ms | Median collection, us |
+| --- | ---: | ---: | ---: | ---: |
+| Base worker | 341.08–361.83 | 351.32 | 153 | 549.384 |
+| Final synchronous Shared | 311.18–351.84 | 331.30 | 158 | — |
+| Final poll worker | 340.75–362.08 | 351.13 | 151 | 605.205 |
+| Final wake experiment | 331.40–362.32 | 351.29 | 151 | 6.272 |
+
+Each worker group handed off 288 jobs. Median posting to start stayed
+near 6 us. Wake won 6 of the first 8 elapsed comparisons and 8 of the
+next 16. Median paired savings over all 24 were 0.613 ms. The last 16
+alone gave 0.189 ms. The strong collection gain did not consistently
+translate to throughput or fewer supply interruptions. The 10 ms
+Simulation scheduler normally batches 500 ticks at 50x. Admission,
+observation, demand and refill interact with those boundaries. Neither
+the extra 200 us observer poll nor batching was subtracted. Preserve
+the simpler polling path pending evidence that the extra synchronization
+improves end-to-end service. Next, trace the delay from collection through
+commit, admission, rest observation and the next advancing batch, with
+particular attention to the approximately 20 ms median worker deficit
+versus synchronous Shared.
+
+### Resource cost and regressions
+
+The [allocation probe](atomic_planning_cancellation_memory.csv) ran
+separately on the final sources. At 50x three reset epochs in each mode
+completed 2,104 blocks per epoch, with zero live tickets and zero tracked
+live bytes after destruction. First linear peaks were 28,818,416 bytes
+synchronous and 28,820,312 worker. Gentle peaks were 138,493,760 and
+138,498,048 bytes. Peak RSS in the worker allocation trials reached
+43,508 KiB linear and 171,992 KiB gentle. The instrumented slot including
+the serial grew from 4,456 to 4,496 bytes, or 4,504 with wake. The
+uninstrumented planner, driver, WindowExecution and host measured 4,264,
+5,648, 3,776 and 18,304 bytes. Sizes nest. Whole-process glibc counts
+exclude stacks, mappings, direct C allocation and allocator slack.
+They do not isolate the worker's cost or prove a finite bound.
+
+[Window pool tests](../src/PlanningWindowPoolTests.cpp) add Stop inside
+real timing and a finite gate at the 256th checkpoint of a dense gentle
+solve. Pending work stays pinned until release and exits without another
+batch. Successful worker and synchronous runs compare normal and independent
+tail polynomial origins, coefficients, degrees, IDs and durations, all
+2,100 activation records and completion ownership. Both use the ordinary
+route and endpoint verifiers. [PathTempo tests](../path_tempo/test/test.cpp)
+throw during a dense Spatial solve before materialization and reuse the
+planner without a callback. Existing gates still exercise both orderings
+at B, stale success and failure, protected current failure, initial,
+moving and recovery controls, Hold and explicit Resume, repeated epochs,
+selected effects, teardown and terminal peer loss.
+
+The [hardware-free RT checks](atomic_planning_cancellation_rt.csv)
+used Linux 6.18.40-rt6-arch2-3-rt-lts with realtime active, isolated
+CPUs 6–7 and 14–15, caller affinity 0–5,8–13, CPU 15 sibling 7,
+FIFO limit 98, unlimited memlock, timer migration 0, workqueue mask
+3f3f and performance governor. The uninstrumented peer verified CPU 15,
+FIFO 98 and 30,168–30,172 KiB locked. Six connections covered 9,800 ticks,
+zero misses or skips, maximum wake lateness 15.755 us, maximum execution
+6.913 us and minimum slack 982.201 us. A separate deliberate delay caused
+one miss and three skips. Tick 171 had −2,525,424 ns slack and safe output
+on that tick. X stayed at 0.050345245441623436 through 30 later ticks.
+The Faulted fence drained and shutdown acknowledged safety. These checks
+cover the existing executor and policy. They do not measure worker latency
+on RT hardware. No host policy changed and no physical executor ran.
+
+### Reproduction
+
+Use the modified NGC and PathTempo checkouts together. Run from the
+repository root with a configured normal Linux Release build and fresh
+build/refill75-* directories. The original Rosette SHA-256 was
+d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464.
+The [replay script](../tools/atomic_planning_replay75.sh) checks patch
+applicability, uses the [copier](../tools/atomic_planning_source.py)
+with private PathTempo trees, restores the two baseline revisions only
+inside those copies and recreates the intermediate setup variant.
+[Input preparation](../tools/atomic_planning_inputs.py) inserts G64 P0.127
+and translates coordinates only in generated copies. Each diagnostic
+uses its own run directory and the hardware-free IPC test executable.
+The original first eight rotated comparisons and next sixteen used
+separate output directories. The replay combines them in the same order.
+The replay also includes the final join and disposal start samples on
+earlier variants. The original CSV leaves those fields empty there.
+
+~~~bash
+cmake --build build -j8
+bash tools/atomic_planning_replay75.sh
+python3 tools/atomic_planning_refill_report.py docs/atomic_planning_refill.csv
+~~~
+
+The [runner](../tools/atomic_planning_latency.py) accepts an explicit
+build root. The [reducer](../tools/atomic_planning_latency_report.py)
+retains generation and ordering checks. The script writes refill.csv,
+stages.csv, layout.csv and memory.csv under build/refill75-poll. Keep the
+[7.4 raw data](atomic_planning_worker.csv) distinct. Check
+[RT prerequisites](linux_build.md#shared-planning-windows-on-a-configured-rt-host)
+again before running the two 7.4 configured commands with the appropriate
+temporary host file. Use only the hardware-free peer. After the measurements
+run the focused suite, then both complete permitted suites even if the first
+fails. Compare the corresponding logs after removing elapsed seconds only.
+
+~~~bash
+ctest --test-dir build -R '^ngc_(window_pool|window_transport|production_executor|ipc_window|ipc_window_manager|ipc)_tests$' --output-on-failure --output-log /tmp/ngc75-focus.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc75-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc75-release2.log
+for i in 1 2; do
+    diff -u <(sed -E 's/ +[0-9.]+ sec$//' /tmp/ngc74-release$i.log) \
+            <(sed -E 's/ +[0-9.]+ sec$//' /tmp/ngc75-release$i.log)
+done
+~~~
+
+### Verification and disposition
+
+All six focused tests passed in 144.21 s. The two consecutive permitted
+Release runs passed 19/21 in 165.23 and 165.59 s. Both logs matched their
+7.4 counterparts after removing elapsed times. All IPC suites, ngc_tests
+and all four PathTempo suites passed twice. The same first failures remain
+in ngc_mesa_tests (following-error fixture) and ngc_physical_backend_tests
+(rejected Huanyang startup Stop). Later cases in those executables remain
+unverified. The physical executable test was excluded. Reducing the preserved
+7.4 traces again produced the same CSV byte for byte.
+
+**Phase 7.5 is complete for the Linux prototype.** Ship the two source
+changes together if adopted. Legacy remains default, synchronous Shared
+remains available, and the worker is opt-in for Simulation and the
+hardware-free peer only. ABI 13, the failed-start cleanup, capacity and
+traversal proofs, exact Finish count, outward rounding, E-stop, terminal
+Unavailable and checked shutdown remain unchanged. There is no physical
+Machine enablement, feed override, Windows validation or finite response
+guarantee in this phase.

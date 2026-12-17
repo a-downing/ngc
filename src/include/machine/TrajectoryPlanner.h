@@ -615,6 +615,7 @@ namespace ngc {
             probe.setContinuousPlanningEffort(m_compiler.continuousPlanningEffort());
             probe.setProgressCallback(m_compiler.progressCallback());
             probe.m_cancel = m_compiler.m_cancel;
+            probe.m_timingCheckpoint = m_compiler.m_timingCheckpoint;
             probe.reset(1, boundary.position);
             auto plan = probe.compileContinuous(proof, blendScale, boundary, std::nullopt);
             const auto &stats = probe.lastTimeLawDiagnostics();
@@ -931,6 +932,7 @@ namespace ngc {
                 return std::unexpected("discontinuous emitted route entry");
             }
             for (const auto &chunk : plan.chunks) {
+                m_compiler.checkCancellation();
                 if (auto result = verifyStopBranch(chunk, limits()); !result) {
                     return std::unexpected(std::format("chunk {} stop branch: {}", chunk.id, result.error()));
                 }

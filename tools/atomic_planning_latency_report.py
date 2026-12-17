@@ -54,6 +54,30 @@ def read(path):
         cancellations = {e.generation: e.time for e in jobs if e.name == "cancel"}
         row["cancelUs"] = "|".join(f"{e.generation}:{(e.time-cancellations[e.generation])/1000:.3f}"
                                   for e in jobs if e.name == "quiet" and e.generation in cancellations)
+    if any(e.name == "closed" for e in records):
+        # Keep the last job, including failed short probes before the full compile.
+        start = next(e for e in reversed(jobs) if e.name == "job")
+        events = [e for e in records if e.time >= start.time]
+        base = entry.time if entry else start.time
+        row["stageEpoch"], row["stageJob"] = start.epoch, start.generation
+        cpu = {"compile", "compileEnd", "tempo", "tempoEnd", "pass", "floor", "baseline", "optimize", "optimizeEnd",
+               "repair", "refine", "refineEnd", "callback", "callbackEnd", "proof", "proofEnd", "packets", "packetsEnd",
+               "verify", "verifyEnd", "tails", "seen", "caught"}
+        terminal = {"end", "cancel", "quiet", "receive", "disposing", "disposed", "joining", "workerJoin", "closed", "fenceSeen", "drained", "visible", "joined"}
+        for e in events:
+            if e.name in cpu and (e.epoch, e.generation) != (start.epoch, start.generation):
+                raise ValueError(f"{path}: mixed job stages")
+            if e.name in terminal or e.name in ("seen", "caught"):
+                row["stage_" + e.name] = round((e.time - base) / 1000, 3)
+        row["stages"] = "|".join(f"{(e.time-base)/1000:.3f}:{e.name}:{e.mode/1000:.3f}" for e in events if e.name in cpu)
+        if "stage_seen" in row:
+            order = ["seen", "end", "caught", "quiet", "workerJoin", "closed", "drained"]
+            times = [row.get("stage_" + name) for name in order]
+            if None in times or sorted(times) != times:
+                raise ValueError(f"{path}: incomplete or out-of-order cancellation cleanup")
+        if "stage_cancel" in row and "stage_seen" in row:
+            row["noticeUs"] = round(row["stage_seen"] - row["stage_cancel"], 3)
+            row["unwindUs"] = round(row["stage_quiet"] - row["stage_seen"], 3)
     if "-complete-" in path.name:
         if result != "completed" or int(tickets) or fence != "0":
             raise ValueError(f"{path}: incomplete throughput trial")

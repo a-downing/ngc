@@ -10,6 +10,7 @@ namespace ngc {
         bool enabled = false;
         // Test synchronization only. Runs on the worker, outside all session locks.
         std::function<void(WindowFailureScope, bool completed, const std::atomic<bool> &cancelled)> checkpoint{};
+        std::function<void()> timingCheckpoint{};
     };
 
     // NRT owner for one continuous chain. The driver retains stream sequencing,

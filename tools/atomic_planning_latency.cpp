@@ -105,7 +105,8 @@ int main(int argc, char **argv) {
                 || (target == "stationary" && (solve == 1 || solve == 4) && !speed)
                 || (target == "initial" && (solve == 1 || solve == 4))
                 || (target == "ended" && solve == 4)
-                || ((target == "busy" || target == "outside") && !solve && speed > 0)
+                || ((target == "busy" || target == "outside") && !solve && speed > 0
+                    && (argv[1] != "100k.nc"sv || snapshot.trajectoryPlanning.windows.commits >= 12 || (argv[2] == "legacy"sv && snapshot.servoTicks > 15000)))
                 || (target == "moving" && solve == 2 && speed > 0)
                 || (target == "relief" && solve == 2 && speed > 0.4)
                 || ((target == "obsolete" || target == "single") && solve == 2 && (route == 2 || route == 4))

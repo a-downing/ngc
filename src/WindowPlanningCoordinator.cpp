@@ -381,6 +381,9 @@ namespace ngc {
                 planner.m_compiler.selectBoundary(position, previous);
                 planner.m_compiler.setContinuousPlanningEffort(m_planner.m_compiler.continuousPlanningEffort());
                 planner.m_compiler.m_cancel = &worker.cancel;
+                if (worker.options.timingCheckpoint) {
+                    planner.m_compiler.m_timingCheckpoint = &worker.options.timingCheckpoint;
+                }
                 planner.m_nextWindow = m_planner.m_nextWindow;
                 planner.m_continuousBoundary = entry;
                 planner.m_emittedExit = emitted;

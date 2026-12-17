@@ -2257,6 +2257,7 @@ namespace ngc {
         pathTempoStorage.reserve(pieces.size());
         for (std::size_t pieceIndex=0;pieceIndex<pieces.size();++pieceIndex) {
             const auto &piece=pieces[pieceIndex];
+            checkCancellation();
             path_tempo::SampledPathPiece<6> timingPiece {
                 .id=pieceIndex+1,
                 .length=piece.length,
@@ -2286,7 +2287,7 @@ namespace ngc {
         for (const auto &piece:pathTempoStorage)
             pathTempoPieces.push_back(piece.view());
 
-        const path_tempo::PathPlanningRequest<6> pathTempoRequest {
+        path_tempo::PathPlanningRequest<6> pathTempoRequest {
             .pieces = pathTempoPieces,
             .beginning = {
                 .velocity = scalarStart->first,
@@ -2309,6 +2310,15 @@ namespace ngc {
                 .boundaryAccelerationMode = boundaryMode,
             },
         };
+        if (m_cancel) {
+            pathTempoRequest.settings.checkpoint = [this] {
+                if (m_timingCheckpoint) {
+                    (*m_timingCheckpoint)();
+                }
+                checkCancellation();
+            };
+        }
+
         auto materializationPass = 0U;
         const path_tempo::MaterializationCorrection materializationCorrection =
             [&](const path_tempo::PlannedPath &candidate)
@@ -3707,6 +3717,7 @@ namespace ngc {
         result->chunks.reserve(packetRanges->size());
         auto predecessor=m_previousBranch;
         for (const auto &range : *packetRanges) {
+            checkCancellation();
             PreparedCommandId completed = 0;
             for (auto index = range.firstSpan; index < range.pastLastSpan; ++index) {
                 const auto piece = quintic.shadowSpans[index].timingPiece;

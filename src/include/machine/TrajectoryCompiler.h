@@ -704,6 +704,7 @@ namespace ngc {
         friend class TrajectoryPlanner;
         struct Cancelled { };
         const std::atomic<bool> *m_cancel = nullptr;
+        const std::function<void()> *m_timingCheckpoint = nullptr;
 
         void checkCancellation() const {
             if (m_cancel && m_cancel->load(std::memory_order_relaxed)) {
