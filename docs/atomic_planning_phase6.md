@@ -2,7 +2,7 @@
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Phase 5](atomic_planning_phase5.md)
 
-[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. [Stage 6.8c.1](#stage-68c1-ordered-delivery-under-pressure), [6.8c.2](#stage-68c2-private-upload-and-finish-interruption) and [6.8c.3](#stage-68c3-protected-failure-interruption-and-shutdown) exercise delivery, upload and protected failure interruptions across processes. [Stage 6.8d.1](#stage-68d1-configured-shared-rt-execution) verifies shared execution under configured Linux RT hosting. Earlier sections describe the boundaries at their respective stages.
+[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. [Stage 6.8c.1](#stage-68c1-ordered-delivery-under-pressure), [6.8c.2](#stage-68c2-private-upload-and-finish-interruption) and [6.8c.3](#stage-68c3-protected-failure-interruption-and-shutdown) exercise delivery, upload and protected failure interruptions across processes. [Stage 6.8d.1](#stage-68d1-configured-shared-rt-execution) verifies shared execution under configured Linux RT hosting. [Stage 6.8d.2](#stage-68d2-configured-rt-deadline-fault) verifies a deliberately missed deadline during shared motion. Earlier sections describe the boundaries at their respective stages.
 
 ## Stage 6.1 portable transport contract
 
@@ -455,7 +455,7 @@ The default invocation without a host argument also passed all six connections o
 
 Two negative launches used process-local `prlimit --memlock=0:0` and `prlimit --rtprio=0:0` separately. Both returned exit 1 at the first power-on. The peer reported failure of memory locking and FIFO setup respectively. These observations qualify the exercised paths on this host only. They do not establish a worst-case execution bound.
 
-### Remaining Stage 6.8d.2 deadline fault
+### Deadline fault boundary after Stage 6.8d.1
 
 Induce a missed deadline during confirmed shared motion using hardware-free test infrastructure only. Require negative timing slack and skipped-period evidence, the specific hosted deadline fault, immediate application of the safe output image before another ordinary tick, no catch-up motion or false successful epoch, and checked teardown with the appropriate fault disposition. Distinguish the immediate output observation from the later shutdown safe-output acknowledgement. Preserve the ordinary-only restriction on the 6.8c.3 capture delays. Full RT acceptance remains open. Physical selection stays disabled for shared windows.
 
@@ -475,3 +475,60 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 | Complete permitted suite | 146.62 s | 146.58 s |
 
 After removing elapsed times, `/tmp/ngc68d1-release1.log` and `/tmp/ngc68d1-release2.log` matched the corresponding 6.8c.3 logs in full. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No physical Mesa execution, hardware command or commissioning was performed.
+
+## Stage 6.8d.2 configured RT deadline fault
+
+### Injection and observation
+
+Run `--windows-deadline-fault [host.toml]` separately from `--windows-realtime` using the [Linux instructions](linux_build.md#shared-planning-windows-on-a-configured-rt-host). Both commands use the same Machine fixture, ABI 13 handshake and live checks of peer memory locking, FIFO scheduling and affinity.
+
+The [driver test](../src/IpcTests.cpp) requires window ownership, an entered chunk and a Running snapshot with positive X velocity before X reaches 0.05. The [hardware-free peer](../tools/ngc_ipc_test_peer.cpp) delays the first enabled, moving X output at or beyond that position. It calls `clock_nanosleep` once for 3.5 ms inside `applyOutputs`. The delay is part of the measured tick. No thread waits for a frontend signal. The peer rejects this mode without locked shared RT hosting and a 1 ms period. It excludes simulated UDP and the ordinary-only observer and capture delays.
+
+The [hosted loop](../src/HostedExecutorRuntime.cpp) samples inputs once per ordinary tick. The test I/O boundary counts those samples and records the delayed output and every later output in fixed storage. The first subsequent output must have the same sample number, disabled execution, required safe outputs, spindle off at zero speed and clear digital outputs. Every later output must remain safe at exactly the delayed X. The expected count is one immediate application plus one per later sample. A safe image first applied on the next tick fails this check.
+
+After the servo joins, `establishSafeOutputs` supplies the separate shutdown acknowledgement. Only after peer service returns does the NRT test peer send the [observation record](../src/IpcDeadlineTest.h) over a private inherited pipe. Neither the shutdown callback nor the pipe can satisfy the same-tick check. Production code, scheduling, protective demand and IPC layout are unchanged.
+
+### Fault and ownership
+
+The frontend requires exactly one `BackendFault` carrying `PRODUCTION_EXECUTOR_DEADLINE_MISS_FAULT` (0x52540001). The first command activates and earns no completion. The driver drains a Faulted fence for epoch 1 with no live tickets, acquires all returns and completes the handoff to legacy ownership. Both driver and controller report error. There is no supply rest, terminal rest, protected failed rest or acknowledged Stop position.
+
+A fresh post-drain snapshot and the checked `ExternalExecutorRuntime::stop()` result must retain the fault and the exact interrupted position. The peer verifies safe shutdown and the frontend drops its window endpoint. The test does not request fault reset. Faulted command data can retain the last moving derivatives. The unchanged position and disabled output image demonstrate no further commanded motion, without asserting physical rest or a fault-free Disabled outcome.
+
+### Configured RT evidence
+
+On the Stage 6.8d.1 PREEMPT_RT host, both the temporary CPU 15 policy and the generated CPU 3 policy ran at FIFO 98 with locking enabled. Each summary sequence started at tick one with no gaps, failed publications or I/O faults. For each deliberate overrun, the worst tick matched both the delayed and immediate safe output ticks. The skipped count matched one plus the whole periods in the magnitude of the negative slack.
+
+| Deliberate fault | Locked KiB | Reported ticks | Delayed and safe tick | Max wake ns | Max execution ns | Min slack ns | Misses | Skipped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU 15 | 30,160 | 200 | 169 | 12,715 | 3,514,380 | -2,525,059 | 1 | 3 |
+| CPU 3 | 30,164 | 200 | 170 | 11,638 | 3,503,108 | -2,505,141 | 1 | 3 |
+
+Both peers held X = 0.050345245441623436 through 32 subsequent ticks and acknowledged safe shutdown. The I/O counts include the final partial reporting interval. See `/tmp/ngc68d2-fault.log` and `/tmp/ngc68d2-fault-default.log`.
+
+The separate successful shared RT reruns each passed all six Stage 6.8d.1 connections with 30,160–30,164 KiB locked. See `/tmp/ngc68d2-rt.log` and `/tmp/ngc68d2-rt-default.log`.
+
+| Uninterrupted hosting | Reported ticks | Max wake ns | Max execution ns | Min slack ns | Misses | Skipped |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| CPU 15 | 9,800 | 16,411 | 6,913 | 981,585 | 0 | 0 |
+| CPU 3 | 9,800 | 155,851 | 7,855 | 843,358 | 0 | 0 |
+
+With process-local `prlimit --memlock=0:0` or `prlimit --rtprio=0:0`, the deadline command exited 1 at startup on the corresponding policy failure. Direct peer argument checks rejected injection in legacy mode, under ordinary scheduling and with a latch delay. Both Stage 6.8c.3 observer delays were rejected under configured RT scheduling. No persistent host configuration changed.
+
+### Ordinary Linux Release verification
+
+Two consecutive Clang/Ninja Release runs with simulated UDP loopback passed 18 of 21 permitted tests each. Both excluded `ngc_mesa_backend_configuration`.
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.25 s | 50.25 s |
+| `ngc_ipc_window_tests` | 45.85 s | 45.84 s |
+| `ngc_ipc_tests` | 42.71 s | 42.70 s |
+| Complete permitted suite | 146.57 s | 146.57 s |
+
+After removing elapsed times, `/tmp/ngc68d2-release1.log` and `/tmp/ngc68d2-release2.log` matched their respective Stage 6.8d.1 logs in full. No new regression appeared. The [three known failures](#linux-release-results) remain open in `ngc_tests` (Simulation snapshot timing), `ngc_mesa_tests` (following-error fixture) and `ngc_physical_backend_tests` (Huanyang startup Stop response validation). Later cases in those executables remain unverified.
+
+### Phase 6 disposition
+
+**Phase 6 is complete for the opt-in hardware-free Machine IPC scope.** The Linux cross-process tests cover the remaining configured RT execution and deadline-fault checks alongside the earlier transport, ownership, interruption and lifecycle results. ABI 13 and legacy defaults remain unchanged. Only the hardware-free test peer accepts shared windows.
+
+The deadline case exercises a moving output overrun on this host. It does not establish a worst-case scheduling bound, test every cause of lateness or qualify physical output behavior. The [resource, control-latency and enablement checks](atomic_planning_windows.md#evidence-required-before-fixing-capacities-and-enabling-execution) remain separate. Phase 7 has not begun. No physical Mesa process, hardware operation or commissioning was involved.

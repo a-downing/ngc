@@ -24,12 +24,14 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include "IpcDeadlineTest.h"
 #include "IpcPlatform.h"
 #include "config/BackendRuntimeConfiguration.h"
 #include "config/ConfigurationFingerprint.h"
 #include "machine/BackendLifecycleController.h"
 #include "machine/ExecutorDemandController.h"
 #include "machine/ExternalExecutorRuntime.h"
+#include "machine/HostedExecutorRuntime.h"
 #include "machine/IpcExecutorBridge.h"
 #include "machine/IpcProtocol.h"
 #include "machine/MachineConfiguration.h"
@@ -1507,7 +1509,7 @@ sub _tool_change[#tool_number] {
         std::cout << std::format("Peer {} locked {} KiB, FIFO {} on CPU {}\n", peer, locked, policy->realtimePriority, policy->realtimeCpu);
     }
 
-    void checkRealtimeTiming(ngc::ExternalExecutorRuntime &runtime) {
+    ngc::RealtimeTimingSummary readRealtimeTiming(ngc::ExternalExecutorRuntime &runtime) {
         ngc::RealtimeTimingSummary total;
         const auto consume = [&](const ngc::RealtimeTimingSummary &summary) {
             require(summary.sampleCount && summary.firstTick == total.lastTick + 1
@@ -1523,8 +1525,14 @@ sub _tool_change[#tool_number] {
         std::cout << std::format("{} ticks, max wake {} ns, max execution {} ns, min slack {} ns at tick {}, {} misses, {} skipped\n",
             total.sampleCount, total.maximumWakeLatenessNanoseconds, total.maximumExecutionNanoseconds,
             total.minimumDeadlineSlackNanoseconds, total.worstTick, total.missedDeadlines, total.skippedPeriods);
-        require(!total.missedDeadlines && !total.skippedPeriods && total.minimumDeadlineSlackNanoseconds >= 0
-            && !total.failedPublications && !total.ioFaultCode, "unclean shared RT execution");
+        require(!total.failedPublications && !total.ioFaultCode, "RT timing publication or I/O fault");
+
+        return total;
+    }
+
+    void checkRealtimeTiming(ngc::ExternalExecutorRuntime &runtime) {
+        const auto total = readRealtimeTiming(runtime);
+        require(!total.missedDeadlines && !total.skippedPeriods && total.minimumDeadlineSlackNanoseconds >= 0, "unclean shared RT execution");
     }
 
     void testWindowSession(const std::filesystem::path &peer, const std::filesystem::path &host = {}) {
@@ -1582,32 +1590,44 @@ sub _tool_change[#tool_number] {
         }
     }
 
-    // Inspect atomic counters and stable published records. The runtime remains the sole
-    // consumer of every ring, return cell and snapshot mailbox.
-    class WindowObserver {
+    class PeerTestPipe {
         int m_pipe[2]{};
-        ngc::ipc_detail::SharedMemory m_memory;
 
     public:
-        explicit WindowObserver(ngc::ExternalExecutorRuntimeConfiguration &options) {
+        PeerTestPipe(ngc::ExternalExecutorRuntimeConfiguration &options, const char *option) {
             require(pipe2(m_pipe, O_NONBLOCK) == 0, "create window observer pipe");
-            options.peerArguments.insert(options.peerArguments.end(), {"--window-observer-pipe", std::to_string(m_pipe[1])});
+            options.peerArguments.insert(options.peerArguments.end(), {option, std::to_string(m_pipe[1])});
         }
 
-        ~WindowObserver() {
+        PeerTestPipe(const PeerTestPipe &) = delete;
+        PeerTestPipe &operator=(const PeerTestPipe &) = delete;
+
+        ~PeerTestPipe() {
             close(m_pipe[0]);
             close(m_pipe[1]);
         }
 
+        int reader() const { return m_pipe[0]; }
+    };
+
+    // Inspect atomic counters and stable published records. The runtime remains the sole
+    // consumer of every ring, return cell and snapshot mailbox.
+    class WindowObserver {
+        PeerTestPipe m_pipe;
+        ngc::ipc_detail::SharedMemory m_memory;
+
+    public:
+        explicit WindowObserver(ngc::ExternalExecutorRuntimeConfiguration &options) : m_pipe(options, "--window-observer-pipe") { }
+
         bool capture(char &kind) const {
-            return read(m_pipe[0], &kind, 1) == 1;
+            return read(m_pipe.reader(), &kind, 1) == 1;
         }
 
         const std::string &name() const { return m_memory.name(); }
 
         const ngc::IpcSharedRegion &afterHandshake() {
             char name[256];
-            const auto size = read(m_pipe[0], name, sizeof(name));
+            const auto size = read(m_pipe.reader(), name, sizeof(name));
             require(size > 0 && size < static_cast<ssize_t>(sizeof(name)), "missing peer mapping after handshake");
             m_memory = ngc::ipc_detail::SharedMemory::open(std::string(name, size), sizeof(ngc::IpcSharedRegion));
             auto &region = *static_cast<ngc::IpcSharedRegion *>(m_memory.data());
@@ -1644,7 +1664,7 @@ sub _tool_change[#tool_number] {
 
     enum class WindowCase {
         BeforeLatch, AfterLatch, ProtectedShutdown, FailedRest, CapturedFenceLoss,
-        FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, MovingStop, Loss,
+        FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, MovingStop, DeadlineMiss, Loss,
         StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal
     };
 
@@ -1653,6 +1673,10 @@ sub _tool_change[#tool_number] {
         using namespace ngc;
         auto options = configuration(peer, host);
         options.mode = window_transport::Mode::Shared;
+        std::optional<PeerTestPipe> deadlinePipe;
+        if (scenario == WindowCase::DeadlineMiss) {
+            deadlinePipe.emplace(options, "--deadline-test-pipe");
+        }
         std::optional<WindowObserver> observer;
         const bool partial = scenario == WindowCase::FrontendLoss || scenario == WindowCase::PrivateStop;
         const bool submitted = scenario == WindowCase::SubmittedStop;
@@ -1727,11 +1751,16 @@ sub _tool_change[#tool_number] {
         ChunkId lastChunk = 0;
         bool lost = false;
         bool interrupted = false;
+        unsigned deadlineFaults = 0;
         const auto &stats = driver.planningDiagnostics().windows;
         const auto deadline = std::chrono::steady_clock::now() + 12s;
         const auto serviceOrdered = [&] {
             driver.serviceBackend([&](const ExecutionEvent &event) {
                 lost |= std::holds_alternative<BackendUnavailable>(event);
+                if (deadlinePipe && std::holds_alternative<BackendFault>(event)) {
+                    require(std::get<BackendFault>(event).code == PRODUCTION_EXECUTOR_DEADLINE_MISS_FAULT, "unexpected RT fault");
+                    ++deadlineFaults;
+                }
                 controller.observeBackendEvent(event);
             }, [&](const SelectedExecutionEffect &effect) {
                 if (effect.entered) {
@@ -2083,6 +2112,12 @@ sub _tool_change[#tool_number] {
                     interruptProtection();
                     return;
                 }
+                if (deadlinePipe) {
+                    interrupted = snapshot.state == BackendState::Running && snapshot.commanded.velocity.x > 0
+                        && snapshot.commanded.position.x > 0 && snapshot.commanded.position.x < ipc_test::DELAY_AT_X;
+                    std::this_thread::sleep_for(200us);
+                    continue;
+                }
                 if (scenario == WindowCase::MovingStop) {
                     if (snapshot.commanded.velocity.x <= 0.01) {
                         std::this_thread::sleep_for(200us);
@@ -2123,6 +2158,39 @@ sub _tool_change[#tool_number] {
         if (controller.active() || !interrupted || !driver.epochDrained() || stats.liveTickets) {
             throw std::runtime_error(std::format("Machine window case {} did not drain, {} / {} / {}", static_cast<int>(scenario),
                 driver.activity(), driver.error().value_or(""), controller.error().value_or("")));
+        }
+        if (deadlinePipe) {
+            require(!lost && deadlineFaults == 1 && controller.state() == ProgramExecutionState::Error
+                && driver.state() == PreparedDriverState::Error && !controller.stoppedPosition() && !driver.failedPosition()
+                && activated == 1 && !completed && stats.fence == EpochResult::Faulted && driver.epochFence()->epoch == 1,
+                "deadline fault must abandon the interrupted command and drain a faulted epoch");
+            require(stats.epoch == 1 && stats.activations == 1 && !stats.terminalRests && !stats.supplyRests && !stats.failedRests
+                && backend.planningWindows()->ownership() == WindowOwnership::Legacy && backend.planningWindows()->deliveryDrained(),
+                "deadline fault did not release window ownership");
+
+            const auto timing = readRealtimeTiming(runtime);
+            require(timing.missedDeadlines == 1 && timing.maximumConsecutiveMisses == 1
+                && timing.maximumExecutionNanoseconds >= ipc_test::DELAY_NANOSECONDS && timing.minimumDeadlineSlackNanoseconds < 0
+                && timing.skippedPeriods >= 3 && timing.skippedPeriods == 1 + static_cast<std::uint64_t>(-timing.minimumDeadlineSlackNanoseconds) / 1'000'000,
+                "expected a single multi-period deadline miss");
+            waitForWindow([&] { return backend.tryTakeSnapshot(snapshot); }, "missing post-fault snapshot");
+            require(snapshot.state == BackendState::Faulted
+                && snapshot.faultCode == PRODUCTION_EXECUTOR_DEADLINE_MISS_FAULT, "deadline fault did not remain latched");
+            const auto stopped = runtime.stop();
+            require(stopped && stopped->state == BackendState::Faulted && stopped->faultCode == PRODUCTION_EXECUTOR_DEADLINE_MISS_FAULT
+                && stopped->commanded.position.x == snapshot.commanded.position.x && !backend.planningWindows(), "checked faulted shutdown");
+
+            ipc_test::DeadlineObservation record;
+            require(read(deadlinePipe->reader(), &record, sizeof(record)) == sizeof(record), "missing deadline test observations");
+            require(!record.delayFailed && record.delayedTick == timing.worstTick && record.movingX >= ipc_test::DELAY_AT_X && record.movingX < distance
+                && record.movingX == snapshot.commanded.position.x, "deadline miss did not match moving output");
+            require(record.firstSafeTick == record.delayedTick && !record.unsafeOrMoved && record.samples > record.delayedTick
+                && record.subsequentOutputs == record.samples - record.delayedTick + 1 && record.shutdownAcknowledged,
+                "expected immediate safe outputs, no catch-up motion and separate shutdown acknowledgement");
+            std::cout << std::format("Delayed tick {}, safe output tick {}, X {}, {} later ticks, fault {:#x}, faulted fence drained, shutdown acknowledged\n",
+                record.delayedTick, record.firstSafeTick, record.movingX, record.samples - record.delayedTick, snapshot.faultCode);
+
+            return;
         }
         if (pressure) {
             require(completed == lines && activated == lines && stats.markers > 64 && stats.enteredChunks > 8 && stats.commits == 1
@@ -2255,6 +2323,13 @@ sub _tool_change[#tool_number] {
 
 int main(const int argc, char **argv) {
     try {
+        if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--windows-deadline-fault") {
+            const auto host = std::filesystem::absolute(argc == 4 ? argv[3] : NGC_TEST_DIR "/ipc_test_peer.toml");
+            testWindowDriver(argv[1], WindowCase::DeadlineMiss, host);
+            std::cout << "Machine IPC shared RT deliberate deadline fault passed\n";
+
+            return 0;
+        }
         if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--windows-realtime") {
             const auto host = std::filesystem::absolute(argc == 4 ? argv[3] : NGC_TEST_DIR "/ipc_test_peer.toml");
             std::cout << "Shared RT Program and MDI power cycles\n";
@@ -2299,7 +2374,7 @@ int main(const int argc, char **argv) {
                     && (std::string_view(argv[2]) == "--realtime"
                         || std::string_view(argv[2])
                             == "--simulated-udp-only")),
-            "ngc_ipc_tests requires the peer executable path and optional --realtime, --windows-realtime [host.toml], --window-manager, --windows-only or --simulated-udp-only");
+            "ngc_ipc_tests requires the peer executable path and optional --realtime, --windows-realtime [host.toml], --windows-deadline-fault [host.toml], --window-manager, --windows-only or --simulated-udp-only");
         const std::filesystem::path peer = argv[1];
         if (argc == 3
             && std::string_view(argv[2])

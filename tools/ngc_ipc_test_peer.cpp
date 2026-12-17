@@ -21,9 +21,11 @@
 #include <pthread.h>
 #include <sched.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "ExecutionItemOperations.h"
+#include "IpcDeadlineTest.h"
 #include "config/BackendRuntimeConfiguration.h"
 #include "config/ConfigurationFingerprint.h"
 #include "config/TomlConfiguration.h"
@@ -62,6 +64,7 @@ namespace {
         std::optional<std::filesystem::path> backendConfiguration;
         bool nonRealtime = false;
         std::optional<int> observerPipe;
+        std::optional<int> deadlinePipe;
         Delay delay = Delay::None;
         bool failSafeOutputs = false;
         std::optional<SimulatedUdpConfiguration> simulatedUdp;
@@ -87,6 +90,8 @@ namespace {
                 options.machineConfiguration = value();
             } else if (option == "--backend-configuration") {
                 options.backendConfiguration = value();
+            } else if (option == "--deadline-test-pipe") {
+                options.deadlinePipe = std::stoi(std::string(value()));
             } else if (option == "--window-observer-pipe") {
                 options.observerPipe = std::stoi(std::string(value()));
             } else if (option == "--delay-latch-until-stop") {
@@ -372,8 +377,9 @@ namespace {
     public:
         explicit TemporaryTriggeredInputs(
             const std::optional<SimulatedUdpConfiguration> simulatedUdp = std::nullopt,
-            const bool failSafeOutputs = false, bool *safeOutputsObserved = nullptr)
-            : m_failSafeOutputs(failSafeOutputs), m_safeOutputsObserved(safeOutputsObserved) {
+            const bool failSafeOutputs = false, bool *safeOutputsObserved = nullptr,
+            ngc::ipc_test::DeadlineObservation *deadline = nullptr)
+            : m_failSafeOutputs(failSafeOutputs), m_safeOutputsObserved(safeOutputsObserved), m_deadline(deadline) {
             if (simulatedUdp.has_value()) {
                 m_simulatedUdp =
                     std::make_unique<SimulatedUdpExchange>(*simulatedUdp);
@@ -383,6 +389,9 @@ namespace {
         void sampleDigitalInputs(
             const ngc::ProductionExecutorMotionContext &,
             ngc::ProductionExecutorDigitalInputs &inputs) noexcept override {
+            if (m_deadline) {
+                ++m_deadline->samples;
+            }
             if (m_simulatedUdp && !m_simulatedUdp->exchange()) {
                 m_faultCode.store(1, std::memory_order_release);
             }
@@ -395,7 +404,35 @@ namespace {
             }
         }
 
-        void applyOutputs(const ngc::ProductionExecutorOutputState &) noexcept override { }
+        void applyOutputs(const ngc::ProductionExecutorOutputState &output) noexcept override {
+            if (!m_deadline) {
+                return;
+            }
+
+            auto &record = *m_deadline;
+            const auto x = output.motion.axisPosition.x;
+            if (!record.delayedTick) {
+                // Inside the first 0.15-unit line of the 1 ms Machine fixture.
+                if (output.executorEnabled && !output.safeOutputsRequired && x >= ngc::ipc_test::DELAY_AT_X && output.commandedJoints.velocity[0] > 0) {
+                    record.delayedTick = record.samples;
+                    record.movingX = x;
+                    const timespec delayTime{0, ngc::ipc_test::DELAY_NANOSECONDS};
+                    if (clock_nanosleep(CLOCK_MONOTONIC, 0, &delayTime, nullptr) != 0) {
+                        record.delayFailed = true;
+                    }
+                }
+
+                return;
+            }
+
+            ++record.subsequentOutputs;
+            if (output.executorEnabled || !output.safeOutputsRequired || output.spindle.enabled
+                    || output.spindle.speed != 0 || output.digitalOutputs.any() || x != record.movingX) {
+                record.unsafeOrMoved = true;
+            } else if (!record.firstSafeTick) {
+                record.firstSafeTick = record.samples;
+            }
+        }
 
         std::uint32_t establishSafeOutputs() noexcept override {
             if (m_safeOutputsObserved) {
@@ -566,6 +603,7 @@ namespace {
         bool m_preparedInputsArmed = false;
         bool m_failSafeOutputs = false;
         bool *m_safeOutputsObserved;
+        ngc::ipc_test::DeadlineObservation *m_deadline;
         std::unique_ptr<SimulatedUdpExchange> m_simulatedUdp;
         std::atomic<std::uint32_t> m_faultCode{0};
     };
@@ -655,6 +693,13 @@ namespace {
 
     int run(const Options &options) {
         auto loaded = loadExecutorConfiguration(options);
+        ngc::ipc_test::DeadlineObservation deadline;
+        if (options.deadlinePipe && (options.ipc.mode != ngc::window_transport::Mode::Shared
+                || !loaded.runtime.realtime.realtimeEnabled || !loaded.runtime.realtime.lockMemory
+                || loaded.runtime.servoPeriod != 0.001 || options.simulatedUdp || options.observerPipe
+                || options.delay != Delay::None || options.ipc.validateConfigurationOnly)) {
+            throw std::runtime_error("deadline test requires the locked shared RT peer and 1 ms fixture");
+        }
         if (options.ipc.validateConfigurationOnly) {
             static_cast<void>(makeRuntime(
                 std::move(loaded.runtime),
@@ -692,7 +737,8 @@ namespace {
                 auto triggeredInputs =
                     std::make_unique<TemporaryTriggeredInputs>(
                         options.simulatedUdp,
-                        options.failSafeOutputs, &safeOutputsObserved);
+                        options.failSafeOutputs, &safeOutputsObserved,
+                        options.deadlinePipe ? &deadline : nullptr);
                 auto *policy = triggeredInputs.get();
 
                 return ngc::IpcExecutorPeerRuntime{
@@ -702,6 +748,13 @@ namespace {
                     .policy = policy,
                 };
             });
+        if (options.deadlinePipe) {
+            deadline.shutdownAcknowledged = safeOutputsObserved;
+            if (write(*options.deadlinePipe, &deadline, sizeof(deadline)) != sizeof(deadline)) {
+                throw std::runtime_error("failed to report deadline test observations");
+            }
+            close(*options.deadlinePipe);
+        }
         if (options.observerPipe && result == 3 && !safeOutputsObserved) {
             throw std::runtime_error("observed peer loss without acknowledged safe outputs");
         }

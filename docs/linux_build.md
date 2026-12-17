@@ -462,8 +462,30 @@ show locked memory. A startup error, policy mismatch, timing gap, missed
 deadline or failed shutdown fails the run. The output includes the locked
 size and timing extrema for each connection. These cases cover successful
 hosting including controlled Stop and a protected planning failure.
-Deliberate deadline overruns and verification of the immediate safe output
-image remain separate.
+
+Run [Stage 6.8d.2](atomic_planning_phase6.md#stage-68d2-configured-rt-deadline-fault)
+as a separate process with the same host file. Omit the final argument
+to use the generated CPU 3 fixture.
+
+```bash
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-deadline-fault "$host"
+```
+
+This test deliberately delays one moving output by 3.5 ms in the
+hardware-free peer. It requires the locked FIFO policy and the 1 ms
+Machine period. Success requires one deadline miss with negative slack
+and at least three skipped periods. The delayed tick, worst timing tick
+and first safe output tick must match. The test checks that X stays
+fixed, the epoch drains with a Faulted fence and shutdown separately
+acknowledges safe outputs with the fault still latched. A clean run with
+zero misses fails this test. Neither RT command enables physical hardware
+or uses the ordinary-scheduler capture delays.
+
+For the ordinary Linux suite excluding the physical Mesa executable, run
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
 
 ## Mesa 7I96 development network
 
