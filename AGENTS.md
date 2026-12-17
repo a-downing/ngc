@@ -229,10 +229,11 @@ latched. A failed safe exchange falls back to the hardware watchdog and is not
 retried by ordinary cyclic service. Disabled and faulted executor
 states suppress the watchdog, StepGen motion, and digital outputs.
 `HostedExecutorRuntime`, the external IPC backend, the Mesa stack, and all
-physical-backend programs are Linux-only. The runtime's existing servo thread
-removes the calling NRT host from the selected CPU, locks process memory, pins itself,
-enters `SCHED_FIFO`, prefaults its stack, and sleeps to absolute monotonic
-deadlines. Host setup failure is fatal rather than falling back to ordinary
+physical-backend programs are Linux-only. For RT hosting, the runtime
+excludes the calling NRT thread from the selected CPU and locks process
+memory when configured. Its servo thread pins itself to that CPU, prefaults
+128 KiB of stack at the host page stride, enters `SCHED_FIFO` and sleeps to
+absolute monotonic deadlines. Host setup failure is fatal rather than falling back to ordinary
 scheduling. A missed hosted deadline faults the executor and reapplies safe
 outputs instead of issuing catch-up ticks. The servo thread aggregates
 fixed-size timing summaries and publishes them through a bounded SPSC
@@ -572,8 +573,11 @@ mapping, session, mode and independently resolved servo period before Running.
 Legacy remains the default. Only the hardware-free test peer accepts explicit
 shared connections. The Linux manager's explicit `SharedMachinePeerForTesting`
 constructor selects that peer independently of Simulation and omits the
-physical backend configuration. The session keeps one stable motion endpoint across power
-cycles and acquires the connection-specific window backend at epoch start.
+physical backend configuration. Configured shared RT verification uses the
+hardware-free peer directly with a fingerprinted host policy. Keep the
+test peer's capture delays exclusive to ordinary scheduling. The session
+keeps one stable motion endpoint across power cycles and acquires the
+connection-specific window backend at epoch start.
 The peer's sole NRT publisher services legacy ingress, independent demand and
 window traffic against one hosted core. Keep ordinary and window snapshot
 consumers separate. Count only core events toward delivery dependencies.

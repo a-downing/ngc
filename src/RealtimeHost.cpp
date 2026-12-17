@@ -10,6 +10,7 @@
 #include <sched.h>
 #include <sys/mman.h>
 #include <time.h>
+#include <unistd.h>
 
 namespace ngc {
     namespace {
@@ -23,13 +24,15 @@ namespace ngc {
         }
 
         void prefaultCurrentThreadStack() noexcept {
-            std::array<std::byte, REALTIME_STACK_PREFAULT_BYTES> stack{};
+            // A fixed, unrolled stride lets Clang scalarize the array into
+            // adjacent bytes. Use the actual host page size and touch both ends.
+            std::array<std::byte, REALTIME_STACK_PREFAULT_BYTES> stack;
             volatile auto *pages = stack.data();
-            constexpr auto pageSize = std::size_t{4096};
-            for (auto offset = std::size_t{0};
-                 offset < stack.size(); offset += pageSize) {
+            const auto pageSize = static_cast<std::size_t>(getpagesize());
+            for (std::size_t offset = 0; offset < stack.size(); offset += pageSize) {
                 pages[offset] = std::byte{0};
             }
+            pages[stack.size() - 1] = std::byte{0};
         }
     }
 

@@ -14,15 +14,18 @@
 #include <string>
 #include <thread>
 #include <variant>
+#include <vector>
 
 #include <fcntl.h>
 #include <poll.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include "IpcPlatform.h"
+#include "config/BackendRuntimeConfiguration.h"
 #include "config/ConfigurationFingerprint.h"
 #include "machine/BackendLifecycleController.h"
 #include "machine/ExecutorDemandController.h"
@@ -51,7 +54,7 @@ namespace {
     }
 
     ngc::ExternalExecutorRuntimeConfiguration configuration(
-        const std::filesystem::path &peer) {
+        const std::filesystem::path &peer, const std::filesystem::path &host = {}) {
         const auto machine =
             ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml");
         require(machine.has_value(),
@@ -60,11 +63,23 @@ namespace {
             machine->machineExecutor.has_value()
                 ? machine->machineExecutor->servoPeriod
                 : machine->simulation.servoPeriod;
+        std::vector<std::string> arguments{
+            "--machine-configuration", std::filesystem::absolute(NGC_TEST_DIR "/machine.toml").string(),
+        };
+        std::optional<std::uint64_t> fingerprint;
+        if (host.empty()) {
+            arguments.emplace_back("--non-realtime");
+        } else {
+            const auto loaded = ngc::toml_configuration::fileFingerprint(host);
+            require(loaded.has_value(), loaded ? "" : loaded.error());
+            fingerprint = *loaded;
+            arguments.insert(arguments.end(), {"--backend-configuration", host.string()});
+        }
         auto configuredIdentity = identity();
         configuredIdentity.configurationFingerprint =
             ngc::toml_configuration::combinedFingerprint(
                 machine->sourceFingerprint,
-                std::nullopt,
+                fingerprint,
                 servoPeriod);
 
         return {
@@ -74,11 +89,7 @@ namespace {
             .servoPeriod = servoPeriod,
             .handshakeTimeout = 2s,
             .shutdownTimeout = 2s,
-            .peerArguments = {
-                "--machine-configuration",
-                std::filesystem::absolute(NGC_TEST_DIR "/machine.toml").string(),
-                "--non-realtime",
-            },
+            .peerArguments = std::move(arguments),
         };
     }
 
@@ -1455,16 +1466,80 @@ sub _tool_change[#tool_number] {
         require(lifecycle.disableAndStop().has_value(), "shutdown after interrupted ingress");
     }
 
-    void testWindowSession(const std::filesystem::path &peer) {
+    // These direct Machine cases spawn exactly one child on the calling thread.
+    // Inspect the running peer independently of the configuration handshake.
+    void checkRealtimePeer(const std::filesystem::path &host) {
+        const auto policy = ngc::loadBackendRuntimeHostConfiguration(host);
+        require(policy && policy->realtimeEnabled && policy->lockMemory && policy->realtimeCpu < CPU_SETSIZE,
+            "shared RT verification requires a valid FIFO CPU, priority and locked memory");
+        std::ifstream children("/proc/thread-self/children");
+        pid_t peer = 0;
+        pid_t other = 0;
+        require((children >> peer) && peer > 0 && !(children >> other), "expected one Machine peer");
+        const auto root = std::filesystem::path("/proc") / std::to_string(peer);
+        std::ifstream status(root / "status");
+        std::string line;
+        std::size_t locked = 0;
+        while (std::getline(status, line)) {
+            if (line.starts_with("VmLck:")) {
+                locked = std::stoull(line.substr(6));
+            }
+        }
+        require(locked >= sizeof(ngc::IpcSharedRegion) / 1024, "Machine peer memory is not locked");
+
+        int servos = 0;
+        for (const auto &entry : std::filesystem::directory_iterator(root / "task")) {
+            const auto tid = std::stoi(entry.path().filename().string());
+            cpu_set_t mask{};
+            sched_param parameters{};
+            const int scheduler = sched_getscheduler(tid);
+            require(scheduler >= 0 && sched_getaffinity(tid, sizeof(mask), &mask) == 0, "cannot inspect peer scheduling");
+            if (scheduler == SCHED_FIFO) {
+                require(tid != peer && CPU_COUNT(&mask) == 1 && CPU_ISSET(policy->realtimeCpu, &mask)
+                    && sched_getparam(tid, &parameters) == 0 && parameters.sched_priority == policy->realtimePriority,
+                    "wrong servo affinity or FIFO priority");
+                ++servos;
+            } else {
+                require(!CPU_ISSET(policy->realtimeCpu, &mask), "peer housekeeping shares the servo CPU");
+            }
+        }
+        require(servos == 1, "expected one FIFO servo thread");
+        std::cout << std::format("Peer {} locked {} KiB, FIFO {} on CPU {}\n", peer, locked, policy->realtimePriority, policy->realtimeCpu);
+    }
+
+    void checkRealtimeTiming(ngc::ExternalExecutorRuntime &runtime) {
+        ngc::RealtimeTimingSummary total;
+        const auto consume = [&](const ngc::RealtimeTimingSummary &summary) {
+            require(summary.sampleCount && summary.firstTick == total.lastTick + 1
+                && summary.lastTick == total.lastTick + summary.sampleCount, "missing peer timing samples");
+            ngc::mergeRealtimeTiming(total, summary);
+        };
+        ngc::RealtimeTimingSummary summary;
+        while (runtime.tryTakeRealtimeTiming(summary)) {
+            consume(summary);
+        }
+        // Include the reporting interval containing the last motion tick.
+        consume(waitForRealtimeTiming(runtime));
+        std::cout << std::format("{} ticks, max wake {} ns, max execution {} ns, min slack {} ns at tick {}, {} misses, {} skipped\n",
+            total.sampleCount, total.maximumWakeLatenessNanoseconds, total.maximumExecutionNanoseconds,
+            total.minimumDeadlineSlackNanoseconds, total.worstTick, total.missedDeadlines, total.skippedPeriods);
+        require(!total.missedDeadlines && !total.skippedPeriods && total.minimumDeadlineSlackNanoseconds >= 0
+            && !total.failedPublications && !total.ioFaultCode, "unclean shared RT execution");
+    }
+
+    void testWindowSession(const std::filesystem::path &peer, const std::filesystem::path &host = {}) {
         using namespace ngc;
         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
-        auto options = configuration(peer);
+        auto options = configuration(peer, host);
         options.mode = window_transport::Mode::Shared;
         ExternalExecutorRuntime runtime(std::move(options));
         MachineSession session(machine.unit, InterpretationMode::MachineRun, runtime, machine.trajectory);
         auto &backend = runtime.endpoint();
         for (int cycle = 0; cycle < 2; ++cycle) {
             require(session.powerOn(), "power on shared Machine session");
+            if (!host.empty()) {
+                checkRealtimePeer(host);
+            }
             auto *windows = backend.planningWindows();
             require(windows && windows->referencePeriod() == machine.machineExecutor->servoPeriod, "missing shared endpoint");
             ExecutionSnapshot snapshot;
@@ -1499,6 +1574,9 @@ sub _tool_change[#tool_number] {
                     && windows->deliveryDrained() && paused == (activity == MachineActivity::Program)
                     && std::abs(snapshot.commanded.position.x - (paused ? 0.3 : 0.4)) < 1e-8, "Machine epoch did not finish and drain");
                 (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+            }
+            if (!host.empty()) {
+                checkRealtimeTiming(runtime);
             }
             require(session.powerOff() && !backend.planningWindows(), "shared Machine shutdown");
         }
@@ -1566,13 +1644,14 @@ sub _tool_change[#tool_number] {
 
     enum class WindowCase {
         BeforeLatch, AfterLatch, ProtectedShutdown, FailedRest, CapturedFenceLoss,
-        FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, Loss,
+        FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, MovingStop, Loss,
         StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal
     };
 
-    void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario, int supervisor = -1) {
+    void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario,
+            const std::filesystem::path &host = {}, int supervisor = -1) {
         using namespace ngc;
-        auto options = configuration(peer);
+        auto options = configuration(peer, host);
         options.mode = window_transport::Mode::Shared;
         std::optional<WindowObserver> observer;
         const bool partial = scenario == WindowCase::FrontendLoss || scenario == WindowCase::PrivateStop;
@@ -1595,7 +1674,11 @@ sub _tool_change[#tool_number] {
         auto &backend = runtime.endpoint();
         ExecutorDemandController demand(backend);
         BackendLifecycleController lifecycle(runtime, demand);
-        require(lifecycle.startAndEnable(1).has_value(), "shared Machine driver power on");
+        const auto enabled = lifecycle.startAndEnable(1);
+        require(enabled.has_value(), enabled ? "" : enabled.error());
+        if (!host.empty()) {
+            checkRealtimePeer(host);
+        }
         PreparedGeometryForwardChannel forward;
         GeometryFeedbackChannel feedback;
         std::atomic<bool> cancelled{false};
@@ -1993,11 +2076,20 @@ sub _tool_change[#tool_number] {
                 require(commands.tryPush(Stop{}), "Stop pending publication");
                 interrupted = true;
             } else if (!interrupted && stats.enteredChunks) {
+                if (!host.empty()) {
+                    require(backend.planningWindows()->ownership() == WindowOwnership::Windows, "expected active shared ownership");
+                }
                 if (protection) {
                     interruptProtection();
                     return;
                 }
-                if (pressure || scenario == WindowCase::Recovery) {
+                if (scenario == WindowCase::MovingStop) {
+                    if (snapshot.commanded.velocity.x <= 0.01) {
+                        std::this_thread::sleep_for(200us);
+                        continue;
+                    }
+                    require(commands.tryPush(Stop{}), "Stop moving shared window");
+                } else if (pressure || scenario == WindowCase::Recovery) {
                     // Stop consuming every ordered channel. Only the ordinary
                     // snapshot mailbox remains active while the peer runs.
                     const auto until = std::chrono::steady_clock::now() + 8s;
@@ -2042,8 +2134,17 @@ sub _tool_change[#tool_number] {
             require(stats.failedRests == 1 && stats.fence == EpochResult::PlanningFailed && completed < 8
                 && controller.error() == "Machine preparation failed" && controller.stoppedPosition()
                 && controller.stoppedPosition()->x == snapshot.commanded.position.x, "Machine protected failure");
+        } else if (scenario == WindowCase::MovingStop) {
+            require(controller.state() == ProgramExecutionState::StopComplete && stats.fence == EpochResult::Stopped
+                && controller.stoppedPosition() && controller.stoppedPosition()->x > 0 && controller.stoppedPosition()->x < 1.2
+                && completed < lines && snapshot.commanded.velocity.x == 0, "moving Stop must fence at partial rest");
         } else {
             require(controller.state() == ProgramExecutionState::StopComplete && !activated && !completed, "Stop cannot credit pending publication");
+        }
+        if (!host.empty()) {
+            require(stats.epoch == 1 && backend.planningWindows()->ownership() == WindowOwnership::Legacy
+                && backend.planningWindows()->deliveryDrained(), "RT epoch did not return ownership and drain");
+            checkRealtimeTiming(runtime);
         }
         require(lifecycle.disableAndStop().has_value(), "Machine window shutdown");
     }
@@ -2058,7 +2159,7 @@ sub _tool_change[#tool_number] {
         if (!frontend) {
             close(ready[0]);
             try {
-                testWindowDriver(peer, WindowCase::FrontendLoss, ready[1]);
+                testWindowDriver(peer, WindowCase::FrontendLoss, {}, ready[1]);
             } catch (const std::exception &error) {
                 std::cerr << error.what() << '\n';
             }
@@ -2154,6 +2255,22 @@ sub _tool_change[#tool_number] {
 
 int main(const int argc, char **argv) {
     try {
+        if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--windows-realtime") {
+            const auto host = std::filesystem::absolute(argc == 4 ? argv[3] : NGC_TEST_DIR "/ipc_test_peer.toml");
+            std::cout << "Shared RT Program and MDI power cycles\n";
+            testWindowSession(argv[1], host);
+            std::cout << "Shared RT ordered pressure\n";
+            testWindowDriver(argv[1], WindowCase::Pressure, host);
+            std::cout << "Shared RT supply recovery\n";
+            testWindowDriver(argv[1], WindowCase::Recovery, host);
+            std::cout << "Shared RT protected planning failure\n";
+            testWindowDriver(argv[1], WindowCase::Failure, host);
+            std::cout << "Shared RT moving Stop\n";
+            testWindowDriver(argv[1], WindowCase::MovingStop, host);
+            std::cout << "Machine IPC shared RT execution passed\n";
+
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
             testSharedManagerLoss(argv[1], false);
             testSharedManagerLoss(argv[1], true);
@@ -2182,7 +2299,7 @@ int main(const int argc, char **argv) {
                     && (std::string_view(argv[2]) == "--realtime"
                         || std::string_view(argv[2])
                             == "--simulated-udp-only")),
-            "ngc_ipc_tests requires the peer executable path and optional --realtime, --window-manager, --windows-only or --simulated-udp-only");
+            "ngc_ipc_tests requires the peer executable path and optional --realtime, --windows-realtime [host.toml], --window-manager, --windows-only or --simulated-udp-only");
         const std::filesystem::path peer = argv[1];
         if (argc == 3
             && std::string_view(argv[2])

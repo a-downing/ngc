@@ -2,7 +2,7 @@
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Phase 5](atomic_planning_phase5.md)
 
-[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. [Stage 6.8c.1](#stage-68c1-ordered-delivery-under-pressure), [6.8c.2](#stage-68c2-private-upload-and-finish-interruption) and [6.8c.3](#stage-68c3-protected-failure-interruption-and-shutdown) exercise delivery, upload and protected failure interruptions across processes. Earlier sections describe the boundaries at their respective stages.
+[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. [Stage 6.8c.1](#stage-68c1-ordered-delivery-under-pressure), [6.8c.2](#stage-68c2-private-upload-and-finish-interruption) and [6.8c.3](#stage-68c3-protected-failure-interruption-and-shutdown) exercise delivery, upload and protected failure interruptions across processes. [Stage 6.8d.1](#stage-68d1-configured-shared-rt-execution) verifies shared execution under configured Linux RT hosting. Earlier sections describe the boundaries at their respective stages.
 
 ## Stage 6.1 portable transport contract
 
@@ -408,3 +408,70 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 | Complete permitted suite | 146.60 s | 146.58 s |
 
 After removing elapsed times, `/tmp/ngc68c3-release1.log` and `/tmp/ngc68c3-release2.log` each matched the corresponding 6.8c.2 log in full. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No configured RT-host test, physical Mesa execution, hardware command or commissioning was performed.
+
+## Stage 6.8d.1 configured shared RT execution
+
+Stage 6.8d has two independent checks. The first requires uninterrupted timing evidence and fault-free hosted shutdown, including when the planner fails. The second must deliberately violate a deadline and observe the executor fault and immediate output response. A planning failure is a controlled route to verified rest. It cannot stand in for a servo deadline fault.
+
+### Host and startup
+
+Use the [Linux instructions](linux_build.md#shared-planning-windows-on-a-configured-rt-host) for the opt-in `--windows-realtime [host.toml]` command. The [IPC tests](../src/IpcTests.cpp) run against a separate hardware-free peer through ExternalExecutorRuntime with shared ABI 13. The handshake covers the generated Machine fixture, host file and Machine servo period. The test omits `--non-realtime` and uses neither the observer pipe nor capture delays. The legacy `--realtime` command, ordinary CTest and application defaults remain independent.
+
+The test inspects the sole child of the launching thread through procfs and Linux scheduling queries after each power-on. It requires a locking policy, VmLck at least as large as the IPC region, exactly one FIFO servo pinned to the requested CPU at the configured priority and exclusion of that CPU from peer housekeeping. The host uses `mlockall(MCL_CURRENT | MCL_FUTURE)` before creating the thread. VmLck measures the locked total. It cannot establish which stack addresses the startup code touches.
+
+Inspection of the original Clang Release peer found that the fixed-stride volatile writes in [RealtimeHost.cpp](../src/RealtimeHost.cpp) had become adjacent stack bytes. Startup now uses the runtime Linux page size and touches the last byte as well, covering an unaligned 128 KiB region. Check the optimized peer with the following command.
+
+```bash
+objdump -Cd build/ngc_ipc_test_peer.exe | grep -A70 '^0.*<ngc::configureCurrentRealtimeThread('
+```
+
+On this x86-64 build the function reserves 0x20088 bytes, calls getpagesize, stores at the indexed stack address up to the 0x20000 bound and writes the last byte at stack offset 0x2007f before pthread_setschedparam. Successful startup passes that code before the servo signals readiness. This is build-specific evidence. There is no added servo-cycle instrumentation.
+
+### Shared execution and timing evidence
+
+- Two power cycles each run Program, M0, Resume and MDI. M0 requires acknowledged legacy ownership. Both epochs require their own completed fence, drained delivery, terminal rest and programmed endpoint. Power-off removes the connection-specific endpoint.
+- The pressure case withholds ordered reads after entry, then reconciles all 1,100 commands in one window. The recovery case withholds service through a supply rest and requires restart activation and all eight commands through X = 1.2.
+- A prepared stream failure after entry requires one verified failed rest, the original cause, matching stationary position, partial command completion and PlanningFailed. A separate Stop follows observed forward motion and requires a partial stationary position and Stopped.
+- The driver cases check active window ownership, epoch drain, zero live tickets and return to legacy ownership. Each connection closes through checked Disabled shutdown. The timing reader checks consecutive summaries from tick one and waits for a further publication after motion drains. Gaps, failed publications, I/O faults, negative slack, missed deadlines and skipped periods fail verification. Timing covers the reported intervals through motion, excluding any unreported shutdown remainder.
+
+The test host ran `6.18.40-rt6-arch2-3-rt-lts` with PREEMPT_RT active, an RT priority limit of 98, unlimited memlock and no effective capabilities. CPUs 6, 7, 14 and 15 were isolated. The generated peer fixture names housekeeping CPU 3. A temporary copy selected isolated CPU 15 with sibling 7 also isolated, FIFO 98 and locking enabled. The Machine period was 1 ms. No persistent host settings changed.
+
+```bash
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-realtime /tmp/ngc68d1-host.toml
+```
+
+All six connections passed. The peer locked 30,156–30,160 KiB. Across 9,800 reported ticks there were zero misses and zero skipped periods. The run log is `/tmp/ngc68d1-rt.log`.
+
+| Connection | Ticks | Maximum wake lateness (ns) | Maximum execution (ns) | Minimum slack (ns) |
+| --- | ---: | ---: | ---: | ---: |
+| Program and MDI, first | 1,400 | 16,017 | 5,059 | 982,225 |
+| Program and MDI, second | 1,400 | 12,536 | 4,409 | 983,147 |
+| Ordered pressure | 4,200 | 16,277 | 4,398 | 982,210 |
+| Supply recovery | 1,800 | 11,934 | 4,549 | 987,304 |
+| Protected planning failure | 900 | 16,021 | 3,888 | 982,146 |
+| Moving Stop | 100 | 12,666 | 6,772 | 982,795 |
+
+The default invocation without a host argument also passed all six connections on CPU 3 at FIFO 98 with 30,156–30,160 KiB locked. Its 9,800 reported ticks had zero missed deadlines, zero skipped periods and a minimum slack of 754,981 ns. CPU 3 is in the housekeeping set. See `/tmp/ngc68d1-rt-default.log` for this separate run.
+
+Two negative launches used process-local `prlimit --memlock=0:0` and `prlimit --rtprio=0:0` separately. Both returned exit 1 at the first power-on. The peer reported failure of memory locking and FIFO setup respectively. These observations qualify the exercised paths on this host only. They do not establish a worst-case execution bound.
+
+### Remaining Stage 6.8d.2 deadline fault
+
+Induce a missed deadline during confirmed shared motion using hardware-free test infrastructure only. Require negative timing slack and skipped-period evidence, the specific hosted deadline fault, immediate application of the safe output image before another ordinary tick, no catch-up motion or false successful epoch, and checked teardown with the appropriate fault disposition. Distinguish the immediate output observation from the later shutdown safe-output acknowledgement. Preserve the ordinary-only restriction on the 6.8c.3 capture delays. Full RT acceptance remains open. Physical selection stays disabled for shared windows.
+
+### Ordinary Linux Release verification
+
+Two consecutive Clang/Ninja Release runs with simulated UDP loopback access each passed 18 of 21 permitted tests.
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.26 s | 50.28 s |
+| `ngc_ipc_window_tests` | 45.86 s | 45.85 s |
+| `ngc_ipc_tests` | 42.71 s | 42.71 s |
+| Complete permitted suite | 146.62 s | 146.58 s |
+
+After removing elapsed times, `/tmp/ngc68d1-release1.log` and `/tmp/ngc68d1-release2.log` matched the corresponding 6.8c.3 logs in full. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No physical Mesa execution, hardware command or commissioning was performed.

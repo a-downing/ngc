@@ -425,19 +425,45 @@ shootdown IPIs, kernel memory-management contention, or firmware latency.
 Avoid unbounded memory churn on the production host and retain the watchdog as
 the final safety response.
 
-`ngc_ipc_test_peer` is a hardware-free test fixture, not a selectable Machine
-backend. Run the ordinary portable IPC suite with:
+`ngc_ipc_test_peer` is a hardware-free test fixture. Run the ordinary Linux
+IPC suite with the following command.
 
 ```bash
 ./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe
 ```
 
-On a configured RT development host, exercise the same Machine-session path with
-RT hosting enabled:
+On a configured RT development host, exercise the legacy Machine session with
+RT hosting enabled.
 
 ```bash
 ./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --realtime
 ```
+
+### Shared planning windows on a configured RT host
+
+Run [Stage 6.8d.1](atomic_planning_phase6.md#stage-68d1-configured-shared-rt-execution)
+separately from ordinary CTest. Use the hardware-free test peer only. The
+optional final argument selects a host TOML file. Omission uses the generated
+`build/test-fixtures/ipc_test_peer.toml` (CPU 3, FIFO 98, locked memory).
+Check the CPU allocation and limits first. On the isolated CPU 15 host
+described above, use a temporary fixture for this run.
+
+```bash
+cmake --build build --target ngc_ipc_tests ngc_ipc_test_peer
+host=$(mktemp --suffix=.toml)
+printf '%s\n' '[runtime]' 'realtime_cpu = 15' 'realtime_priority = 98' 'lock_memory = true' > "$host"
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-realtime "$host"
+```
+
+This command uses the generated Machine fixture and requires Linux procfs
+access to the child and its threads. Each peer must run one pinned FIFO
+servo with the requested priority, exclude housekeeping from that CPU and
+show locked memory. A startup error, policy mismatch, timing gap, missed
+deadline or failed shutdown fails the run. The output includes the locked
+size and timing extrema for each connection. These cases cover successful
+hosting including controlled Stop and a protected planning failure.
+Deliberate deadline overruns and verification of the immediate safe output
+image remain separate.
 
 ## Mesa 7I96 development network
 
