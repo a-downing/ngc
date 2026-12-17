@@ -137,7 +137,7 @@ namespace ngc::window_transport {
     }
 
     bool FrontendBackend::serviceFrontend() {
-        if (m_lost || !std::holds_alternative<std::monostate>(m_delivery)) {
+        if (m_lost || (m_connected && !m_connected()) || !std::holds_alternative<std::monostate>(m_delivery)) {
             disconnect();
             return false;
         }

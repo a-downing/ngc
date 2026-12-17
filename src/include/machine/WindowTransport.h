@@ -4,15 +4,14 @@
 #include <cmath>
 #include <limits>
 
-#include "machine/IpcProtocol.h"
+#include "machine/IpcRing.h"
+#include "machine/SharedLatestValueMailbox.h"
 #include "machine/PlanningWindowBackend.h"
 
 namespace ngc::window_transport {
     using Pool = PlanningWindowPool;
     using Sequence = std::uint64_t;
 
-    // Native ABI for the proposed extension. The running legacy region is
-    // unchanged until both process endpoints implement the handshake.
     inline constexpr std::uint32_t ABI = 13;
     enum class Mode : std::uint32_t { Legacy, Shared };
 

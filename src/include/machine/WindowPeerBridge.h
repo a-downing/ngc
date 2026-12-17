@@ -21,6 +21,9 @@ namespace ngc::window_transport {
         // At most one record per channel per pass, plus both return cells.
         // False indicates a terminal transport error, never ordinary pressure.
         bool service(Ingress ingress);
+        // Stop may seal before the host can publish a queued legacy item.
+        // Consume its wire index without generating a core event.
+        bool abandonLegacy(EpochId epoch) noexcept;
         void closeWriter() noexcept;
         // After the last core access only. Continue output service while
         // connected. A lost connection may discard undelivered records.
@@ -39,6 +42,7 @@ namespace ngc::window_transport {
         EpochId m_epoch = 0;
         Status m_writeError = Status::Ok;
         Sequence m_consumed = 0;
+        Sequence m_abandoned = 0;
         Sequence m_lastRequest = 0;
         Sequence m_lastFailure = 0;
         EpochId m_latchedEpoch = 0;

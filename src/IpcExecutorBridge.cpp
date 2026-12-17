@@ -4,35 +4,47 @@
 
 #include "ExecutionItemOperations.h"
 #include "machine/BackendLifecycleController.h"
+#include "machine/WindowPeerBridge.h"
 
 namespace ngc {
     IpcExecutorBridge::IpcExecutorBridge(
         IpcSharedRegion &region,
         BackendRuntime &runtime,
         MotionBackend &backend,
-        IpcExecutorPolicy *policy) noexcept
+        IpcExecutorPolicy *policy, window_transport::PeerBridge *windows) noexcept
         : m_region(region),
           m_runtime(runtime),
           m_backend(backend),
           m_demand(backend),
           m_demandConsumer(region.demand),
           m_snapshotProducer(region.snapshots),
-          m_policy(policy) { }
+          m_policy(policy), m_windows(windows) { }
 
-    bool IpcExecutorBridge::service(const bool consume) noexcept {
+    bool IpcExecutorBridge::service(const bool consume) {
         auto progressed = publishOutputs();
         if (consume) {
             progressed = submitInputs() || progressed;
+            if (m_windows && !m_failed && !m_windows->service({m_acceptedItems, m_acceptedControls})) {
+                m_failed = true;
+            }
         }
 
         return progressed;
     }
 
     BackendStopResult IpcExecutorBridge::shutdown() {
+        if (m_windows) {
+            m_windows->closeWriter();
+        }
         BackendLifecycleController lifecycle(m_runtime, m_demand);
         static_cast<void>(lifecycle.disableAndStop());
 
-        return m_runtime.stop();
+        auto stopped = m_runtime.stop();
+        if (m_windows) {
+            m_windows->quiesce();
+        }
+
+        return stopped;
     }
 
     std::uint64_t IpcExecutorBridge::completedControls() const noexcept {
@@ -121,6 +133,9 @@ namespace ngc {
             }
             const auto result = m_backend.tryPublish(*m_pendingItem);
             if (result == PublishResult::Published) {
+                if (!window_transport::advance(m_acceptedItems)) {
+                    m_failed = true;
+                }
                 if (m_policy != nullptr) {
                     m_policy->executionItemPublished();
                 }
@@ -128,14 +143,19 @@ namespace ngc {
                 m_pendingItemPrepared = false;
                 progressed = true;
             } else if (result == PublishResult::Invalid
-                       && !m_pendingEvent.has_value()) {
+                       && (m_windows || !m_pendingEvent.has_value())) {
                 if (m_policy != nullptr) {
                     m_policy->executionItemRejected();
                 }
-                m_pendingEvent = ChunkRejected{
-                    execution_item::epoch(*m_pendingItem),
-                    execution_item::id(*m_pendingItem),
-                };
+                const auto epoch = execution_item::epoch(*m_pendingItem);
+                if (m_windows) {
+                    // A synthetic rejection would corrupt the core's delivery counts.
+                    if (!m_windows->abandonLegacy(epoch)) {
+                        m_failed = true;
+                    }
+                } else {
+                    m_pendingEvent = ChunkRejected{epoch, execution_item::id(*m_pendingItem)};
+                }
                 m_pendingItem.reset();
                 m_pendingItemPrepared = false;
                 progressed = true;
@@ -152,6 +172,9 @@ namespace ngc {
         if (m_pendingControl.has_value()
             && m_backend.trySubmit(*m_pendingControl)
                 == SubmitResult::Submitted) {
+            if (!window_transport::advance(m_acceptedControls)) {
+                m_failed = true;
+            }
             m_pendingControl.reset();
             progressed = true;
         }

@@ -14,6 +14,8 @@ namespace ngc {
         std::filesystem::path peerExecutable;
         IpcIdentity identity{};
         IpcIdentity peerExpectedIdentity{};
+        double servoPeriod = 0.001;
+        window_transport::Mode mode = window_transport::Mode::Legacy;
         std::chrono::milliseconds handshakeTimeout{2000};
         std::chrono::milliseconds shutdownTimeout{2000};
         std::vector<std::string> peerArguments;

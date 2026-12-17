@@ -74,6 +74,7 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
             .peerExecutable = backend.executable,
             .identity = identity,
             .peerExpectedIdentity = identity,
+            .servoPeriod = backend.servoPeriod,
             .peerArguments = {
                 "--machine-configuration",
                 backend.machineConfiguration.string(),

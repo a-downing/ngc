@@ -11,10 +11,11 @@
 #include "machine/MotionBackend.h"
 #include "machine/RealtimeTiming.h"
 #include "machine/SharedLatestValueMailbox.h"
+#include "machine/WindowTransport.h"
 
 namespace ngc {
     inline constexpr std::uint64_t IPC_MAGIC = 0x4e47435f49504331ULL;
-    inline constexpr std::uint32_t IPC_ABI_VERSION = 12;
+    inline constexpr std::uint32_t IPC_ABI_VERSION = window_transport::ABI;
     inline constexpr std::size_t IPC_EXECUTION_CAPACITY = 8;
     inline constexpr std::size_t IPC_CONTROL_CAPACITY = 16;
     inline constexpr std::size_t IPC_EVENT_CAPACITY = 64;
@@ -41,6 +42,7 @@ namespace ngc {
         SessionGeneration,
         EpochGeneration,
         AuthorityGeneration,
+        WindowContract,
     };
 
     struct IpcIdentity {
@@ -61,16 +63,6 @@ namespace ngc {
         std::uint32_t failureReason = 0;
         std::uint32_t faultCode = 0;
         std::uint32_t status = 0;
-    };
-
-    template<typename T, std::size_t Capacity>
-    struct IpcRingStorage {
-        static_assert(Capacity > 0);
-        static_assert(std::is_trivially_copyable_v<T>);
-
-        alignas(64) std::uint32_t head = 0;
-        alignas(64) std::uint32_t tail = 0;
-        alignas(T) std::array<std::array<std::byte, sizeof(T)>, Capacity + 1> values{};
     };
 
     struct IpcSharedRegion {
@@ -98,6 +90,10 @@ namespace ngc {
         IpcRingStorage<
             RealtimeTimingSummary,
             IPC_REALTIME_TIMING_CAPACITY> realtimeTiming;
+        std::array<std::uint32_t, 4> capacities{};
+        window_transport::Handshake offer{};
+        window_transport::Handshake answer{};
+        window_transport::Channels windows;
     };
 
     static_assert(std::is_standard_layout_v<IpcSharedRegion>);
@@ -144,43 +140,18 @@ namespace ngc {
         };
     }
 
-    template<typename T, std::size_t Capacity>
-    bool ipcTryPush(IpcRingStorage<T, Capacity> &ring, const T &value) noexcept {
-        auto head = std::atomic_ref(ring.head);
-        auto tail = std::atomic_ref(ring.tail);
-        const auto current = head.load(std::memory_order_relaxed);
-        const auto next = current + 1 == Capacity + 1 ? 0 : current + 1;
-        if (next == tail.load(std::memory_order_acquire)) {
-            return false;
-        }
-
-        std::memcpy(ring.values[current].data(), &value, sizeof(T));
-        head.store(next, std::memory_order_release);
-
-        return true;
-    }
-
-    template<typename T, std::size_t Capacity>
-    bool ipcTryPop(IpcRingStorage<T, Capacity> &ring, T &value) noexcept {
-        auto head = std::atomic_ref(ring.head);
-        auto tail = std::atomic_ref(ring.tail);
-        const auto current = tail.load(std::memory_order_relaxed);
-        if (current == head.load(std::memory_order_acquire)) {
-            return false;
-        }
-
-        std::memcpy(&value, ring.values[current].data(), sizeof(T));
-        tail.store(current + 1 == Capacity + 1 ? 0 : current + 1,
-                   std::memory_order_release);
-
-        return true;
-    }
+    inline constexpr std::array<std::uint32_t, 4> IPC_CAPACITIES{
+        IPC_EXECUTION_CAPACITY, IPC_CONTROL_CAPACITY, IPC_EVENT_CAPACITY, IPC_REALTIME_TIMING_CAPACITY,
+    };
 
     inline void initializeIpcSharedRegion(IpcSharedRegion &region, const IpcIdentity identity,
-                                          const std::uint32_t frontendProcessId) noexcept {
+                                          const std::uint32_t frontendProcessId, const window_transport::Handshake &offer) noexcept {
         std::memset(&region, 0, sizeof(region));
         initializeSharedLatestValueMailbox(region.demand);
         initializeSharedLatestValueMailbox(region.snapshots);
+        initializeSharedLatestValueMailbox(region.windows.snapshots);
+        region.offer = offer;
+        region.capacities = IPC_CAPACITIES;
         region.magic = IPC_MAGIC;
         region.abiVersion = IPC_ABI_VERSION;
         region.regionSize = sizeof(IpcSharedRegion);
@@ -205,7 +176,7 @@ namespace ngc {
         if (region.abiVersion != IPC_ABI_VERSION) {
             return IpcRejection::AbiVersion;
         }
-        if (region.regionSize != sizeof(IpcSharedRegion)
+        if (region.capacities != IPC_CAPACITIES || region.regionSize != sizeof(IpcSharedRegion)
             || region.executionItemSize != sizeof(ExecutionItem)
             || region.controlRequestSize != sizeof(ControlRequest)
             || region.executorDemandSize != sizeof(ExecutorDemand)

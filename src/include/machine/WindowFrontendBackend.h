@@ -1,5 +1,7 @@
 #pragma once
 
+#include <functional>
+
 #include "machine/WindowFrontendProxy.h"
 
 namespace ngc::window_transport {
@@ -22,6 +24,7 @@ namespace ngc::window_transport {
         WindowOwnership m_owner = WindowOwnership::Legacy;
         FrontendProxy::Delivery m_delivery;
         bool m_lost = false;
+        std::function<bool()> m_connected;
 
         bool acknowledge(const Reply &reply);
         Status finish(Pool::Handle handle, bool cancel);
@@ -37,8 +40,8 @@ namespace ngc::window_transport {
         }
 
     public:
-        FrontendBackend(MotionBackend &legacy, Channels &channels, Connection connection, const Handshake &peer)
-            : m_legacy(legacy), m_connection(connection), m_proxy(channels, connection, peer) { }
+        FrontendBackend(MotionBackend &legacy, Channels &channels, Connection connection, const Handshake &peer, std::function<bool()> connected = {})
+            : m_legacy(legacy), m_connection(connection), m_proxy(channels, connection, peer), m_connected(std::move(connected)) { }
         void disconnect();
 
         PlanningWindowBackend *planningWindows() noexcept override { return this; }

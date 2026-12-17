@@ -142,6 +142,11 @@ namespace ngc::window_transport {
         m_handoff = false;
     }
 
+    bool PeerBridge::abandonLegacy(EpochId epoch) noexcept {
+        return epoch && (m_windows.closed(epoch) || m_windows.closing.load(std::memory_order_acquire) == epoch)
+            && advance(m_abandoned);
+    }
+
     void PeerBridge::dispatch(Ingress ingress) {
         if (!m_request) {
             Request request;
@@ -159,7 +164,11 @@ namespace ngc::window_transport {
         }
 
         const auto &r = *m_request;
-        if (r.legacyItemsThrough > ingress.legacyItems || r.controlsThrough > ingress.controls) {
+        if (ingress.legacyItems > UINT64_MAX - m_abandoned) {
+            m_failed = true;
+            return;
+        }
+        if (r.legacyItemsThrough > ingress.legacyItems + m_abandoned || r.controlsThrough > ingress.controls) {
             return;
         }
         const auto epoch = r.epoch;

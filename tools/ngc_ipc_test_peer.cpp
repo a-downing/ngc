@@ -543,6 +543,7 @@ namespace {
 
     struct LoadedExecutorConfiguration {
         ngc::HostedExecutorRuntimeConfiguration runtime;
+        std::optional<ngc::TrajectoryLimits> limits;
         std::uint64_t fingerprint = 0;
     };
 
@@ -550,6 +551,7 @@ namespace {
         const Options &options) {
         auto runtimeConfiguration =
             ngc::HostedExecutorRuntimeConfiguration{};
+        std::optional<ngc::TrajectoryLimits> limits;
         auto machineFingerprint = std::uint64_t{0};
         if (options.machineConfiguration.has_value()) {
             const auto configuration =
@@ -560,6 +562,7 @@ namespace {
                     "failed to load machine configuration: "
                     + configuration.error());
             }
+            limits = configuration->trajectory;
             runtimeConfiguration =
                 ngc::hostedExecutorRuntimeConfiguration(
                     *configuration);
@@ -609,6 +612,7 @@ namespace {
 
         return {
             .runtime = std::move(runtimeConfiguration),
+            .limits = limits,
             .fingerprint = fingerprint,
         };
     }
@@ -633,7 +637,10 @@ namespace {
         }
 
         return ngc::runIpcExecutorPeer(
-            options.ipc, loaded.fingerprint, [&] {
+            options.ipc, loaded.fingerprint, loaded.runtime.servoPeriod, loaded.limits ? &*loaded.limits : nullptr, [&] {
+                if (options.ipc.mode == ngc::window_transport::Mode::Shared) {
+                    loaded.runtime.windowSession = options.ipc.connection;
+                }
                 auto triggeredInputs =
                     std::make_unique<TemporaryTriggeredInputs>(
                         options.simulatedUdp,

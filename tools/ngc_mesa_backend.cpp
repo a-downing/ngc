@@ -327,7 +327,7 @@ namespace {
                 machine->machineExecutor->servoPeriod);
 
         return ngc::runIpcExecutorPeer(
-            options.ipc, fingerprint, [&] {
+            options.ipc, fingerprint, machine->machineExecutor->servoPeriod, nullptr, [&] {
                 auto openedTransport = ngc::mesa::Lbp16UdpTransport::open({
                     .address = mesa.address,
                     .timeout = options.timeout,

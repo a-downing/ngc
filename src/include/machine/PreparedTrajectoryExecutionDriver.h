@@ -311,6 +311,8 @@ namespace ngc {
               m_cancelled(cancelled), m_planner(limits, rollingTarget), m_windows(backend.planningWindows()) { }
 
         bool begin(const GeometryEpoch epoch = 1, const position_t &position = {}) {
+            // External window endpoints live for one powered connection.
+            m_windows = m_backend.planningWindows();
             if (windowOutstanding() || (m_windows && m_windows->ownership() != WindowOwnership::Legacy)) {
                 return false;
             }

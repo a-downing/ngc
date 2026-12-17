@@ -226,6 +226,7 @@ namespace {
                 options.peer),
             .identity = identity,
             .peerExpectedIdentity = identity,
+            .servoPeriod = machine->machineExecutor->servoPeriod,
             .handshakeTimeout = 5s,
             .shutdownTimeout = 5s,
             .peerArguments = {

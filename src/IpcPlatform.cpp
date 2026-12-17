@@ -8,6 +8,7 @@
 #include <format>
 #include <stdexcept>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -81,6 +82,11 @@ namespace ngc::ipc_detail {
         impl->descriptor = shm_open(impl->name.c_str(), O_RDWR, 0600);
         if (impl->descriptor < 0) {
             throw posixError("shm_open open");
+        }
+        struct stat info{};
+        if (fstat(impl->descriptor, &info) != 0 || info.st_size != static_cast<off_t>(size)) {
+            ::close(impl->descriptor);
+            throw std::runtime_error("incompatible IPC mapping size");
         }
         impl->data = mmap(
             nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED,

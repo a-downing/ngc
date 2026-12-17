@@ -2225,7 +2225,7 @@ sub _tool_change[#tool_number] {
         ngc::HostedExecutorRuntimeConfiguration configuration;
         ngc::HostedExecutorRuntime runtime(configuration);
         auto region = std::make_unique<ngc::IpcSharedRegion>();
-        ngc::initializeIpcSharedRegion(*region, {}, 1);
+        ngc::initializeIpcSharedRegion(*region, {}, 1, {{1, ngc::window_transport::Mode::Legacy, 0.001}});
         ngc::IpcExecutorBridge bridge(*region, runtime, runtime.endpoint());
 
         // Leave observations unread while lifecycle demands cross the bridge.

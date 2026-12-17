@@ -2,6 +2,8 @@
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Phase 5](atomic_planning_phase5.md)
 
+[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. Earlier sections describe the boundaries at their respective stages.
+
 ## Stage 6.1 portable transport contract
 
 [WindowTransport.h](../src/include/machine/WindowTransport.h) defines a proposed ABI 13 extension. The [portable transport tests](../src/WindowTransportTests.cpp) and the Stage 6.2 pool use its records and transfer rules in process. The running Linux region remains ABI 12. Adopt the new layout together on both ends when the proxy and peer implement it. Keep legacy execution the default. Shared Simulation has its own selection.
@@ -197,3 +199,52 @@ The [portable tests](../src/PlanningWindowPoolTests.cpp) step the production exe
 The Windows Release build passed all 14 tests twice consecutively with `ctest --test-dir build -C Release --output-on-failure` (29.14 s and 28.69 s).
 
 Windows verification is in process. It provides no Linux hosted scheduling, cross-process Machine IPC, process-loss, deadline or hardware evidence. Machine acceptance still requires the hardware-free Linux IPC peer. Simulation results do not validate Machine.
+
+## Stage 6.8a live Linux Machine connection
+
+The [accepted Machine boundary](atomic_planning_windows.md#machine-ipc-and-simulation) requires one publisher per side, executable verification in the peer and the same core selection rules used by the portable path. Wiring just the new rings or just a hosted core would leave no way to verify the ownership transfers. This part therefore runs from a real [external runtime](../src/ExternalExecutorRuntime.cpp) through an independent [hardware-free process](../tools/ngc_ipc_test_peer.cpp) to a ticking [hosted core](../src/HostedExecutorRuntime.cpp). It includes direct MachineSession Program and MDI operations. Application selection, broader fault injection and configured RT acceptance remain separate.
+
+### Connection and lifetime
+
+- Rebuild both endpoints. [ABI 13](../src/include/machine/IpcProtocol.h) includes both channel sets in every mapping. The peer checks the backing object size before mapping. Both endpoints check the base layout, capacities and identity, then compare the offer or answer against their own contract, connection ID, mode and servo period. The frontend issues a fresh ID even across failed starts. Both snapshot mailboxes are initialized after clearing storage.
+- Legacy is the default. Set `ExternalExecutorRuntimeConfiguration::mode` to `window_transport::Mode::Shared` with the Machine servo period for the hardware-free peer. The peer requires machine configuration and binds its own trajectory limits. The physical peer advertises no shared support and rejects that request before invoking its runtime factory. No application or physical configuration opts in.
+- MachineSession takes a reference to the motion endpoint before power-on. Its address stays fixed. The driver obtains the current window interface at epoch start. The frontend destroys its adapter before unmapping. Never carry a window interface, generation or in-flight reply into a new mapping.
+- The session publisher uses the adapter for all shared-connection wire items, controls and legacy events. Local interrupted-Resume refusals stay outside both transport counts. The regular observation consumer reads only execution snapshots. The window proxy reads its separate stationary evidence. Demand and emergency stop bypass both publication and ordered delivery.
+
+### Peer service and teardown
+
+The [host bridge](../src/IpcExecutorBridge.cpp) services ordinary outputs, demand and bounded legacy ingress, then one [window bridge](../src/WindowPeerBridge.cpp) pass. It counts successful core ingress independently of frontend enqueue. A pending item still blocks a later handoff. If Stop seals first, the host can discard a rejected item from that closing or sealed epoch. The bridge accounts for its wire index separately so the next registration can progress. Injecting a synthetic rejection into the core event sequence could satisfy a later dependency early. An unexplained shared ingress rejection invalidates the connection.
+
+Only indexed packets and fixed records cross the mapping. The frontend retains exact geometry, associations and planner IDs. Finish confirms verification and submission. Core admission, activation, selected effects, retirement and independent storage returns retain their separate roles. Existing recovery and protected failure rules apply. The host adds no servo work beyond selecting the existing shared core mode.
+
+The session joins terminal acknowledgement and ordered drain before normal release. Connection shutdown closes the writer, disables and stops the runtime, then quiesces remaining pool ownership after the last servo access. A checked safe shutdown cannot settle missing logical effects. On process loss the frontend invalidates the proxy without waiting for a fence. The driver reports BackendUnavailable and the Machine session retains terminal Unavailable.
+
+### Linux regression coverage
+
+Run `ctest --test-dir build -R '^ngc_ipc_window_tests$' --output-on-failure`. The [Linux cases](../src/IpcTests.cpp) use the non-realtime hardware-free peer in another process. They check period and connection disagreement, default legacy mode, Stop overtaking legacy ingress, registration after abandonment, Program and MDI rollover, M0, power cycling, pending publication interruption and loss during motion. A single 1,100-marker window exceeds the eight-packet upload ring. The test withholds ordered reads through stationary observation, then requires every logical activation and completion through the 64-entry route ring. A separate starvation case requires supply rest, restart activation and the final commanded endpoint. Stream failure must finish the selected route and reconcile the failed rest before releasing the epoch.
+
+The portable pool and transport tests still supply deterministic interleavings, including blocked individual channels and both terminal observation orders. These in-process tests and Simulation provide no Linux process or scheduling evidence.
+
+### Remaining Stage 6.8 boundaries
+
+- Exercise the manager's asynchronous snapshot owner and complete service lifecycle with explicit shared selection in a hardware-free host. Include homing, jogging, probes, queued Hold and Resume at restart, and terminal Unavailable during a paused operation.
+- Add deterministic cross-process interruption points around Finish, failure latch and fence forwarding. Cover frontend disappearance during private upload, backend loss with blocked delivery and shutdown during active protection. Verify independent return observations and both terminal observation orders under forced pressure.
+- Separately validate the shared path on a configured Linux RT host, including locked memory and deadline faults. The existing optional `--realtime` run exercises the configured legacy manager path. Ordinary Linux success makes no realtime or physical hardware claim. Keep physical selection disabled.
+
+### Linux Release results
+
+A fresh Clang/Ninja Release build at `201b3bb` passed 16 of 19 permitted CTest entries before implementation. After the change, two consecutive runs passed 17 of 20 each (60.14 s and 60.19 s). Both runs passed the portable window tests, the legacy Linux IPC suite (42.71 s each) and the new hardware-free cross-process suite (9.64 s each).
+
+```bash
+ctest --test-dir "$build" -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+The excluded test invokes the physical Mesa executable even with configuration-only arguments. No physical executable was launched for Mesa. The sandbox initially denied the simulated UDP responder socket. The baseline and both reported runs used loopback access. No optional configured RT run, hardware operation, commissioning or deadline qualification was performed.
+
+The same three failures occurred before and after the change. The suites stop at their first failing assertion within each affected executable. Later cases in those executables remain unverified.
+
+- `ngc_tests` stops observing Simulation once the first continuous horizon appears. A temporary isolated diagnostic saw active motion at X = 0.00106667 at that point and X = 0.01215 later. The assertion requires X above 0.01 during its observation interval. This result depends on relative planning and motion timing.
+- `ngc_mesa_tests` expects a following-error fault immediately after changing the output command. The fixture supplies no intervening feedback sample after the stationary rebase. The adapter compares the sampled target, which still reflects the rebased position.
+- `ngc_physical_backend_tests` expects a fake startup Stop reply with control status 1 to fail. The current Huanyang write-control path checks transaction success and payload length without testing that status byte. Device semantics were not validated.
+
+These failures remain open. No existing assertion, physical behavior or Simulation timing was changed to obtain the IPC results.

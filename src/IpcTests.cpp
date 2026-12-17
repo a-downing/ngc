@@ -59,6 +59,7 @@ namespace {
             .peerExecutable = peer,
             .identity = configuredIdentity,
             .peerExpectedIdentity = configuredIdentity,
+            .servoPeriod = servoPeriod,
             .handshakeTimeout = 2s,
             .shutdownTimeout = 2s,
             .peerArguments = {
@@ -216,7 +217,7 @@ namespace {
 
     void testProtocolLayoutAndBoundedRings() {
         const auto region = std::make_unique<ngc::IpcSharedRegion>();
-        ngc::initializeIpcSharedRegion(*region, identity(), 42);
+        ngc::initializeIpcSharedRegion(*region, identity(), 42, {{1, ngc::window_transport::Mode::Legacy, 0.001}});
         require(ngc::validateIpcSharedRegion(*region, identity())
                     == ngc::IpcRejection::None,
                 "valid IPC region should pass its ABI and identity checks");
@@ -231,6 +232,10 @@ namespace {
                     && demand.mode == ngc::ExecutorDemandMode::Run,
                 "initialized IPC demand mailbox should transfer a coherent value");
 
+        ++region->capacities[0];
+        require(ngc::validateIpcSharedRegion(*region, identity()) == ngc::IpcRejection::RegionLayout,
+            "reject mismatched legacy capacity");
+        --region->capacities[0];
         ++region->abiVersion;
         require(ngc::validateIpcSharedRegion(*region, identity())
                     == ngc::IpcRejection::AbiVersion,
@@ -1239,6 +1244,276 @@ sub _tool_change[#tool_number] {
                 "Unavailable Machine session must reject motion admission");
     }
 
+    void testWindowHandshake(const std::filesystem::path &peer) {
+        using namespace ngc;
+        for (const bool stale : {false, true}) {
+            auto options = configuration(peer);
+            options.mode = window_transport::Mode::Shared;
+            if (stale) {
+                options.peerArguments.insert(options.peerArguments.end(), {"--connection", "99"});
+            } else {
+                options.servoPeriod *= 2;
+            }
+            ExternalExecutorRuntime runtime(std::move(options));
+            try {
+                runtime.start();
+            } catch (const std::runtime_error &) {
+                require(runtime.lastRejection() == IpcRejection::WindowContract && !runtime.connected(),
+                    "peer must reject an incompatible connection before Running");
+                continue;
+            }
+            throw std::runtime_error("peer accepted an incompatible window contract");
+        }
+
+        ExternalExecutorRuntime legacy(configuration(peer));
+        legacy.start();
+        require(!legacy.endpoint().planningWindows() && legacy.stop(), "legacy must remain the default");
+    }
+
+    void testWindowStopOvertakesLegacy(const std::filesystem::path &peer) {
+        using namespace ngc;
+        auto options = configuration(peer);
+        options.mode = window_transport::Mode::Shared;
+        ExternalExecutorRuntime runtime(std::move(options));
+        auto &backend = runtime.endpoint();
+        ExecutorDemandController demand(backend);
+        BackendLifecycleController lifecycle(runtime, demand);
+        require(lifecycle.startAndEnable(1).has_value(), "power for interrupted ingress");
+        auto &windows = *backend.planningWindows();
+        const auto serviceUntil = [&](auto done) {
+            const auto deadline = std::chrono::steady_clock::now() + 2s;
+            while (std::chrono::steady_clock::now() < deadline) {
+                ExecutionEvent event;
+                while (backend.tryTakeEvent(event)) {
+                    require(!std::holds_alternative<ChunkRejected>(event) && !std::holds_alternative<BackendUnavailable>(event),
+                        "abandoned ingress must not inject a rejection or invalidate the connection");
+                }
+                require(windows.serviceFrontend(), "service interrupted ingress");
+                if (done()) {
+                    return;
+                }
+                std::this_thread::sleep_for(200us);
+            }
+            throw std::runtime_error("interrupted legacy ingress blocked the next epoch");
+        };
+        for (EpochId epoch : {1, 2}) {
+            require(windows.registerEpoch(epoch, demand.lastGeneration()), "register before Stop");
+            serviceUntil([&] { return windows.registrationStatus() == PlanningWindowPool::Status::Ok; });
+            require(demand.request(epoch, ExecutorDemandMode::Run), "Run registered epoch");
+            const auto waitForDemand = [&] {
+                ExecutionSnapshot snapshot;
+                const auto deadline = std::chrono::steady_clock::now() + 2s;
+                while (std::chrono::steady_clock::now() < deadline) {
+                    if (backend.tryTakeSnapshot(snapshot) && snapshot.acknowledgedDemandGeneration == demand.lastGeneration()) {
+                        require(snapshot.demandAccepted, "demand rejected");
+                        return;
+                    }
+                    std::this_thread::sleep_for(200us);
+                }
+                throw std::runtime_error("demand did not bypass window service");
+            };
+            waitForDemand();
+            require(demand.request(epoch, ExecutorDemandMode::Stop), "Stop registered epoch");
+            waitForDemand();
+            if (epoch == 1) {
+                // The frontend has not acquired the seal. Model a delayed
+                // item reaching the host after independent protective demand.
+                require(backend.tryPublish(linearChunk(epoch, 1, 0, 0.1, 0.1)) == PublishResult::Published,
+                    "late legacy ingress must reach the wire");
+            }
+            ExecutionEpochFence fence;
+            serviceUntil([&] { return windows.pollFence(fence); });
+            require(fence.epoch == epoch && fence.result == EpochResult::Stopped && !fence.partial.chunk
+                && windows.deliveryDrained(), "stopped epoch drain");
+        }
+        require(lifecycle.disableAndStop().has_value(), "shutdown after interrupted ingress");
+    }
+
+    void testWindowSession(const std::filesystem::path &peer) {
+        using namespace ngc;
+        const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
+        auto options = configuration(peer);
+        options.mode = window_transport::Mode::Shared;
+        ExternalExecutorRuntime runtime(std::move(options));
+        MachineSession session(machine.unit, InterpretationMode::MachineRun, runtime, machine.trajectory);
+        auto &backend = runtime.endpoint();
+        for (int cycle = 0; cycle < 2; ++cycle) {
+            require(session.powerOn(), "power on shared Machine session");
+            auto *windows = backend.planningWindows();
+            require(windows && windows->referencePeriod() == machine.machineExecutor->servoPeriod, "missing shared endpoint");
+            ExecutionSnapshot snapshot;
+            for (const auto activity : {MachineActivity::Program, MachineActivity::Mdi}) {
+                session.presentationTracker().reset();
+                const auto program = activity == MachineActivity::Program
+                    ? "G20 G90 G64 P0.001\nG0 X0.1\nG1 X0.2 F60\nM0\nG0 X0.3\nM2\n"
+                    : "G20 G90 G64 P0.001\nG1 X0.4 F60\nM2\n";
+                const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{program, "ipc.ngc"}}, .activity = activity},
+                    snapshot.commanded.position);
+                require(epoch && session.driver().registering(), "Machine registration must start pending");
+                bool paused = false;
+                bool done = false;
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (!done && std::chrono::steady_clock::now() < deadline) {
+                    backend.tryTakeSnapshot(snapshot);
+                    const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                        [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) { });
+                    if (result.update.error) {
+                        throw std::runtime_error(*result.update.error);
+                    }
+                    if (result.update.state == ProgramOperationState::Paused && !paused) {
+                        require(windows->ownership() == WindowOwnership::Legacy && session.coordinator().commands().tryPush(Resume{}),
+                            "M0 waits for ordered return to legacy");
+                        paused = true;
+                    }
+                    done = result.update.state == ProgramOperationState::Completed;
+                    std::this_thread::sleep_for(200us);
+                }
+                const auto &stats = session.driver().planningDiagnostics().windows;
+                require(done && stats.epoch == *epoch && stats.terminalRests && stats.fence == EpochResult::Completed
+                    && windows->deliveryDrained() && paused == (activity == MachineActivity::Program)
+                    && std::abs(snapshot.commanded.position.x - (paused ? 0.3 : 0.4)) < 1e-8, "Machine epoch did not finish and drain");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+            }
+            require(session.powerOff() && !backend.planningWindows(), "shared Machine shutdown");
+        }
+    }
+
+    enum class WindowCase { Pressure, Recovery, Failure, Stop, Loss };
+
+    void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario) {
+        using namespace ngc;
+        auto options = configuration(peer);
+        options.mode = window_transport::Mode::Shared;
+        if (scenario == WindowCase::Loss) {
+            options.peerArguments.insert(options.peerArguments.end(), {"--exit-after-handshake-ms", "150"});
+        }
+        ExternalExecutorRuntime runtime(std::move(options));
+        auto &backend = runtime.endpoint();
+        ExecutorDemandController demand(backend);
+        BackendLifecycleController lifecycle(runtime, demand);
+        require(lifecycle.startAndEnable(1).has_value(), "shared Machine driver power on");
+        PreparedGeometryForwardChannel forward;
+        GeometryFeedbackChannel feedback;
+        std::atomic<bool> cancelled{false};
+        const auto limits = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory;
+        const bool pressure = scenario == WindowCase::Pressure;
+        const unsigned lines = pressure ? 1100 : 8;
+        const double distance = pressure ? 0.0005 : 0.15;
+        PreparedTrajectoryExecutionDriver driver(backend, demand, forward, feedback, cancelled, limits, pressure ? lines : 2);
+        SessionCommandQueue commands;
+        ProgramExecutionController controller(demand, driver, commands);
+        require(driver.begin() && driver.registering(), "pending IPC registration");
+        controller.begin(1);
+        GeometrySequence sequence = 0;
+        const auto send = [&](auto message) {
+            message.epoch = 1;
+            message.sequence = ++sequence;
+            require(forward.tryPush(std::make_unique<PreparedStreamMessage>(std::move(message))), "queue prepared Machine stream");
+        };
+        PreparedGeometrySlice slice{};
+        slice.chain = 1;
+        for (unsigned i = 1; i <= lines; ++i) {
+            const position_t from{distance * (i - 1), 0, 0, 0, 0, 0};
+            PreparedCommandRecord line;
+            line.id = i;
+            line.command = MoveLine{from, {distance * i, 0, 0, 0, 0, 0}, 60};
+            line.metadata.pathMode = ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.001;
+            auto geometry = prepareContinuousGeometry(std::array{line}, 0.001, from).value();
+            geometry.pieces.front().id = i;
+            slice.commands.push_back(line);
+            slice.pieces.push_back(geometry.pieces.front());
+            slice.nominalDuration += distance;
+            if (!pressure || i == lines) {
+                send(std::move(slice));
+                slice = {};
+                slice.chain = 1;
+            }
+        }
+        send(PreparedContinuousEnd{.chain = 1});
+        send(PreparedProgramEnd{});
+
+        ExecutionSnapshot snapshot;
+        PreparedCommandId activated = 0;
+        PreparedCommandId completed = 0;
+        ChunkId lastChunk = 0;
+        bool lost = false;
+        bool interrupted = false;
+        const auto &stats = driver.planningDiagnostics().windows;
+        const auto deadline = std::chrono::steady_clock::now() + 12s;
+        while (controller.active() && !lost && std::chrono::steady_clock::now() < deadline) {
+            backend.tryTakeSnapshot(snapshot);
+            controller.service(snapshot, false);
+            driver.serviceBackend([&](const ExecutionEvent &event) {
+                lost |= std::holds_alternative<BackendUnavailable>(event);
+                controller.observeBackendEvent(event);
+            }, [&](const SelectedExecutionEffect &effect) {
+                if (effect.entered) {
+                    require(lastChunk < effect.entered->id, "Machine physical ID reuse");
+                    lastChunk = effect.entered->id;
+                }
+                if (effect.activated) {
+                    require(effect.activated == ++activated, "Machine activation order");
+                }
+                if (effect.completed) {
+                    require(effect.completed > completed && effect.completed <= activated, "Machine completion order");
+                    completed = effect.completed;
+                }
+            }, controller.stopRequested());
+            controller.observeDriverState();
+            if (controller.active() && !controller.stopRequested() && !lost) {
+                driver.pumpOne([](const MachineCommand &, const ExecutionItem &) { });
+            }
+            if (!interrupted && scenario == WindowCase::Stop && driver.hasPendingPublication()) {
+                require(commands.tryPush(Stop{}), "Stop pending publication");
+                interrupted = true;
+            } else if (!interrupted && stats.enteredChunks) {
+                if (pressure || scenario == WindowCase::Recovery) {
+                    // Stop consuming every ordered channel. Only the ordinary
+                    // snapshot mailbox remains active while the peer runs.
+                    const auto until = std::chrono::steady_clock::now() + 8s;
+                    while (std::chrono::steady_clock::now() < until) {
+                        if (backend.tryTakeSnapshot(snapshot) && snapshot.commanded.position.x > 0
+                                && snapshot.commanded.velocity.x == 0 && snapshot.commanded.acceleration.x == 0) {
+                            break;
+                        }
+                        std::this_thread::sleep_for(1ms);
+                    }
+                    require(snapshot.commanded.position.x > 0 && snapshot.commanded.velocity.x == 0
+                        && !driver.epochDrained() && completed < lines, std::format("withheld effects at x {}, v {}, state {}, fault {}, completed {}, chunks {}, duration {}", snapshot.commanded.position.x, snapshot.commanded.velocity.x, static_cast<int>(snapshot.state), snapshot.faultCode, completed, stats.enteredChunks, stats.normalSeconds));
+                } else if (scenario == WindowCase::Failure) {
+                    send(PreparedFailure{.error = "Machine preparation failed"});
+                    cancelled.store(true);
+                }
+                interrupted = true;
+            }
+            std::this_thread::sleep_for(200us);
+        }
+        if (scenario == WindowCase::Loss) {
+            require(lost && stats.enteredChunks && !driver.epochDrained() && !backend.planningWindows()->deliveryDrained() && !runtime.stop(),
+                "lost Machine peer cannot report drain or verified shutdown");
+            return;
+        }
+        if (controller.active() || !interrupted || !driver.epochDrained() || stats.liveTickets) {
+            throw std::runtime_error(std::format("Machine window case {} did not drain, {} / {} / {}", static_cast<int>(scenario),
+                driver.activity(), driver.error().value_or(""), controller.error().value_or("")));
+        }
+        if (pressure) {
+            require(completed == lines && activated == lines && stats.markers > 64 && stats.enteredChunks > 8 && stats.commits == 1
+                && stats.fence == EpochResult::Completed, std::format("Machine pressure, {} chunks, {} markers, {} commits", stats.enteredChunks, stats.markers, stats.commits));
+        } else if (scenario == WindowCase::Recovery) {
+            require(stats.supplyRests && stats.restartActivations && completed == 8 && activated == 8
+                && stats.fence == EpochResult::Completed && std::abs(snapshot.commanded.position.x - 1.2) < 1e-8, "Machine supply recovery");
+        } else if (scenario == WindowCase::Failure) {
+            require(stats.failedRests == 1 && stats.fence == EpochResult::PlanningFailed && completed < 8
+                && controller.error() == "Machine preparation failed" && controller.stoppedPosition()
+                && controller.stoppedPosition()->x == snapshot.commanded.position.x, "Machine protected failure");
+        } else {
+            require(controller.state() == ProgramExecutionState::StopComplete && !activated && !completed, "Stop cannot credit pending publication");
+        }
+        require(lifecycle.disableAndStop().has_value(), "Machine window shutdown");
+    }
+
     void testExternalStartupFailureMakesSessionUnavailable() {
         ngc::ExternalExecutorRuntimeConfiguration options;
         options.peerExecutable =
@@ -1263,13 +1538,24 @@ sub _tool_change[#tool_number] {
 
 int main(const int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[2]) == "--windows-only") {
+            testWindowHandshake(argv[1]);
+            testWindowStopOvertakesLegacy(argv[1]);
+            testWindowSession(argv[1]);
+            for (const auto scenario : {WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss}) {
+                testWindowDriver(argv[1], scenario);
+            }
+            std::cout << "Machine IPC windows passed\n";
+
+            return 0;
+        }
         require(
             argc == 2
                 || (argc == 3
                     && (std::string_view(argv[2]) == "--realtime"
                         || std::string_view(argv[2])
                             == "--simulated-udp-only")),
-            "ngc_ipc_tests requires the peer executable path and optional --realtime or --simulated-udp-only");
+            "ngc_ipc_tests requires the peer executable path and optional --realtime, --windows-only or --simulated-udp-only");
         const std::filesystem::path peer = argv[1];
         if (argc == 3
             && std::string_view(argv[2])

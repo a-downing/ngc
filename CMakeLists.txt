@@ -268,6 +268,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(ngc_ipc_tests PRIVATE src)
     target_link_libraries(ngc_ipc_tests PRIVATE ngc_test_fixtures ngc_core)
     ngc_target_defaults(ngc_ipc_tests)
+    add_test(NAME ngc_ipc_window_tests COMMAND ngc_ipc_tests $<TARGET_FILE:ngc_ipc_test_peer> --windows-only)
     add_test(NAME ngc_ipc_tests COMMAND ngc_ipc_tests $<TARGET_FILE:ngc_ipc_test_peer>)
 endif()
 

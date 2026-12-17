@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "IpcPlatform.h"
+#include "machine/WindowPeerBridge.h"
 
 namespace ngc {
     namespace {
@@ -56,6 +57,10 @@ namespace ngc {
 
         if (option == "--mapping") {
             options.mapping = value();
+        } else if (option == "--connection") {
+            options.connection = parseUnsignedCommandLineValue(value());
+        } else if (option == "--shared-windows") {
+            options.mode = window_transport::Mode::Shared;
         } else if (option == "--session") {
             options.expected.sessionGeneration =
                 parseUnsignedCommandLineValue(value());
@@ -84,13 +89,21 @@ namespace ngc {
     int runIpcExecutorPeer(
         const IpcExecutorPeerOptions &options,
         const std::uint64_t configurationFingerprint,
+        const double servoPeriod, const TrajectoryLimits *windowLimits,
         IpcExecutorPeerRuntimeFactory makeRuntime) {
         auto memory = ipc_detail::SharedMemory::open(
             options.mapping, sizeof(IpcSharedRegion));
         auto &region = *static_cast<IpcSharedRegion *>(memory.data());
         auto expected = options.expected;
         expected.configurationFingerprint = configurationFingerprint;
-        const auto rejection = validateIpcSharedRegion(region, expected);
+        if (ipcConnectionState(region) != IpcConnectionState::FrontendReady) {
+            return 2;
+        }
+        const window_transport::Connection connection{options.connection, options.mode, servoPeriod};
+        auto rejection = validateIpcSharedRegion(region, expected);
+        if (rejection == IpcRejection::None && !window_transport::accepts(region.offer, connection, windowLimits != nullptr)) {
+            rejection = IpcRejection::WindowContract;
+        }
         if (rejection != IpcRejection::None) {
             setIpcRejection(region, rejection);
             setIpcConnectionState(region, IpcConnectionState::Rejected);
@@ -116,6 +129,11 @@ namespace ngc {
             return 3;
         }
 
+        std::optional<window_transport::PeerBridge> windows;
+        if (connection.mode == window_transport::Mode::Shared) {
+            windows.emplace(runtime.endpoint(), region.windows, region.offer, *windowLimits);
+        }
+        region.answer = window_transport::Handshake{connection};
         runtime.start();
         const auto stopBeforeBridge = [&] {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
@@ -142,7 +160,7 @@ namespace ngc {
         }
 
         IpcExecutorBridge bridge(
-            region, runtime, runtime.endpoint(), peerRuntime.policy);
+            region, runtime, runtime.endpoint(), peerRuntime.policy, windows ? &*windows : nullptr);
         const auto stopAfterFrontendLoss = [&] {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
             static_cast<void>(bridge.shutdown());
@@ -167,6 +185,9 @@ namespace ngc {
             }
 
             const auto progressed = bridge.service(options.consume);
+            if (bridge.failed()) {
+                return stopAfterFrontendLoss();
+            }
             if (options.exitAfterControls.has_value()
                 && bridge.completedControls() >= *options.exitAfterControls) {
                 return 4;

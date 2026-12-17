@@ -80,6 +80,7 @@ namespace ngc {
         std::uint32_t timingPublicationTicks = 100;
         ProductionExecutorConfiguration executor;
         BackendRuntimeHostConfiguration realtime;
+        std::uint64_t windowSession = 0;
     };
 
     [[nodiscard]] HostedExecutorRuntimeConfiguration
@@ -99,7 +100,7 @@ namespace ngc {
         HostedExecutorRuntime &operator=(
             const HostedExecutorRuntime &) = delete;
 
-        MotionBackend &endpoint() noexcept override;
+        ProductionExecutorCore &endpoint() noexcept override;
         void start() override;
         [[nodiscard]] BackendStopResult stop() noexcept override;
         [[nodiscard]] BackendCapabilities capabilities() const noexcept override;

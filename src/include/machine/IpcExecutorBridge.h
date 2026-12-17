@@ -28,12 +28,13 @@ namespace ngc {
             IpcSharedRegion &region,
             BackendRuntime &runtime,
             MotionBackend &backend,
-            IpcExecutorPolicy *policy = nullptr) noexcept;
+            IpcExecutorPolicy *policy = nullptr, window_transport::PeerBridge *windows = nullptr) noexcept;
 
         // One NRT bridge thread must own service(true), which serializes plan
         // publication and ordinary controls into the executor's shared ingress.
-        bool service(bool consume) noexcept;
+        bool service(bool consume);
         [[nodiscard]] BackendStopResult shutdown();
+        [[nodiscard]] bool failed() const noexcept { return m_failed; }
         [[nodiscard]] std::uint64_t completedControls() const noexcept;
 
     private:
@@ -47,6 +48,7 @@ namespace ngc {
         SharedLatestValueConsumer<ExecutorDemand> m_demandConsumer;
         SharedLatestValueProducer<ExecutionSnapshot> m_snapshotProducer;
         IpcExecutorPolicy *m_policy = nullptr;
+        window_transport::PeerBridge *m_windows;
         ExecutionSnapshot m_latestSnapshot;
         std::optional<ExecutorDemand> m_pendingDemand;
         std::optional<ExecutionItem> m_pendingItem;
@@ -54,6 +56,9 @@ namespace ngc {
         std::optional<ExecutionEvent> m_pendingEvent;
         std::optional<RealtimeTimingSummary> m_pendingTiming;
         std::uint64_t m_completedControls = 0;
+        std::uint64_t m_acceptedItems = 0;
+        std::uint64_t m_acceptedControls = 0;
+        bool m_failed = false;
         bool m_pendingItemPrepared = false;
     };
 

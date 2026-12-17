@@ -12,6 +12,7 @@
 
 #include "ExecutionItemOperations.h"
 #include "IpcPlatform.h"
+#include "machine/WindowFrontendBackend.h"
 
 namespace ngc {
     namespace {
@@ -24,6 +25,7 @@ namespace ngc {
 
         std::string rejectionMessage(const IpcRejection rejection) {
             switch (rejection) {
+                case IpcRejection::WindowContract: return "window contract mismatch";
                 case IpcRejection::None: return "none";
                 case IpcRejection::InvalidMagic: return "invalid magic";
                 case IpcRejection::AbiVersion: return "ABI version mismatch";
@@ -43,9 +45,9 @@ namespace ngc {
     }
 
     class ExternalExecutorRuntime::Impl {
-        class Endpoint final : public MotionBackend {
+        class LegacyEndpoint final : public MotionBackend {
         public:
-            explicit Endpoint(Impl &owner) : m_owner(owner) { }
+            explicit LegacyEndpoint(Impl &owner) : m_owner(owner) { }
 
             PublishResult tryPublish(const ExecutionItem &item) noexcept override {
                 if (!execution_item::valid(item)) {
@@ -85,6 +87,9 @@ namespace ngc {
 
                 m_owner.m_demandProducer->publish(demand);
                 m_owner.m_lastDemandGeneration = demand.generation;
+                if (m_owner.m_windows && demand.mode == ExecutorDemandMode::Run) {
+                    m_owner.m_activeEpoch = demand.epoch;
+                }
 
                 return DemandPublishResult::Published;
             }
@@ -94,18 +99,6 @@ namespace ngc {
                 if (!m_owner.running()) {
                     return SubmitResult::Full;
                 }
-                if (m_owner.m_localEvent.has_value()) {
-                    return SubmitResult::Full;
-                }
-
-                if (const auto *resume = std::get_if<ResumeRequest>(&request);
-                    resume != nullptr && resume->epoch != 0
-                    && resume->epoch == m_owner.m_interruptedEpoch) {
-                    m_owner.m_localEvent = RequestCompleted{resume->id, false};
-
-                    return SubmitResult::Submitted;
-                }
-
                 if (!ipcTryPush(m_owner.m_region->controls, request)) {
                     return SubmitResult::Full;
                 }
@@ -125,12 +118,6 @@ namespace ngc {
 
             bool tryTakeEvent(ExecutionEvent &event) noexcept override {
                 m_owner.refreshPeerState();
-                if (m_owner.m_localEvent.has_value()) {
-                    event = *m_owner.m_localEvent;
-                    m_owner.m_localEvent.reset();
-
-                    return true;
-                }
                 if (m_owner.m_region != nullptr
                     && ipcTryPop(m_owner.m_region->events, event)) {
                     return true;
@@ -156,9 +143,60 @@ namespace ngc {
             Impl &m_owner;
         };
 
+        // The session captures this endpoint before start. Each mapping
+        // owns its own adapter and all legacy traffic passes through it.
+        class Endpoint final : public MotionBackend {
+            Impl &m_owner;
+
+        public:
+            explicit Endpoint(Impl &owner) : m_owner(owner) { }
+
+            PlanningWindowBackend *planningWindows() noexcept override {
+                return m_owner.m_windows ? &*m_owner.m_windows : nullptr;
+            }
+
+            PublishResult tryPublish(const ExecutionItem &item) noexcept override {
+                return m_owner.m_windows ? m_owner.m_windows->tryPublish(item) : m_owner.m_legacy.tryPublish(item);
+            }
+
+            SubmitResult trySubmit(const ControlRequest &request) noexcept override {
+                // Local refusals cross neither wire ledger.
+                if (m_owner.m_localEvent) {
+                    return SubmitResult::Full;
+                }
+                if (const auto *resume = std::get_if<ResumeRequest>(&request);
+                        resume && resume->epoch && resume->epoch == m_owner.m_interruptedEpoch && m_owner.connected()) {
+                    m_owner.m_localEvent = RequestCompleted{resume->id, false};
+
+                    return SubmitResult::Submitted;
+                }
+
+                return m_owner.m_windows ? m_owner.m_windows->trySubmit(request) : m_owner.m_legacy.trySubmit(request);
+            }
+
+            DemandPublishResult publishDemand(const ExecutorDemand &demand) noexcept override {
+                return m_owner.m_legacy.publishDemand(demand);
+            }
+
+            bool tryTakeEvent(ExecutionEvent &event) noexcept override {
+                if (m_owner.m_localEvent) {
+                    event = *m_owner.m_localEvent;
+                    m_owner.m_localEvent.reset();
+
+                    return true;
+                }
+
+                return m_owner.m_windows ? m_owner.m_windows->tryTakeEvent(event) : m_owner.m_legacy.tryTakeEvent(event);
+            }
+
+            bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override {
+                return m_owner.m_legacy.tryTakeSnapshot(snapshot);
+            }
+        };
+
     public:
         explicit Impl(ExternalExecutorRuntimeConfiguration configuration)
-            : m_configuration(std::move(configuration)), m_endpoint(*this) {
+            : m_configuration(std::move(configuration)), m_legacy(*this), m_endpoint(*this) {
             if (emptyIdentity(m_configuration.peerExpectedIdentity)) {
                 m_configuration.peerExpectedIdentity = m_configuration.identity;
             }
@@ -176,17 +214,23 @@ namespace ngc {
             closeConnection();
             m_lastStopResult.reset();
 
+            m_lastRejection = IpcRejection::None;
+            const auto offer = m_connections.issue(m_configuration.mode, m_configuration.servoPeriod);
+            if (!offer) {
+                throw std::runtime_error("invalid IPC connection settings or exhausted identity");
+            }
             m_sharedMemory = ipc_detail::SharedMemory::create(
                 ipc_detail::uniqueSharedMemoryName(), sizeof(IpcSharedRegion));
             m_region = ::new (m_sharedMemory.data()) IpcSharedRegion{};
             initializeIpcSharedRegion(
                 *m_region, m_configuration.identity,
-                ipc_detail::currentProcessId());
+                ipc_detail::currentProcessId(), *offer);
             m_demandProducer.emplace(m_region->demand);
             m_snapshotConsumer.emplace(m_region->snapshots);
             m_lastDemandGeneration = 0;
 
             std::vector<std::string> arguments{
+                "--connection", std::to_string(offer->connection.session),
                 "--mapping", m_sharedMemory.name(),
                 "--session", std::to_string(
                     m_configuration.peerExpectedIdentity.sessionGeneration),
@@ -195,6 +239,9 @@ namespace ngc {
                 "--authority", std::to_string(
                     m_configuration.peerExpectedIdentity.authorityGeneration),
             };
+            if (offer->connection.mode == window_transport::Mode::Shared) {
+                arguments.push_back("--shared-windows");
+            }
             arguments.insert(
                 arguments.end(), m_configuration.peerArguments.begin(),
                 m_configuration.peerArguments.end());
@@ -202,7 +249,7 @@ namespace ngc {
             try {
                 m_process = ipc_detail::ChildProcess::start(
                     m_configuration.peerExecutable, arguments);
-                awaitHandshake();
+                awaitHandshake(offer->connection);
             } catch (...) {
                 if (m_process.running()) {
                     setIpcConnectionState(
@@ -331,12 +378,22 @@ namespace ngc {
                 && ipcConnectionState(*m_region) == IpcConnectionState::Running;
         }
 
-        void awaitHandshake() {
+        void awaitHandshake(window_transport::Connection expected) {
             const auto deadline = std::chrono::steady_clock::now()
                 + m_configuration.handshakeTimeout;
             while (std::chrono::steady_clock::now() < deadline) {
                 const auto state = ipcConnectionState(*m_region);
                 if (state == IpcConnectionState::PeerReady) {
+                    m_lastRejection = validateIpcSharedRegion(*m_region, m_configuration.identity);
+                    if (m_lastRejection == IpcRejection::None && !window_transport::accepts(m_region->answer, expected, true)) {
+                        m_lastRejection = IpcRejection::WindowContract;
+                    }
+                    if (m_lastRejection != IpcRejection::None) {
+                        throw std::runtime_error(rejectionMessage(m_lastRejection));
+                    }
+                    if (expected.mode == window_transport::Mode::Shared) {
+                        m_windows.emplace(m_legacy, m_region->windows, expected, m_region->answer, [this] { return connected(); });
+                    }
                     setIpcConnectionState(*m_region, IpcConnectionState::Running);
 
                     return;
@@ -358,15 +415,15 @@ namespace ngc {
         }
 
         void refreshPeerState() noexcept {
-            if (m_region == nullptr || m_process.running()) {
+            if (m_region == nullptr || m_lossObserved || (m_process.running() && ipcConnectionState(*m_region) != IpcConnectionState::PeerLost)) {
                 return;
             }
 
             const auto state = ipcConnectionState(*m_region);
             if (state != IpcConnectionState::PeerStopped
                 && state != IpcConnectionState::PeerStopFailed
-                && state != IpcConnectionState::Rejected
-                && state != IpcConnectionState::PeerLost) {
+                && state != IpcConnectionState::Rejected) {
+                m_lossObserved = true;
                 setIpcConnectionState(*m_region, IpcConnectionState::PeerLost);
                 if (m_activeEpoch != 0) {
                     m_interruptedEpoch = m_activeEpoch;
@@ -379,6 +436,10 @@ namespace ngc {
         }
 
         void closeConnection() noexcept {
+            if (m_windows) {
+                m_windows->disconnect();
+                m_windows.reset();
+            }
             m_demandProducer.reset();
             m_snapshotConsumer.reset();
             m_region = nullptr;
@@ -386,6 +447,7 @@ namespace ngc {
             m_sharedMemory.close();
             m_activeEpoch = 0;
             m_lastPublishedEpoch = 0;
+            m_lossObserved = false;
             m_localEvent.reset();
             m_peerLossEventPending = false;
         }
@@ -394,6 +456,9 @@ namespace ngc {
         ipc_detail::SharedMemory m_sharedMemory;
         ipc_detail::ChildProcess m_process;
         IpcSharedRegion *m_region = nullptr;
+        window_transport::Connections m_connections;
+        LegacyEndpoint m_legacy;
+        std::optional<window_transport::FrontendBackend> m_windows;
         Endpoint m_endpoint;
         std::optional<SharedLatestValueConsumer<ExecutionSnapshot>> m_snapshotConsumer;
         std::optional<SharedLatestValueProducer<ExecutorDemand>>
@@ -404,6 +469,7 @@ namespace ngc {
         EpochId m_lastPublishedEpoch = 0;
         EpochId m_interruptedEpoch = 0;
         std::optional<ExecutionEvent> m_localEvent;
+        bool m_lossObserved = false;
         bool m_peerLossEventPending = false;
         std::optional<BackendStopResult> m_lastStopResult;
     };
