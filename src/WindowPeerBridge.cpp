@@ -227,11 +227,14 @@ namespace ngc::window_transport {
             if (epoch != m_epoch || finish->handle != m_writer) {
                 return respond(Status::Stale);
             }
-            if (m_consumed < finish->uploadedThrough) {
-                return;
-            }
-            if (m_consumed > finish->uploadedThrough) {
+            // Acquiring Finish orders every preceding upload. The sole
+            // writer cannot send another packet until we acknowledge it.
+            const auto pending = ipcPending(m_channels.uploads);
+            if (m_consumed > finish->uploadedThrough || finish->uploadedThrough - m_consumed != pending) {
                 return respond(Status::Invalid, m_writer);
+            }
+            if (pending) {
+                return;
             }
             if (!finish->cancel && !authorized(epoch)) {
                 return respond(Status::Stale, m_writer);

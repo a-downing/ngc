@@ -39,6 +39,8 @@ namespace ngc::window_transport {
             return Status::Invalid;
         }
         if (m_requests == UINT64_MAX) {
+            // Neither cancellation nor ownership handoff can post again.
+            disconnect();
             return Status::Exhausted;
         }
         const Request request{m_session, m_requests + 1, epoch, ingress.legacyItems, ingress.controls, operation};

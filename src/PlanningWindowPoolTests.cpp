@@ -3410,7 +3410,10 @@ namespace {
         b.pump();
         b.receive(Status::Stale);
         b.exchange(transport::Finish{next, b.sent - 1, true}, Status::Invalid);
+        b.exchange(transport::Finish{next, UINT64_MAX, true}, Status::Invalid);
         b.write(next, plan, 0);
+        b.write(first, plan, 0);
+        b.exchange(transport::Finish{next, b.sent - 1, false}, Status::Invalid);
         b.exchange(transport::Finish{next, b.sent, false});
         b.core->servoTick();
         b.pump(2);
@@ -3701,9 +3704,14 @@ namespace {
         BridgeFixture b;
         const auto h = b.publish(timed(f, 3, 1, 0.001));
         b.core->servoTick();
-        const auto next = timed(f, 1, 0, 0.001, 4);
+        const auto next = timed(f, 9, 0, 0.001, 4);
         const auto n = b.reserve(next);
-        b.post(transport::Finish{n, b.sent + 1, false});
+        b.write(n, next, 0);
+        b.pump();
+        for (unsigned i = 1; i < 9; ++i) {
+            b.write(n, next, i);
+        }
+        b.post(transport::Finish{n, b.sent, false});
         for (unsigned id = 1; id <= 2; ++id) {
             b.protect(id, {1, Scope::Moving, 77});
             b.core->serviceImmediate();
@@ -3711,9 +3719,8 @@ namespace {
         }
         b.protect(3, {1, Scope::Epoch});
         b.core->serviceImmediate();
-        b.pump(3);
+        b.pump(2);
         b.waiting();
-        b.write(n, next, 0);
         b.pump();
         b.receive(Status::Stale);
         b.exchange(transport::Finish{n, b.sent, true});
@@ -4399,6 +4406,172 @@ namespace {
         return plan;
     }
 
+    // Fill before draining. Keep the last batch queued across Finish so
+    // the peer must join the two rings even after several wraps.
+    void streamedWindows(const Fixture &f, unsigned repetitions) {
+        using Clock = std::chrono::steady_clock;
+        if (repetitions > 1) {
+            std::cout << "normal,alternative,markers,peak_queued,busy,upload_passes,finish_passes,copy_bytes,samples,median_ns,max_ns\n";
+        }
+        for (unsigned count : {1u, 8u, 9u, 33u, 40u}) {
+            const auto markers = count == 40 ? 4096 : count == 33 ? 2100 : count * 2;
+            const auto plan = count == 40 ? dividedPackets(f, count, markers) : packets(f, count, markers);
+            const auto chunks = route(plan);
+            std::vector<long long> samples;
+            for (unsigned trial = 0; trial < repetitions; ++trial) {
+                ProxyFixture b;
+                auto &proxy = b.proxy;
+                auto &wire = b.channels->uploads;
+                unsigned busy = 0;
+                unsigned peak = 0;
+                unsigned passes = 0;
+                const auto start = Clock::now();
+                const auto handle = b.reserve(plan);
+                for (unsigned i = 0; i < count; ++i) {
+                    if (i && i % 8 == 0) {
+                        check(proxy.stage(handle, i) == Status::Busy && ipcPending(wire) == 8, "full upload lost retry");
+                        ++busy;
+                        b.pump(8);
+                        passes += 8;
+                    }
+                    check(proxy.stage(handle, i) == Status::Ok, "streamed packet");
+                    peak = std::max(peak, static_cast<unsigned>(ipcPending(wire)));
+                }
+                check(proxy.finish(handle, false) == Status::Ok, "streamed Finish");
+                const auto remaining = count - passes;
+                for (unsigned i = 1; i < remaining; ++i) {
+                    b.pump();
+                    check(ipcPending(wire) == remaining - i && !ipcPending(b.channels->replies), "Finish overtook queued packet");
+                }
+                b.pump();
+                check(b.reply().handle == handle, "streamed reply identity");
+                samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - start).count());
+                check(!ipcPending(wire) && wire.tail == count % 9 && peak == std::min(count, 8u)
+                    && busy == (count - 1) / 8 && !ipcPending(b.channels->dispositions), "streaming bounds");
+                if (trial + 1 < repetitions) {
+                    b.bridge.quiesce();
+                    continue;
+                }
+
+                // Withhold both readers through rest, then block route forwarding.
+                for (unsigned i = 0; i <= count * 1000; ++i) {
+                    b.core->servoTick();
+                }
+                b.pump(70);
+                for (auto status : {Status::Ok, Status::Activated}) {
+                    const auto d = b.take<Proxy::Disposition>();
+                    check(d.value.handle == handle && d.value.status == status && d.associations == plan, "streamed admission");
+                }
+                check(proxy.returned(handle) && !proxy.drained(), "return granted completion");
+                const auto effect = [&] {
+                    b.pump();
+                    const auto event = b.take<WindowEvent>();
+                    check(event.window == plan->window->id && event.epoch == 1, "streamed event owner");
+
+                    return event.effect;
+                };
+                for (const auto *chunk : chunks) {
+                    check(std::get<ChunkAccepted>(effect()).chunk == chunk->id, "streamed chunk order");
+                    for (const auto &marker : chunk->markers) {
+                        const auto reached = std::get<ExecutionMarkerReached>(effect());
+                        check(reached.chunk == chunk->id && reached.marker == marker.id && reached.span == chunk->normalMotion[0].id
+                            && reached.parameter == marker.parameter, "streamed marker identity");
+                    }
+                    const auto choice = chunk == chunks.back() ? WindowChoice::Complete
+                        : chunk->id == plan->items.size() ? WindowChoice::Alternative : WindowChoice::Internal;
+                    const auto decision = std::get<WindowDecision>(effect());
+                    check(decision.branch == chunk->branch && decision.choice == choice
+                        && std::get<ChunkRetired>(effect()).chunk == chunk->id, "streamed decision");
+                }
+                const bool supply = plan->window->alternative.has_value();
+                check(std::get<WindowRest>(effect()).supply == supply, "streamed rest");
+                const auto final = b.take<Proxy::Disposition>();
+                check(final.value.status == Status::Retired && final.value.handle == handle && final.associations == plan, "streamed retirement");
+                b.leave(supply ? 1 : 0);
+                demand(*b.core, 2, ExecutorDemandMode::Idle);
+                b.core->serviceImmediate();
+                b.pump();
+                b.drainLegacy();
+                check(b.take<ExecutionEpochFence>().result == EpochResult::Completed && proxy.drained(), "streamed epoch closure");
+
+                if (repetitions > 1) {
+                    std::ranges::sort(samples);
+                    const auto bytes = 2 * count * (sizeof(PlanChunk) + sizeof(transport::Upload)) + busy * sizeof(PlanChunk);
+                    std::cout << std::format("{},{},{},{},{},{},{},{},{},{},{}\n", plan->items.size(), count - plan->items.size(),
+                        markers, peak, busy, passes + remaining, remaining, bytes, repetitions, samples[repetitions / 2], samples.back());
+                }
+            }
+        }
+    }
+
+    void speculativeStaging(const Fixture &f) {
+        ProxyFixture b;
+        auto &proxy = b.proxy;
+        const auto excess = dividedPackets(f, 41, 4096);
+        check(proxy.reserve(excess, identity(excess)).status == Status::ChunkCapacity && !ipcPending(b.channels->requests), "oversize reached wire");
+        const auto first = timed(f, 32, 1, 0.001);
+        const auto a = b.upload(first);
+        b.reply();
+        b.core->servoTick();
+        b.pump(2);
+        check(b.take<Proxy::Disposition>().value.status == Status::Ok && b.take<Proxy::Disposition>().value.status == Status::Activated,
+            "speculative predecessor activation");
+        const auto next = timed(f, 40, 0, 0.001, 33);
+        for (unsigned generation = 1; generation <= 4; ++generation) {
+            next->window->id = generation + 1;
+            const auto h = b.reserve(next);
+            check(h.slot != a.slot && h.generation == generation, "speculative generation");
+            const auto other = timed(f, 1, 0, 0.001, 33);
+            other->window->id = generation + 2;
+            check(proxy.reserve(other, identity(other)).status == Status::Busy, "second speculative writer");
+            const bool late = generation == 4;
+            if (late) {
+                for (unsigned i = 0; i < 16; ++i) {
+                    b.core->servoTick();
+                }
+                b.pump(70);
+                check(ipcPending(b.channels->routes) == 64, "route pressure before upload");
+            }
+            const unsigned count = generation == 1 ? 8 : 40;
+            for (unsigned i = 0; i < count; ++i) {
+                if (i && i % 8 == 0) {
+                    b.pump(8);
+                }
+                check(proxy.stage(h, i) == Status::Ok, "speculative stage");
+            }
+            check(proxy.finish(h, !late) == Status::Ok, "speculative Finish");
+            if (late) {
+                for (unsigned i = 0; i < 35; ++i) {
+                    b.core->servoTick();
+                }
+            }
+            b.pump(7);
+            check(!proxy.returned(h) && !ipcPending(b.channels->replies), "early speculative return");
+            b.pump();
+            check(b.reply().handle == h, "speculative acknowledgement");
+            if (!late) {
+                check(proxy.returned(h) && !proxy.returned(a), "private cancellation disturbed predecessor");
+                continue;
+            }
+            b.core->servoTick();
+            b.pump(70);
+            check(ipcPending(b.channels->routes) == 64, "late transfer route pressure");
+            for (unsigned i = 0; i < 166; ++i) {
+                b.pump();
+                const auto event = b.take<WindowEvent>();
+                check(event.window == 1 && proxy.returned(a) && proxy.returned(h), "late activation or blocked return");
+                if (i == 158) {
+                    check(std::get<WindowDecision>(event.effect).choice == WindowChoice::Alternative, "missed B changed selection");
+                }
+            }
+            check(b.take<Proxy::Disposition>().value.status == Status::Retired, "speculative predecessor retirement");
+            const auto stale = b.take<Proxy::Disposition>();
+            check(stale.value.status == Status::Stale && stale.value.handle == h && stale.associations == next, "late speculative credit");
+            b.take<std::monostate>();
+            b.leave(1);
+        }
+    }
+
     enum class DenseCase { Exact, DrainOne, Miss, Failure };
 
     void denseAdmission(const Fixture &f, DenseCase scenario) {
@@ -4923,6 +5096,10 @@ int main(int argc, char **argv) {
             traversalTiming(Fixture{}, 100);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--staging-timing") {
+            streamedWindows(Fixture{}, 31);
+            return 0;
+        }
         traversalPreflight(true);
         traversalPreflight(false);
         sessionFenceOrder();
@@ -4997,6 +5174,8 @@ int main(int argc, char **argv) {
             denseAdmission(fixture, scenario);
         }
         combinedCapacity(fixture);
+        streamedWindows(fixture, 1);
+        speculativeStaging(fixture);
         peerEquivalent(fixture, fixture.first);
         peerEquivalent(fixture, packets(fixture, 33, 2100));
         peerOwnership(fixture);

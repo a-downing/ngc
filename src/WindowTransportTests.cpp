@@ -1,8 +1,12 @@
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <string_view>
 
-#include "machine/WindowTransport.h"
+#include "machine/IpcExecutorBridge.h"
+#include "machine/TrajectoryPlanner.h"
+#include "machine/WindowFrontendBackend.h"
+#include "machine/WindowPeerBridge.h"
 
 namespace {
     using namespace ngc::window_transport;
@@ -13,6 +17,67 @@ namespace {
             std::cerr << message << '\n';
             std::exit(EXIT_FAILURE);
         }
+    }
+
+    template<typename T>
+    void localSize(std::string_view name) {
+        std::cout << name << ',' << sizeof(T) << ',' << alignof(T) << ",,,,\n";
+    }
+
+    void layout() {
+        using namespace ngc;
+        auto region = std::make_unique<IpcSharedRegion>();
+        auto &r = *region;
+        auto &w = r.windows;
+        std::cout << "name,bytes,alignment,mapping_offset,element_bytes,allocated,usable\n";
+        const auto row = [&]<typename T>(std::string_view name, const T &object) {
+            std::cout << name << ',' << sizeof(T) << ',' << alignof(T) << ',';
+            std::cout << reinterpret_cast<std::uintptr_t>(&object) - reinterpret_cast<std::uintptr_t>(&r);
+            if constexpr (requires { object.values; }) {
+                std::cout << ',' << sizeof(object.values[0]) << ',' << object.values.size() << ',' << object.values.size() - 1;
+            } else if constexpr (requires { object.slots; }) {
+                std::cout << ',' << sizeof(object.slots[0]) << ',' << object.slots.size() << ",1";
+            } else {
+                std::cout << ",,,";
+            }
+            std::cout << '\n';
+        };
+
+        row("IpcSharedRegion", r);
+        row("stopReport", r.stopReport);
+        row("emergencyStop", r.emergencyStop);
+        row("demand", r.demand);
+        row("executionItems", r.executionItems);
+        row("controls", r.controls);
+        row("events", r.events);
+        row("snapshots", r.snapshots);
+        row("realtimeTiming", r.realtimeTiming);
+        row("capacities", r.capacities);
+        row("offer", r.offer);
+        row("answer", r.answer);
+        row("Channels", w);
+        row("requests", w.requests);
+        row("replies", w.replies);
+        row("uploads", w.uploads);
+        row("dispositions", w.dispositions);
+        row("routes", w.routes);
+        row("failures", w.failures);
+        row("failureReplies", w.failureReplies);
+        row("fences", w.fences);
+        row("windowSnapshots", w.snapshots);
+        row("returns", w.returns);
+        row("ReturnCell", w.returns.cells[0]);
+
+        localSize<std::optional<FrontendBackend>>("optional_frontend");
+        localSize<std::optional<PeerBridge>>("optional_peer");
+        localSize<Upload>("Upload");
+        localSize<FrontendBackend>("FrontendBackend");
+        localSize<FrontendProxy>("FrontendProxy");
+        localSize<FrontendProxy::Delivery>("Delivery");
+        localSize<PeerBridge>("PeerBridge");
+        localSize<Transfer>("Transfer");
+        localSize<IpcExecutorBridge>("IpcExecutorBridge");
+        localSize<PacketVerificationPolicy>("PacketVerificationPolicy");
     }
 
     void handshake() {
@@ -143,7 +208,11 @@ namespace {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc == 2 && std::string_view(argv[1]) == "--layout") {
+        layout();
+        return 0;
+    }
     handshake();
     upload(*std::make_unique<Channels>());
     delayedDrain(*std::make_unique<Channels>());

@@ -36,6 +36,7 @@
 #include "machine/IpcProtocol.h"
 #include "machine/MachineConfiguration.h"
 #include "machine/MachineSessionManager.h"
+#include "machine/WindowPeerBridge.h"
 
 namespace {
     using namespace std::chrono_literals;
@@ -1383,6 +1384,104 @@ sub _tool_change[#tool_number] {
                 "Unavailable Machine session must reject motion admission");
     }
 
+    void testInterruptedStaging(bool emergency) {
+        using namespace ngc;
+        using namespace ngc::window_transport;
+        using Status = Pool::Status;
+        auto region = std::make_unique<IpcSharedRegion>();
+        initializeIpcSharedRegion(*region, identity(), 42, {{17, Mode::Shared, 0.001}});
+        auto &wire = region->windows;
+        HostedExecutorRuntimeConfiguration config{};
+        config.windowSession = 17;
+        HostedExecutorRuntime runtime(config);
+        runtime.attachEmergencyStopControl(region->emergencyStop);
+        auto &core = runtime.endpoint();
+        PeerBridge windows(core, wire, region->offer, TrajectoryLimits{});
+        IpcExecutorBridge bridge(*region, runtime, core, nullptr, &windows);
+        SharedLatestValueProducer<ExecutorDemand> demand(region->demand);
+        SharedLatestValueConsumer<ExecutionSnapshot> snapshots(region->snapshots);
+        SharedLatestValueConsumer<WindowSnapshot> observations(wire.snapshots);
+        const auto service = [&] {
+            bridge.service(true);
+            require(!bridge.failed(), "interrupted bridge failed");
+        };
+        Sequence request = 0;
+        const auto post = [&](auto operation) {
+            require(ipcTryPush(wire.requests, {17, ++request, 1, 0, 0, operation}), "hosted request");
+            service();
+        };
+        const auto reply = [&](Status status) {
+            Ordered<Reply> record;
+            require(ipcTryPop(wire.replies, record) && record.value.request == request && record.value.status == status, "hosted reply");
+
+            return record.value.handle;
+        };
+
+        post(Registration{0});
+        reply(Status::Ok);
+        demand.publish({1, 1, ExecutorDemandMode::Run});
+        post(Enter{});
+        require(runtime.advanceServiceMotionPeriod() == 1, "hosted tick");
+        service();
+        reply(Status::Ok);
+        post(Reserve{{1, 1, Pool::Entry::Initial, 0, 0}, 8, 0, {}, {}, {}, 0});
+        const auto handle = reply(Status::Ok);
+        auto packet = std::make_unique<Upload>();
+        packet->handle = handle;
+        for (unsigned i = 0; i < 8; ++i) {
+            packet->index = i;
+            auto &chunk = packet->chunk;
+            chunk = linearChunk(1, i + 1, 0, 0, 0.01);
+            chunk.predecessorBranch = i;
+            chunk.branch = chunk.id;
+            chunk.normalMotion[0].degree = ExecutionPolynomialDegree::Quintic;
+            chunk.stopTail[0].id += 8;
+            chunk.stopTailPolicy = i == 7 ? StopTailPolicy::StopAllowed : StopTailPolicy::ContinuationRequired;
+            require(ipcTryPush(wire.uploads, *packet), "hosted upload");
+        }
+        post(Finish{handle, 8, false});
+        // Inject legacy output pressure after entry. No control transaction
+        // is legal during window ownership.
+        for (unsigned i = 0; i < IPC_EVENT_CAPACITY; ++i) {
+            require(ipcTryPush(region->events, ExecutionEvent{ChunkRejected{9, i}}), "fill legacy outputs");
+        }
+        if (emergency) {
+            EmergencyStopInterface(region->emergencyStop).request(EmergencyStopSource::Gui);
+        } else {
+            demand.publish({2, 1, ExecutorDemandMode::Disabled});
+            service();
+        }
+        require(runtime.advanceServiceMotionPeriod() == 1, "hosted tick");
+        service();
+        ExecutionSnapshot snapshot;
+        WindowSnapshot observation;
+        const auto state = emergency ? BackendState::Faulted : BackendState::Disabled;
+        require(ipcPending(wire.uploads) && !ipcPending(wire.replies) && snapshots.consumeLatest(snapshot)
+            && observations.consumeLatest(observation) && snapshot.state == state && observation.execution.state == state
+            && core.outputState().safeOutputsRequired, "protection or observation blocked behind Finish");
+        Ordered<ExecutionEpochFence> seal;
+        require(ipcTryPop(wire.fences, seal) && seal.value.result == (emergency ? EpochResult::Faulted : EpochResult::Disabled)
+            && !seal.through.routes && !seal.through.dispositions, "interrupted transfer earned motion credit");
+        for (unsigned i = 0; i < 8; ++i) {
+            service();
+        }
+        require(reply(Status::Stale) == handle && !wire.returns.acquire(17, handle), "sealed writer released before cancel");
+        post(Finish{handle, 8, true});
+        require(reply(Status::Ok) == handle && wire.returns.acquire(17, handle) && !wire.returns.acquire(17, handle)
+            && !ipcPending(wire.routes) && !ipcPending(wire.dispositions), "private return under pressure");
+        ExecutionEvent event;
+        for (unsigned i = 0; i < IPC_EVENT_CAPACITY; ++i) {
+            require(ipcTryPop(region->events, event) && std::get<ChunkRejected>(event).chunk == i, "legacy event overwritten");
+        }
+        service();
+        if (emergency) {
+            require(seal.through.legacy == 1 && ipcTryPop(region->events, event)
+                && std::get<BackendFault>(event).code == EMERGENCY_STOP_FAULT, "pending fault missing from fence");
+        }
+        windows.quiesce();
+        require(windows.drained(), "interrupted writer leaked");
+    }
+
     void testWindowHandshake(const std::filesystem::path &peer) {
         using namespace ngc;
         for (const bool stale : {false, true}) {
@@ -2356,6 +2455,8 @@ int main(const int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string_view(argv[2]) == "--windows-only") {
+            testInterruptedStaging(false);
+            testInterruptedStaging(true);
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesLegacy(argv[1]);
             testWindowSession(argv[1]);

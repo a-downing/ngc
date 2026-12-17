@@ -34,6 +34,16 @@ namespace ngc {
         return true;
     }
 
+    // Consumer only. Exact when a separate publication orders the last
+    // push before this call and the producer waits for acknowledgement.
+    template<typename T, std::size_t Capacity>
+    std::size_t ipcPending(IpcRingStorage<T, Capacity> &ring) noexcept {
+        const auto tail = std::atomic_ref(ring.tail).load(std::memory_order_relaxed);
+        const auto head = std::atomic_ref(ring.head).load(std::memory_order_acquire);
+
+        return head >= tail ? head - tail : Capacity + 1 - tail + head;
+    }
+
     template<typename T, std::size_t Capacity>
     bool ipcTryPop(IpcRingStorage<T, Capacity> &ring, T &value) noexcept {
         auto head = std::atomic_ref(ring.head);
