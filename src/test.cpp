@@ -3696,26 +3696,43 @@ G1 F60 X2
         constexpr int COMMANDS=800;
         for(int command=1;command<=COMMANDS;++command)
             source+=std::format("G1 F60 X{:.6f}\n",100.0+static_cast<double>(command)*0.001);
+        // Keep the planner occupied even when the first solve finishes
+        // before the rapid has accelerated past the observation point.
+        std::atomic<bool> planning{}, observed{};
         ngc::MachineSessionManager worker;
         const auto authority = worker.state().authority;
         require(worker.powerOn(authority), "Simulation should power on explicitly");
+        require(worker.setContinuousDiagnosticCallback([&](const auto &, auto) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            planning = true;
+            while (!observed && std::chrono::steady_clock::now() < deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            planning = false;
+        }), "install planning snapshot barrier");
         ngc::ToolTable tools;
-        require(worker.start(
-                    authority, {{source,"planning-snapshot-progress.ngc"}},tools),
+        require(worker.start(authority, {{source, "planning-snapshot-progress.ngc"}}, tools),
                 "planning snapshot progress simulation should start");
-        auto snapshot=worker.snapshot();
-        auto maximumSnapshotSeconds=0.0;
-        auto sawMotionDuringPlanning=false;
-        for(int attempt=0;attempt<5000&&snapshot.status!=ngc::SimulationStatus::Error
-            &&snapshot.trajectoryPlanning.continuousHorizons==0;++attempt) {
+        auto snapshot = worker.snapshot();
+        auto maximumSnapshotSeconds = 0.0;
+        auto sawMotionDuringPlanning = false;
+        double previous = 0;
+        for (int attempt = 0; attempt < 5000 && snapshot.status != ngc::SimulationStatus::Error
+                && snapshot.trajectoryPlanning.continuousHorizons == 0; ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            const auto snapshotStarted=std::chrono::steady_clock::now();
-            snapshot=worker.snapshot();
-            maximumSnapshotSeconds=std::max(maximumSnapshotSeconds,
-                std::chrono::duration<double>(std::chrono::steady_clock::now()-snapshotStarted).count());
-            if(snapshot.hasActiveMotion&&snapshot.machinePosition.x>0.01)
-                sawMotionDuringPlanning=true;
+            const auto snapshotStarted = std::chrono::steady_clock::now();
+            snapshot = worker.snapshot();
+            maximumSnapshotSeconds = std::max(maximumSnapshotSeconds,
+                std::chrono::duration<double>(std::chrono::steady_clock::now() - snapshotStarted).count());
+            if (planning && snapshot.hasActiveMotion && snapshot.machinePosition.x > 0.01) {
+                if (previous > 0 && snapshot.machinePosition.x > previous) {
+                    sawMotionDuringPlanning = true;
+                    observed = true;
+                }
+                previous = snapshot.machinePosition.x;
+            }
         }
+        observed = true;
         worker.stop(authority);
         worker.join();
         require(snapshot.status!=ngc::SimulationStatus::Error,snapshot.error);

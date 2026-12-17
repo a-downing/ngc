@@ -12,6 +12,10 @@
 #include "machine/ProductionExecutorCore.h"
 #include "machine/TrajectoryPlanner.h"
 
+#ifdef __linux__
+#include "machine/IpcExecutorBridge.h"
+#endif
+
 #include <chrono>
 #include <format>
 #include <iostream>
@@ -3534,6 +3538,86 @@ namespace {
         }
     }
 
+#ifdef __linux__
+    enum class RestartRace { StopBefore, StopAfter, CoalescedRun, ObservedHold };
+
+    void bridgeRestartRace(const Fixture &f, RestartRace race) {
+        BridgeFixture b;
+        const auto first = b.publish(timed(f, 1, 1, 0.001));
+        b.core->servoTick();
+        b.core->servoTick();
+        b.pump(16);
+        b.acknowledge(first);
+        b.disposition(first, Status::Ok, 0, 0);
+        b.disposition(first, Status::Activated, 1, 0);
+        b.disposition(first, Status::Retired, 2, 11);
+
+        auto plan = timed(f, 1, 0, 0.1, 2);
+        plan->window->predecessor.reset();
+        std::get<PlanChunk>(plan->items.front()).predecessorBranch = 2;
+        auto request = reservation(plan);
+        request.id = {1, 2, Entry::Restart, 1, 1};
+        request.predecessor = 2;
+        const auto handle = b.exchange(request).value.handle;
+        b.write(handle, plan, 0);
+        b.exchange(transport::Finish{handle, b.sent, false});
+        b.core->serviceImmediate();
+        b.pump();
+        b.disposition(handle, Status::Ok, 3, 11);
+
+        // Leave the route ring unread. Hold back the independent IPC
+        // demand consumer across exactly one advancing tick for StopAfter.
+        auto region = std::make_unique<IpcSharedRegion>();
+        initializeIpcSharedRegion(*region, {}, 1, {RemoteRuntime::connection});
+        RemoteRuntime timing;
+        IpcExecutorBridge bridge(*region, timing, *b.core);
+        SharedLatestValueProducer<ExecutorDemand> producer(region->demand);
+        const bool after = race == RestartRace::StopAfter;
+        const bool stop = after || race == RestartRace::StopBefore;
+        producer.publish({2, 1, stop ? ExecutorDemandMode::Stop : ExecutorDemandMode::FeedHold});
+        if (after) {
+            b.core->servoTick();
+            check(b.core->currentSnapshot().activeChunk == 3, "delayed Stop allowed restart entry");
+        }
+        if (race == RestartRace::ObservedHold) {
+            bridge.service(true);
+            b.core->servoTick();
+            check(b.core->currentSnapshot().acknowledgedDemandGeneration == 2, "Hold consumed before Resume");
+        }
+        if (!stop) {
+            producer.publish({3, 1, ExecutorDemandMode::Run});
+        }
+        bridge.service(true);
+        for (unsigned i = 0; i < 4; ++i) {
+            b.core->servoTick();
+        }
+        b.pump(16);
+        b.acknowledge(handle);
+        const auto snapshot = b.core->currentSnapshot();
+        check(snapshot.demandAccepted && snapshot.acknowledgedDemandGeneration == (stop ? 2 : 3)
+            && snapshot.demandedMode == (stop ? ExecutorDemandMode::Stop : ExecutorDemandMode::Run)
+            && snapshot.state == BackendState::Held && !snapshot.activeChunk, "restart race stationary acknowledgement");
+        if (after) {
+            b.disposition(handle, Status::Activated, 4, 11);
+            b.disposition(handle, Status::Retired, 5, 13);
+        } else {
+            b.disposition(handle, Status::Revoked, 4, 11);
+        }
+        WindowEvent event;
+        unsigned routes = 0;
+        while (ipcTryPop(b.channels->routes, event)) {
+            check(event.window == (routes < 11 ? 1 : 2), "restart route identity");
+            ++routes;
+        }
+        check(routes == (after ? 13 : 11), "only activated restart earns entry effects");
+        if (stop) {
+            b.fence(EpochResult::Stopped, 2);
+        } else {
+            b.noFence();
+        }
+    }
+#endif
+
     void bridgePressure(const Fixture &f) {
         BridgeFixture b;
         const auto plan = timed(f, 1, 0, 0.001);
@@ -5198,6 +5282,11 @@ int main(int argc, char **argv) {
         bridgeOrdering(fixture);
         bridgePressure(fixture);
         bridgeSelection(fixture);
+#ifdef __linux__
+        for (auto race : {RestartRace::StopBefore, RestartRace::StopAfter, RestartRace::CoalescedRun, RestartRace::ObservedHold}) {
+            bridgeRestartRace(fixture, race);
+        }
+#endif
         bridgeMixedDelivery(fixture);
         bridgeLegacyFence(fixture);
         bridgeFencePressure();

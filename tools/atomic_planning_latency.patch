@@ -1,0 +1,233 @@
+--- a/src/include/machine/TrajectoryPlanner.h
++++ b/src/include/machine/TrajectoryPlanner.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "LatencyProbe.h"
+
+ #include <algorithm>
+ #include <array>
+@@ -1397,6 +1398,18 @@
+                 return std::unexpected("continuous window identifier exhausted");
+             }
+             const auto normalIds = m_compiler.nextRouteIds();
++            const int kind = latency::recovery ? 3 : movingBoundary ? 2 : 1;
++            latency::mark("solve", normalIds.epoch, m_nextWindow, kind, latency::recovery ? latency::recovery : m_movingPredecessor.value_or(0), m_windowTimingPieces);
++            latency::solving = kind == 1 && m_preparedChainEnded ? 4 : kind;
++            struct EndSolve {
++                ~EndSolve() {
++                    latency::solving = 0;
++                    latency::mark("end");
++                }
++            } endSolve;
++            if (latency::delay && movingBoundary) {
++                std::this_thread::sleep_for(std::chrono::milliseconds(120));
++            }
+             const auto routeEntry = m_emittedExit.value_or(m_continuousBoundary);
+             const auto finalize = [&](std::unique_ptr<ContinuousTrajectoryPlan> continuous,
+                     std::vector<TrajectoryPlannerInput> inputs, std::optional<OnPathStop> alternative) {
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/WindowPlanningCoordinator.h"
+
+ #include <stdexcept>
+@@ -258,7 +259,9 @@
+         if (m_retryTarget) {
+             m_planner.m_lastRollingFailure.clear();
+         }
++        latency::recovery = m_alternative ? m_active->plan->window->id : 0;
+         auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
++        latency::recovery = 0;
+         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+         ++m_stats.solves;
+         m_stats.recoverySolves += m_alternative;
+--- a/src/include/machine/ExecutorDemandController.h
++++ b/src/include/machine/ExecutorDemandController.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "LatencyProbe.h"
+
+ #include "machine/MotionBackend.h"
+
+@@ -18,6 +19,7 @@
+                 .epoch = epoch,
+                 .mode = mode,
+             };
++            latency::demand("publish", demand);
+             if (m_backend.publishDemand(demand)
+                 != DemandPublishResult::Published) {
+                 return false;
+--- a/src/ProgramExecutionController.cpp
++++ b/src/ProgramExecutionController.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/ProgramExecutionController.h"
+
+ #include <cmath>
+@@ -105,10 +106,14 @@
+
+         if (m_feedHoldInProgress && snapshot.demandedMode == ExecutorDemandMode::FeedHold) {
+             m_feedHoldInProgress = false;
++            latency::sample("matched", snapshot);
+             m_feedHoldHeld = true;
+             m_state = ProgramExecutionState::Paused;
+         } else if (snapshot.queuedExecutionItems == 0) {
+             if (m_stopRequested && snapshot.demandedMode == ExecutorDemandMode::Stop) {
++                if (!m_stationaryGeneration) {
++                    latency::sample("matched", snapshot);
++                }
+                 m_stoppedPosition = snapshot.commanded.position;
+                 if (m_driver.windowEnabled()) {
+                     m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
+@@ -127,6 +132,7 @@
+
+     void ProgramExecutionController::consumeCommands() {
+         while (auto command = m_commands.tryPop()) {
++            latency::mark("dispatch", m_epoch, 0, std::holds_alternative<Stop>(*command) ? 4 : std::holds_alternative<FeedHold>(*command) ? 3 : 2);
+             if (std::holds_alternative<Stop>(*command)) {
+                 requestStop();
+                 return;
+--- a/src/MachineSession.cpp
++++ b/src/MachineSession.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/MachineSession.h"
+
+ #include <cmath>
+@@ -19,6 +20,7 @@
+         }
+
+         m_commands.push_back(std::move(command));
++        latency::mark("queued");
+
+         return true;
+     }
+--- a/src/include/machine/MachineSessionManager.h
++++ b/src/include/machine/MachineSessionManager.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "LatencyProbe.h"
+
+ #include <algorithm>
+ #include <chrono>
+@@ -1310,6 +1311,8 @@
+                 }
+                 if (latest) {
+                     std::scoped_lock lock(m_timedSnapshotMutex);
++                    static thread_local latency::Observer observer;
++                    observer.observe(*latest, "frontend", "observed");
+                     m_latestTimedBackendSnapshot = *latest;
+                 }
+
+--- a/src/IpcExecutorBridge.cpp
++++ b/src/IpcExecutorBridge.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/IpcExecutorBridge.h"
+
+ #include <variant>
+@@ -44,6 +45,8 @@
+             m_windows->quiesce();
+         }
+
++        latency::dump();
++
+         return stopped;
+     }
+
+@@ -77,6 +80,8 @@
+             if (m_policy != nullptr) {
+                 m_policy->observeSnapshot(m_latestSnapshot);
+             }
++            static thread_local latency::Observer observer;
++            observer.observe(m_latestSnapshot, "peerAck", "peerRest");
+             m_snapshotProducer.publish(m_latestSnapshot);
+             progressed = true;
+         }
+@@ -110,6 +115,7 @@
+             }
+         }
+         if (m_pendingDemand.has_value()) {
++            latency::demand("forward", *m_pendingDemand);
+             const auto result = m_demand.publishForwarded(*m_pendingDemand);
+             if (result != DemandPublishResult::Unavailable) {
+                 m_pendingDemand.reset();
+--- a/src/include/machine/ProductionExecutorCore.h
++++ b/src/include/machine/ProductionExecutorCore.h
+@@ -1,4 +1,5 @@
+ #pragma once
++#include "LatencyProbe.h"
+
+ #include <algorithm>
+ #include <array>
+@@ -117,6 +118,11 @@
+
+     class ProductionExecutorCore final : public MotionBackend {
+     public:
++        auto probeRoute() const {
++            return std::pair{m_windows ? int(m_windows->phase) : 0, m_windows ? m_windows->id : 0};
++        }
++        bool probeStopping() const { return m_planStop.has_value(); }
++
+         static constexpr std::size_t PLAN_CAPACITY = 8;
+         static constexpr std::size_t CONTROL_CAPACITY = 16;
+         static constexpr std::size_t INGRESS_CAPACITY =
+--- a/src/InProcessSimulationRuntime.cpp
++++ b/src/InProcessSimulationRuntime.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/InProcessSimulationRuntime.h"
+
+ #include <algorithm>
+@@ -220,7 +221,28 @@
+         bool advanceTick(const bool publishSnapshot) noexcept {
+             drainSyntheticConfiguration();
+             applySyntheticInputs();
++            static thread_local latency::Observer observer;
++            static thread_local DemandGeneration braking{};
++            static thread_local std::pair<int, std::uint64_t> last{};
++            const auto before = m_core.currentSnapshot();
++            const auto start = latency::now();
+             m_core.servoTick(publishSnapshot);
++            const auto &after = m_core.currentSnapshot();
++            const auto route = m_core.probeRoute();
++            if (route != last) {
++                last = route;
++                latency::route = route.first;
++                latency::mark("route", after.epoch, after.acknowledgedDemandGeneration, route.first, route.second, after.lastBranch);
++            }
++            if (before.acknowledgedDemandGeneration != after.acknowledgedDemandGeneration) {
++                latency::mark("tick", after.epoch, after.acknowledgedDemandGeneration, unsigned(after.demandedMode), before.activeChunk,
++                    before.lastBranch, before.commanded.velocity.length(), before.commanded.acceleration.length(), latency::now() - start);
++            }
++            observer.observe(after, "ack", "rest");
++            if (braking != after.acknowledgedDemandGeneration && (m_core.probeStopping() || m_core.lastTickObservation().feedHolding)) {
++                braking = after.acknowledgedDemandGeneration;
++                latency::sample("brake", after);
++            }
+             const auto observation = m_core.lastTickObservation();
+             recordObservation(observation);
+             if (observation.completedMove != 0) {
+--- a/src/WindowPeerBridge.cpp
++++ b/src/WindowPeerBridge.cpp
+@@ -1,3 +1,4 @@
++#include "LatencyProbe.h"
+ #include "machine/WindowPeerBridge.h"
+
+ #include <stdexcept>
+@@ -56,7 +57,14 @@
+     bool PeerBridge::forward() noexcept {
+         WindowSnapshot snapshot;
+         if (m_windows.tryTakeWindowSnapshot(snapshot)) {
++            static thread_local std::pair<WindowPhase, std::uint64_t> last{};
++            const auto route = std::pair{snapshot.phase, snapshot.window};
++            if (route != last) {
++                latency::mark("route", snapshot.execution.epoch, snapshot.execution.acknowledgedDemandGeneration,
++                    unsigned(snapshot.phase), snapshot.window, snapshot.execution.lastBranch);
++                last = route;
++            }
+             m_snapshots.publish(snapshot);
+         }
+
+         WindowEvent event;

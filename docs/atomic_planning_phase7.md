@@ -1,6 +1,6 @@
 # Phase 7 · Planning window validation
 
-[Phase 7.2.1 retained history](#phase-721-retained-geometry-and-planning-history) · [History measurements](atomic_planning_history.csv) · [Phase 7.2.2 executable sizing](#phase-722-executable-window-and-slot-sizing) · [Payload measurements](atomic_planning_payload.csv)
+[Phase 7.2.1 retained history](#phase-721-retained-geometry-and-planning-history) · [History measurements](atomic_planning_history.csv) · [Phase 7.2.2 executable sizing](#phase-722-executable-window-and-slot-sizing) · [Payload measurements](atomic_planning_payload.csv) · [Phase 7.3 control latency](#phase-73--operator-feed-hold-and-stop-latency) · [Control trials](atomic_planning_latency.csv)
 
 ## Phase 7.1 · Legacy and Shared Simulation performance
 
@@ -913,3 +913,161 @@ done
 All four focused tests passed in 49.26 s. The [pool tests](../src/PlanningWindowPoolTests.cpp) include 2,000 alternating cancellations and stale dispositions with sole plan ownership, zero tickets and diagnostic eviction checked, plus 2,000 concurrent admission/revocation generations. Both consecutive Release runs passed **18/21** in 148.34 and 148.40 s. All three IPC suites passed twice. Both normalized logs matched 7.2.5 exactly. Existing first failures remain moving Simulation snapshots in ngc_tests, following-error latching in ngc_mesa_tests and Huanyang startup Stop response validation in ngc_physical_backend_tests. Later cases in those executables remain unverified.
 
 **7.2.6 and Phase 7.2 are complete for the current opt-in implementation, Linux Release fixtures and configured hardware-free host.** The result supports the existing capacities and host policy in that scope. It does not certify a fixed process budget for arbitrary programs, finite memlock policies or other platforms. Before deployment, repeat lock, fault and stack checks with the target allocator, libraries, thread set and resource limits. Size frontend memory against the intended program, retained presentation, Preview and diagnostic workload. Physical I/O and additional workers require separate measurements and qualification. Independent near-limit tail feasibility remains a separate review. The next proposed stage is **7.3 control latency**, including obsolete solves and recovery. No latency qualification, physical execution or commissioning was performed. ABI 13, Legacy default and Shared opt-in are unchanged.
+
+## Phase 7.3 · Operator Feed Hold and Stop latency
+
+**The longest observed wait was before publication.** A gentle stationary search kept an accepted Stop queued for 254.318 ms. Among natural Simulation trials moving at the control tick, entry to publication reached 30.529 ms for Hold and 31.762 ms for Stop during Adaptive initial planning. Restricting to moving-entry solves gives 20.189 and 18.166 ms respectively on Rosette. These are individual observations under the measured conditions. There is no established operator response limit.
+
+### Where a request waits
+
+The [manager and host](../src/include/machine/MachineSessionManager.h) serialize target and generation validation with admission. The outer manager mutex covers delegation. The host mutex protects power, activity, the pending presentation and admission checks. Hold also reads controller state under its mutex and checks the bounded command queue. Stop clears queued commands before enqueue. A prior accepted Hold can therefore disappear before dispatch, or its demand can be superseded before consumption. API success means queued. The immediate Holding display is no evidence of executor action. Neither command is the independent emergency-stop control block. The hosted executor samples that protective path locally. Simulation still needs scheduler service for sampling.
+
+The program thread releases the host lock for [session service](../src/include/machine/MachineSession.h). The [controller](../src/ProgramExecutionController.cpp) services commands before checking batch eligibility. It handles a registration-time Hold as start-held, publishes Hold on an eligible Running operation and gives Stop priority through convergence. It requires matching epoch, generation, accepted mode, Held, no active joints and stationary commanded PVA. Stop also requires no queued execution items. Run after an operator Hold requires explicit Resume. Shared closure and Idle can make a queued Hold inapplicable. Shutdown can initiate Stop independently of dequeue.
+
+The same thread drains events and presentation, then pumps up to 64 [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) steps. It checks for queued commands after successful steps and before pumping at supply rest. A request can race a check. A single step can include synchronous [rolling search](../src/include/machine/TrajectoryPlanner.h), prefix and suffix compilation, tail and traversal proofs, or finalization. The compiler progress callback tries the host lock for a display refresh at most once per 16 ms. It never drains commands. A request arriving during a solve waits for remaining work plus the return through service and scheduling. Another solve after publication can delay frontend matching even when the executor already acknowledged. A Shared [private solve](../src/WindowPlanningCoordinator.cpp) yields before classification. Route selection can obsolete the candidate while this work runs. Planning from predicted S confers no restart permission.
+
+The sole [demand controller](../src/include/machine/ExecutorDemandController.h) assigns generations. Simulation publishes locally. Machine publishes through the ABI 13 latest-value mailbox. The [peer](../src/IpcExecutorPeer.cpp) can sleep 100 us after an idle pass. Its [bridge](../src/IpcExecutorBridge.cpp) services outputs, demand, ordered legacy ingress and then window service. A blocked event does not block the demand mailbox. Work already executing on the peer NRT thread, including Finish verification, can delay its next pass. The [core](../src/ProductionExecutorCore.cpp) samples demand before convergence, bounded ingress, second convergence, ownership, [window admission](../src/ProductionExecutorWindows.cpp) and advancement. A stationary restart may be admitted and activated in the same advancing tick. When admission occurs without advancement, a later tick rechecks permission. Consumption determines the order. Frontend submission time alone cannot establish it.
+
+[Simulation](../src/InProcessSimulationRuntime.cpp) uses a 1 ms servo period and normally a 10 ms scheduler period, hence 10 or 500 ticks per nominal wake here. Crossing a chunk mid-batch can wait for NRT refill even at 1x. Above 1x the scheduler also checks refill and rolling supply at batch start and rolling supply mid-batch. Shared disables the Legacy rolling continuation wait. The RAII refill guard covers accelerated NRT work. The host releases the refill opportunity on normal and paused passes and releases the guard on exit or before the ordinary timed wait. Paused polling can take 16 ms with no command notification. A queued command wakes the host. Nothing wakes a synchronous solve to service a command. Machine scheduling has no refill wait.
+
+The dedicated frontend reader drains latest observations and normally waits 1 ms. GUI snapshots overlay its cache. Intermediate acknowledgements can be skipped. The program thread joins stationary evidence to ordered disposition, selected effects, transfer drain and the matching epoch fence for Shared Stop. A supply rest alone cannot finish the epoch. Final status and host join include additional work. Neither the pump count, the servo period nor polling intervals bound wall latency under scheduling, lock contention, synchronous work or delayed delivery.
+
+### Measurement contract
+
+The [Phase 1 patch](../tools/atomic_planning_control.patch) fails standalone applicability in ProductionExecutorCore.cpp. It depended on earlier trace instrumentation. The [new patch](../tools/atomic_planning_latency.patch) and [recorder](../tools/LatencyProbe.h) apply only in a disposable source tree. The [diagnostic](../tools/atomic_planning_latency.cpp) uses the public manager API with the Phase 7 smoothing and planning settings. Each child runs one target request. Only the explicit Shared test constructor can select Machine and it names the hardware-free test peer. Input preparation uses the 7.1 recipes. No operator stores are loaded.
+
+The [trial CSV](atomic_planning_latency.csv) contains signed microseconds from API entry except tickNs and non-time fields. Each row identifies fixture, backend, multiplier, target, action and zero-based repetition. Linux steady-clock nanoseconds share a monotonic domain across parent and child. The [reducer](../tools/atomic_planning_latency_report.py) sorts both streams and joins to the first corresponding publication by epoch, demand generation and mode (3 Hold, 4 Stop). A later cleanup Stop cannot satisfy a measured Hold. Blank means unavailable. Per-trial differences are meaningful. Independent column maxima must never be summed.
+
+* queued samples just after insertion under the queue lock. api is successful return. dispatch samples after pop. publish and forward sample immediately before the corresponding mailbox calls. Use dispatch minus queued for queue residence including scheduling. Dequeue can precede API return.
+* phase at entry and returnPhase at API return use outside (0), stationary entry (1), moving entry (2), recovery (3) or ended stationary input (4). It describes planner input. speed and x come from the preceding manager snapshot in inches and seconds. ticks is the latest displayed Simulation counter. solveStart and solveEnd enclose the overlapping planner call from after boundary setup through return, including any injected wait. pieces measures timing pieces at entry. candidate is the prospective ID, which can repeat on unsuccessful searches. predecessor identifies the moving or stopped window. window, route and branch are the latest preceding route observation. routes lists subsequent time:window:phase:lastBranch transitions, including cleanup. Route phases 0–5 mean none, normal, alternative, terminal, supply held and failed rest. Machine routes are peer observations and can skip transitions.
+* Simulation tick is the post-call sample for the generation-changing tick. tickNs approximates its width including wrapper work. Consumption lies inside that call. v, a, chunk and lastBranch refer to the previous commanded state. ack records accepted generation after the tick. brake marks the first sampled feed-holding or active controlled-stop profile. Speed can still increase. An already Held acknowledgement needs no braking. rest checks stationary Held with the same motion and queue conditions as the controller. Machine peerAck and peerRest are the first corresponding peer NRT observations. v, a and chunk there are post-tick values. Machine consumption and first braking are inferred only between forwarding and observation. No RT clock or logging probes were added.
+* frontend and observed are first accepted and first stationary samples at the frontend reader. matched is controller recognition. paused marks visible Hold. visible ends the target loop, which for supply Hold continues through explicit Resume and restart or program end. run and runPublish identify renewed authorization. joined includes cleanup, including a separate Stop where needed. fence is final Shared outcome (0 Completed, 1 Stopped, −1 absent). tickets counts remaining associations. An unrequested timeout or completion is a missed target and has no latency.
+* The observer sleeps 200 us between snapshots. busy adds a second snapshot caller yielding between reads. Both compete for manager and host locks. Each process retains up to 8,192 records and dumps after quiescence. Clocks, extra Simulation snapshot reads, atomic recording, observer scheduling, snapshot coalescing and the refill protocol perturb results. No overhead subtraction or hard latency threshold is implied.
+
+### Linux Release observations
+
+**198 attempts, 168 accepted, 84 per action.** Each combination has three repetitions per action. All accepted trials reached matching stationary acknowledgement (epoch 1, generation 3), with zero final live tickets. All 84 Stops reached Stopped. All 84 Holds reached Paused, including six followed by explicit Resume. No accepted request timed out, faulted, was rejected or superseded. Simulation recorded 90 moving responses and 60 stationary acknowledgements, equally split by action. All 90 first profile observations were on the generation-changing tick. The largest measured wrapper interval on those demand changes across Simulation was 17.824 us. The peer provided 18 matched observations including six at supply rest.
+
+The 30 misses are retained. Six Shared 50x linear trials completed without catching moving work with a moving snapshot. Six Legacy 50x Adaptive trials missed stationary entry with zero observed speed. For that reason initial targets planner entry regardless of observed motion on both implementations. Six injected obsolete targets missed under ordinary batching. Twelve Rosette relief targets expired after 8 s without catching a moving solve above 0.4 in/s. The earlier Rosette moving cases at 1x can still be on a rapid or plunge. These trials do not cover the full speed range or reproduce the older Phase 1 maximum. No cleanup Stop from a miss contributes a sample.
+
+The next table reports independent observed maxima in **milliseconds**, in each cell entry to publication / entry to visible Paused or Stopped. Each action uses three observations. A dash indicates no measured target. Matched inputs and trigger predicates do not imply matched consumed PVA. In particular the Legacy and Shared Rosette 1x Hold speeds at the control tick differed by orders of magnitude in some trials.
+
+| Fixture, target and multiplier | Legacy Hold | Shared Hold | Legacy Stop | Shared Stop |
+| --- | ---: | ---: | ---: | ---: |
+| Linear, stationary 1x | 16.276 / 33.707 | 16.085 / 22.615 | 16.264 / 21.891 | 16.758 / 23.661 |
+| Linear, moving solve 1x | 13.498 / 179.954 | 14.681 / 178.578 | 12.668 / 61.302 | 14.218 / 59.720 |
+| Linear, outside solve 1x | 0.072 / 168.456 | 0.009 / 131.517 | 0.009 / 49.065 | 0.117 / 32.133 |
+| Linear, outside with reader 1x | 0.037 / 168.199 | 0.144 / 131.057 | 0.025 / 48.565 | 0.278 / 31.736 |
+| Linear, moving solve 50x | 12.374 / 44.142 | — | 12.679 / 14.437 | — |
+| Gentle, ended stationary 1x | 253.004 / 254.737 | 254.178 / 264.842 | 254.318 / 258.725 | 245.499 / 257.416 |
+| Gentle, ended stationary 50x | 249.547 / 249.747 | 250.677 / 251.199 | 246.881 / 248.246 | 251.238 / 257.498 |
+| Adaptive, initial 50x | 30.529 / 83.461 | 29.721 / 29.966 | 31.762 / 33.496 | 33.835 / 39.301 |
+| Adaptive, stationary 50x | — | 35.515 / 36.926 | — | 29.439 / 38.550 |
+| Rosette 30k F3600, moving solve 1x | 16.410 / 28.766 | 17.932 / 187.452 | 15.593 / 29.320 | 18.166 / 67.953 |
+| Rosette 30k F3600, moving solve 50x | 15.054 / 16.587 | 20.189 / 20.727 | 14.857 / 16.788 | 18.080 / 20.568 |
+
+**Separate interleavings and peer cases**, same units and convention. The ordinary Linux peer runs independently at 1 ms. Its supply fixture defers planning after the first commit until request return. The Shared 50x supply fixture uses natural starvation. For alternative, recovery and obsolete targets the diagnostic sleeps 120 ms in moving solves only. At 50x the first alternative could already be selected before another moving solve started. The sleep did not extend that recovery solve.
+
+| Linear target | Hold | Stop |
+| --- | ---: | ---: |
+| Shared 1x, obsolete solve with 1 ms scheduler (single) | 72.216 / 81.005 | 72.791 / 81.214 |
+| Shared 1x, executing alternative | 0.243 / 83.950 | 0.239 / 45.164 |
+| Shared 1x, recovery during alternative | 13.279 / 79.660 | 13.553 / 60.845 |
+| Shared 50x, recovery at S | 14.259 / 15.703 | 14.634 / 16.244 |
+| Shared 50x, supply rest | 0.007 / 1.308 | 0.005 / 10.834 |
+| Peer, outside solve | 0.008 / 8.777 | 0.006 / 7.980 |
+| Peer, moving solve | 14.686 / 181.923 | 14.220 / 64.293 |
+| Peer, supply rest | 0.008 / 2.341 | 0.007 / 3.589 |
+
+With default batching the linear executor could wait for refill at an earlier chunk before B. With one tick per scheduler wake it crossed B while the obsolete solve was still running. All six single trials observed alternative window 1, branch 2 at entry, prospective moving window 2 and one obsolete result. The injected wait plus real work left 71.640–72.654 ms of solve time after entry. These are constructed interleavings. They demonstrate the inability to interrupt work even after its result becomes useless. They establish no natural maximum for obsolete work.
+
+**Per-stage maxima** across accepted trials including targeted cases, in milliseconds unless marked. Reader to match includes any subsequent NRT work. Match to visible includes the remaining drain and polling for Stop. Join after loop can include a separate controlled Stop, thread teardown and power down. The peer timing columns use peer observations in place of same-tick measurements.
+
+| Interval | Legacy | Shared | Peer |
+| --- | ---: | ---: | ---: |
+| API duration, us | 7.905 | 5.851 | 4.960 |
+| Queue insertion to dispatch | 254.318 | 254.177 | 14.686 |
+| Dispatch to publication, us (rounded up) | 0.2 | 0.6 | 0.3 |
+| Publication to peer forwarding | — | — | 0.152 |
+| Local publication or peer forwarding to accepted observation | 9.929 | 9.874 | 1.110 |
+| Accepted observation to rest | 160.043 | 160.002 | 164.990 |
+| Rest to frontend stationary sample | 1.055 | 1.046 | 1.007 |
+| Frontend stationary sample to controller match | 13.684 | 3.113 | 1.045 |
+| Match to visible response | 0.591 | 12.386 | 3.605 |
+| Loop exit to joined | 10.505 | 12.288 | 11.427 |
+
+The busy reader took 71,806–145,027 snapshots per trial. API entry to return stayed below 8 us here. This small sample cannot exclude lock starvation. All 120 overlapping calls returned before their measured solve ended. The largest gap from solve end to publication among these calls was 1.386 ms. In linear-legacy-1-stationary-hold-0 the cache already showed rest at 19.841 ms, but the controller matched at 33.525 ms after another solve. Acceleration changes wall time spent on trajectory execution and where waits occur. It cannot scale down a CPU solve by the playback multiplier.
+
+**Actual worst visible trials** per target and action, plus moving Simulation examples. Every timestamp on a row is cumulative from one API entry in milliseconds. The peer Ack and Held timestamps are upper observations. The two peer publications below reached forwarding at 14.582 and 14.256 ms respectively.
+
+| Trial | Solve end | Publish | Ack | Held | Reader rest | Matched | Visible | Joined |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| gentle-legacy-1-ended-hold-2 | 247.217 | 247.225 | 253.012 | 253.012 | 253.757 | 254.686 | 254.737 | 263.366 |
+| gentle-legacy-1-ended-stop-2 | 250.111 | 250.119 | 257.472 | 257.472 | 258.486 | 258.580 | 258.725 | 267.523 |
+| gentle-shared-1-ended-hold-0 | 252.992 | 254.178 | 263.345 | 263.345 | 264.291 | 264.765 | 264.842 | 276.367 |
+| gentle-shared-50-ended-stop-2 | 249.999 | 251.238 | 251.247 | 251.247 | 251.334 | 251.342 | 257.498 | 264.476 |
+| linear-peer-1-moving-hold-2 | 14.324 | 14.466 | 15.683 | 180.673 | 181.036 | 181.854 | 181.923 | 184.189 |
+| linear-peer-1-moving-stop-1 | 14.130 | 14.220 | 15.207 | 61.143 | 61.253 | 61.879 | 64.293 | 68.951 |
+| 3600-shared-1-moving-hold-0 | 16.305 | 16.817 | 26.149 | 186.151 | 186.475 | 187.348 | 187.452 | 198.021 |
+| 3600-shared-1-moving-stop-0 | 16.452 | 16.960 | 26.431 | 56.436 | 56.785 | 57.194 | 67.953 | 76.468 |
+
+The longest queue residence was gentle-legacy-1-ended-stop-0. Of 254.318 ms in the queue, 254.308 ms overlapped the residual solve. Its 8,397 timing pieces and zero initial speed separate planning latency from braking. The two Rosette examples had 0.19685 in/s at consumption. Their profile response began on the acknowledging tick, followed by approximately 160 and 30 ms of wall time to rest respectively. Even the same initial speed does not imply identical acceleration, remaining path or stop policy.
+
+### Ordering, progress and regressions
+
+* [bridgeRestartRace](../src/PlanningWindowPoolTests.cpp) steps the Linux IPC demand producer, IpcExecutorBridge, window transport and the same core in one process. It stages a verified restart after supply rest. A nonadvancing service call creates a deterministic admission gap. With the 11 prior route effects unread, Stop forwarded before advancement revokes the descriptor. Publishing the identical Stop but delaying the bridge one advancing tick produces activation and retirement with exactly two extra entry effects. Both orders return the handle once, acknowledge stationary Stop generation 2 and deliver the Stopped fence. This constant-position fixture isolates credit and order. The ordinary peer, RT moving Stop and Simulation profiles cover actual braking. There is no claim of an externally schedulable gap inside one advancing call.
+* The same fixture separately forwards Hold then Run and coalesces them before forwarding. Both revoke the generation-1 restart, acknowledge Run 3, preserve the earlier effects and emit no terminal fence. Existing stationaryRestart also proves fresh entry and stale replay rejection. In every measured supply Hold the operator resumed after visible pause, Run advanced to generation 4 and a fresh window activated. At 50x all three reached completion with ten restarts each. Peer cases observed resumed motion then stopped. Supply Stop needed no Resume.
+* bridgeSelection varies Finish across B with bytes already staged. bridgeOrdering separates staging, admission and activation. remoteInterrupt, remoteLateReserve and remoteFinishPressure exercise interrupted transfers and blocked replies. The [Linux IPC suite](../src/IpcTests.cpp) exercises partial uploads, blocked delivery, peer loss, failure and terminal drain. These tests complement the separately delayed demand. A descriptor, return or latest snapshot cannot substitute for ordered evidence.
+* acceleratedSupply explicitly releases mid-batch waits at ticks 2, 4 and 6. It checks progress through alternative selection, rest, storage return and cancellation with unread effects, then requires a Stop fence and ownership return. [testSharedWindowPlayback](../src/test.cpp) covers complete manager epochs at 1x and 1000x. The 50x trials add real solve, Hold, Resume and Stop interleavings. This is conditional progress with a serviced NRT owner. A stalled owner or unfair scheduler has no wall-time guarantee.
+* The historical moving-snapshot failure was a test race. An [isolated trace of the original check](atomic_planning_latency_snapshot.csv) logged each poll of testTimedSimulationPublishesSnapshotsDuringPlanning at e5bfd8a. By poll 12 motion was visible and X increased through 0.00106667 at 0.08 in/s. Poll 42 already saw the first continuous horizon and ended observation before X could exceed 0.01. A snapshot counter and the independently overlaid pose can have different ages. The revised regression holds the existing NRT continuous diagnostic callback open with a finite escape. It requires two increasing active positions above the same threshold during that interval, retains the snapshot duration check and requires planning to finish. This isolates reader progress while the planner cannot service controls. No production timing change was indicated.
+
+### Configured Linux host
+
+The [configured tests](linux_build.md#shared-planning-windows-on-a-configured-rt-host) used the uninstrumented hardware-free peer. Kernel 6.18.40-rt6-arch2-3-rt-lts reported PREEMPT_RT active. CPUs 6–7 and 14–15 were isolated, CPU 15 and sibling 7 outside the caller's 0–5,8–13 affinity. Priority limit 98, unlimited memlock, timer migration off, workqueue mask 3f3f and performance policy were checked. Peer policy verification passed on every connection with a pinned FIFO 98 servo, NRT exclusion and 30,164–30,168 KiB locked. No persistent configuration changed.
+
+[RT samples](atomic_planning_latency_rt.csv) cover 9,800 reported 1 ms ticks across six normal connections with no misses or skips, 13.368 us maximum wake lateness, 7.454 us maximum execution and 981.718 us minimum slack. Moving Stop accounted for 100 reported ticks. A separate deliberate 3.5 ms delay recorded one miss, three skips and −2,525,392 ns slack at tick 170. Safe output occurred on that same tick, X stayed at 0.050345245441623436, the Faulted fence drained and shutdown acknowledged safe outputs. These tests establish host policy and execution behavior. The end-to-end Machine table used ordinary scheduling and cannot be interpreted as configured RT latency or physical response.
+
+### Reproduction
+
+Use a fresh build/latency directory. The [source copier](../tools/atomic_planning_source.py) leaves operator state outside the isolated run directory. The [runner](../tools/atomic_planning_latency.py) records one trace per process and defaults to three repetitions. The retained matrix was collected in two batches, adding single, initial and relief targets after inspecting misses. The production build overlapped the end of the last ordinary batch and the start of the supplementary batch. Treat the timings as loaded observations. All benchmarks finished before verification. The reducer checks ordering and terminal state on matched rows. remainingUs, queueUs and totalUs give residual solve time after insertion, queue residence and visible response respectively.
+
+~~~sh
+git apply --check tools/atomic_planning_latency.patch
+python3 tools/atomic_planning_source.py --latency
+python3 tools/atomic_planning_inputs.py build/latency/runs
+cmake -S build/latency/source -B build/latency/bin -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/latency/bin -j8 --target ngc_simulation_diagnostic ngc_ipc_test_peer
+python3 tools/atomic_planning_latency.py build/latency/results
+python3 tools/atomic_planning_latency_report.py build/latency/results > build/latency/summary.csv
+~~~
+
+For the uninstrumented build, check host prerequisites again before the two optional RT commands. CPU 15 is specific to this host.
+
+~~~sh
+cmake --build build -j8
+uname -r
+ulimit -r
+ulimit -l
+cat /sys/kernel/realtime /sys/devices/system/cpu/isolated /sys/devices/system/cpu/cpu15/topology/thread_siblings_list
+taskset -pc $$
+host=$(mktemp --suffix=.toml)
+printf '%s\n' '[runtime]' 'realtime_cpu = 15' 'realtime_priority = 98' 'lock_memory = true' > "$host"
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-realtime "$host"
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-deadline-fault "$host"
+ctest --test-dir build -R '^ngc_(window_pool|window_transport|production_executor|ipc_window|ipc_window_manager|ipc)_tests$' --output-on-failure --output-log /tmp/ngc73-focus.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc73-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc73-release2.log
+~~~
+
+### Synchronous planning decision
+
+**A queued control can wait essentially the entire residual solve.** The historical 7.1 solve and restart maxima measured other intervals. Here, even at zero velocity the session sometimes took over a quarter second to publish an accepted demand. Moving work also delayed publication, including controls during a result already made obsolete by alternative selection. The observed data justify evaluating the [single cancellable planning worker](atomic_planning_windows.md#deferred-engineering-decisions) before wider adoption. No response budget was specified. No finite worst-case service bound or pass/fail latency decision follows.
+
+A prototype should leave the session as sole publisher and owner of demand, authority, presentation, ordered disposition, restart authorization and fencing. Give one worker an immutable, charged input view and private compiler/search state. Bound the handoff to one outstanding candidate, reserve disjoint identifiers and keep cancelled inputs pinned until quiescence. Check cancellation between attempts and during long compilation/proof stages. Never let a callback dispatch reentrantly into mutable planner state. The session must be able to publish Stop without waiting for cancellation, and must reject obsolete results by epoch, predecessor, selected route, cursor and current authorization. Preserve stream failures, require renewed acknowledged Run and a matching rest before restart, and join before teardown or storage reuse. Keep the accelerated clock runnable for tick-dependent waits. Measure extra retained memory, cancellation tail, new contention, supply stops and recovery frequency alongside this matrix. A worker removes one queue dependency but cannot guarantee peer, scheduler, verification or braking time.
+
+### Release verification and disposition
+
+All six focused tests passed in 142.15 s. Both consecutive permitted Release runs passed **19/21** in 162.21 and 162.19 s, including all three IPC suites. Comparing each /tmp/ngc73-releaseN.log to its /tmp/ngc726-releaseN.log after removing elapsed times showed only the change from failing to passing ngc_tests and its resulting output and summary differences. The snapshot regression and subsequent tests in that executable now ran successfully twice. The two existing first failures remain Mesa following-error latching in ngc_mesa_tests and Huanyang rejected startup Stop validation in ngc_physical_backend_tests. Later cases in those executables remain unverified. The physical Mesa executable was excluded.
+
+**Phase 7.3 characterization and ordering verification are complete in the tested Linux scope.** The remaining issue is synchronous service latency. Next, prototype the single-worker option in isolation and compare paired trials, particularly long stationary searches, genuinely obsolete moving work and higher-speed Rosette motion. Qualification would additionally require operator response criteria, broader loaded-host evidence and an independent physical review. No physical operation, production execution change, default change or ABI change was made. Legacy remains the default, Shared remains opt-in and ABI 13, the 7.2 capacities, Finish count and outward-rounded traversal checks, failed-start handling and terminal Unavailable are unchanged.
