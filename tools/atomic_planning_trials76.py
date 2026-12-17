@@ -6,7 +6,7 @@ import subprocess
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--root', required=True, type=Path)
-parser.add_argument('group', choices=['main', 'phase', 'long', 'guard', 'control', 'observer', 'normal', 'late'])
+parser.add_argument('group', choices=['main', 'phase', 'long', 'guard', 'control', 'observer', 'normal', 'late', 'supply', 'responses', 'sweep', 'starvation', 'confirmation'])
 args = parser.parse_args()
 root = args.root.resolve()
 out = root / args.group
@@ -31,7 +31,32 @@ def run(variants, count, name='linear', rate=50, period=10, action='none', targe
         variants = variants[1:] + variants[:1]
 
 
-if args.group == 'normal':
+if args.group == 'confirmation':
+    run([('proof', 'worker'), ('input', 'worker'), ('trace', 'worker')], 24)
+elif args.group == 'starvation':
+    for action in ('hold', 'stop'):
+        run([('base', 'peer'), ('base', 'peerworker')], 2, rate=1, action=action, target='supply')
+elif args.group == 'sweep':
+    for rate in (2, 3, 4, 5, 6, 8, 10):
+        run([('base', 'worker')], 2, rate=rate)
+elif args.group == 'supply':
+    arms = [('trace', 'shared'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
+    for rate in (3, 50):
+        run(arms, 24, rate=rate)
+        run([('light', 'worker'), ('repeat', 'worker'), ('light', 'shared'), ('repeat', 'shared')], 8, rate=rate)
+        run([('base', 'legacy')], 4, rate=rate)
+    run(arms + [('base', 'legacy')], 4, rate=1)
+    path = root / 'runs' / 'long.nc'
+    path.write_text('G20 G64 P0.00001\nF180\n' + ''.join(f'G1 X{i/10000:.5f}\n' for i in range(1, 8401)) + 'M30\n')
+    run(arms + [('base', 'legacy')], 4, 'long')
+elif args.group == 'responses':
+    arms = [('trace', 'shared'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
+    for name, rate, target in [('linear', 1, t) for t in ('moving', 'busy', 'outside', 'obsolete', 'recovery')] + [
+            ('linear', 50, 'recovery'), ('linear', 50, 'supply'), ('gentle', 1, 'ended'), ('gentle', 1, 'late'),
+            ('adaptive', 50, 'initial'), ('3600', 50, 'relief'), ('100k', 50, 'busy'), ('100k', 50, 'outside')]:
+        for action in ('hold', 'stop'):
+            run(arms, 2, name, rate, action=action, target=target)
+elif args.group == 'normal':
     run([('guarded', 'shared'), ('guarded', 'worker')], 2, rate=1)
 elif args.group in ('observer', 'late'):
     run([('light', 'shared'), ('trace', 'worker'), ('light', 'worker'), ('trace', 'shared')], 8 if args.group == 'observer' else 16)

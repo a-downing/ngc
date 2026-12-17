@@ -2060,3 +2060,420 @@ a scheduler deadline without postponing a tick. Preserve the command
 and ordered-service boundaries. The evidence does not support a new
 default, physical Machine rollout, feed override, a Windows performance
 claim or a physical safety conclusion.
+
+## Phase 7.7 · Prepared supply and publication
+
+### Experiment boundary
+
+The private build used local NGC e206145 and PathTempo 4bc4b55 with Clang 22.1.8,
+Ninja and Linux Release. [Replay](../tools/atomic_planning_replay77.sh)
+uses a fresh build/supply77 directory. Pass a fresh directory name to
+that script if retaining a prior run. Run from the root with the two
+revisions available, matching dependencies, a built Release tree and the
+original Rosette. The [fixture generator](../tools/atomic_planning_inputs.py)
+checks the hash, inserts G64 P0.127 and translates the isolated copies.
+All diagnostics use private inputs, stores and tool tables. Run the
+benchmark separately from CTest.
+
+~~~bash
+bash tools/atomic_planning_replay77.sh
+~~~
+
+The [runner](../tools/atomic_planning_trials76.py) rotates separate
+processes. Each detailed arm uses the same extended
+[7.6 timeline](../tools/atomic_planning_supply77.py). The main arms
+are trace10 shared and worker, input10 worker and proof10 worker. The
+last two are [independent disposable changes](../tools/atomic_planning_variant77.py).
+The 10 denotes the common 10 ms scheduler period. Playback multiplies
+the number of 1 ms servo ticks. No change to limits, scheduler,
+command budget, solver policy or pacing. No probe in production.
+Each process polls visible status at 200 us intervals. The light build
+keeps the demand and diagnostic observer. Repeat is another invocation
+of trace. Base uses the 7.5 latency probe, including the unchanged
+hardware-free peer for IPC controls. The stage and allocation probes
+run separately. Their timings and storage are outside the primary trials.
+
+The finite baseline worker sweep used 2,100 straight G20 moves, F180,
+G64 P0.00001, two runs per rate. Supply rests were 2 and 0 at 2x,
+7 and 7 at 3x, 10 each at 4x, 5x and 6x and 11 each at 8x and 10x.
+I fixed 3x before testing variants. The same program at 1x checks
+sustained continuation. At 50x a single batch can contain B and S.
+The longer program has 8,400 moves of the same size.
+
+### What can arrive and when
+
+* The geometry producer interprets in order and prepares through an
+  anchor, retaining the outgoing replacement. It collects referenced
+  commands and first activations into immutable slices. An offer precedes
+  message allocation. A return follows publication and any notification.
+  A consumer can already have popped the record at return. Sequence
+  validation timestamps consumption, before potential deferral. The
+  source command high water includes read-ahead. The first command in
+  a slice can already have an activation owner.
+* The 64-entry owning queue releases the head after emplacement and the
+  tail after moving and destroying the slot. A blocked producer waits on
+  space or cancellation. The reverse channel carries barrier feedback.
+  Cancellation notifies both directions. Neither Preview nor Simulation
+  can look past a fence. The manager, host, program controller and
+  snapshot service retain the lock and service order described in 7.6.
+  In particular the host releases its lock for session work, reacquires
+  it for presentation, checks commands between pump steps and releases
+  the refill guard for the ordinary timed wait. The reader's latest
+  sample cannot settle selected effects.
+* The input experiment reuses the armed 7.6 notification only for
+  accelerated Shared Simulation. It signals on non-lifecycle records
+  or at least half occupancy. The host arms only after observing an
+  empty queue at pass entry and rechecks under the command mutex.
+  A racing earlier publication is observable in the predicate. A later
+  signal takes that mutex after the queue operation. A short lifecycle
+  burst can wait for the ordinary timeout. A full queue always qualifies.
+  In particular a slice following 64 lifecycle records need never be
+  published to trigger a wake. No record is combined or removed.
+* WindowExecution can refuse input while a solve, upload, candidate,
+  recovery, protection or teardown owns progress. After admission,
+  activation still gates the next descendant. On each dirty attempt
+  the coordinator reconstructs the selected moving or stopped remainder
+  and later slices, including their command records. A nonempty open
+  view needs at least twice the 350 timing-piece target. An ordered
+  chain end permits a shorter view. The first linear search sees
+  129, 257, 385, 513, 641 then 769 timing pieces at sequence 399.
+  Sequence alone cannot identify a legal search after branch selection.
+  The legal mark follows the actual size and end checks. It precedes
+  job construction. The worker pins the cursor and works privately.
+  The session consumes ordered observations before classification,
+  including cancellation of an obsolete moving job. A quiet result
+  still has no publication authority.
+* History checks on append and after candidate construction include
+  different live objects. Preflight measures capacity and traversal on
+  compiler output. Reservation describes both ranges. Accounting stages
+  associations, then indexed copies populate resident storage. A restart
+  yields before commit for fresh stationary, ordered-rest and Run
+  authorization. A matched generation remains necessary at activation.
+  The core can consume the restart once. Hold never grants it.
+* Commit requires all indices. It checks the actual resident packets,
+  including both ranges, every independent tail, sizes, identity, marker
+  order, unique IDs, PVA, dynamics, position, B, stationary endpoint and
+  conservative traversal. Association validation joins the resident
+  marker IDs, parameters, execution span IDs and chunk indices back to
+  the original activation records, once per required input. The published
+  handle transfers ownership through ingress. Return of a slot alone
+  settles no selected effects. The final Idle observation and ordered
+  fence drain remain separate.
+* Across IPC the frontend validates associations on its owning plan.
+  The peer has executable bytes and its own policy. It compares the
+  exact absolute Finish count with consumed plus pending uploads, drains
+  prior indexed packets, checks errors and authorization and performs the
+  independent resident proof before submission. See
+  [WindowPeerBridge](../src/WindowPeerBridge.cpp) and
+  [PlanningWindowPool](../src/PlanningWindowPool.cpp). No private timing
+  result can replace this check. The IPC controls measure forwarding
+  and peer observations. Local Simulation commit timings cannot be
+  assigned to peer Finish.
+* The proof experiment confines a different temporary representation
+  to resident verification. The scalar axis velocity, acceleration and
+  jerk extrema use initializer lists for polynomial values and stationary
+  coefficients. Both endpoint evaluations remain. For an exactly zero
+  stationary polynomial the existing root routine returns an empty set.
+  The experiment obtains that result before allocating its vector.
+  All other cases use the same normalization, root isolation, tolerance
+  and evaluation order. There is no near-zero shortcut. The compiler
+  and private planner retain the original helper. No proof, traversal
+  or seam test moves across an ownership boundary.
+
+### Reading the evidence
+
+[Trials](atomic_planning_supply_trials.csv) include all 716 original
+processes, including missed overlaps. The [scheduler totals](atomic_planning_supply_scheduler.csv),
+[batches](atomic_planning_supply_batches.csv), [windows](atomic_planning_supply_windows.csv)
+and [slices](atomic_planning_supply_slices.csv) cover the 256 detailed
+complete runs. [Pairs](atomic_planning_supply_pairs.csv) subtract the
+second arm from the first in the same rotation. The detailed clock
+origin is the first Run demand. Control columns in trials use API entry.
+All Us fields denote microseconds. Clocks measure wall time, including
+descheduling. The 262,144-record detail buffer never overflowed.
+The [reducer](../tools/atomic_planning_report77.py) checks every offered
+sequence against return and consumption in complete traces. It joins
+by case, epoch, sequence and job ordinal. The candidate ID can repeat
+after cancellation. Window IDs identify committed routes. The slice
+table keeps kind 0 for a slice and 2 for chain end. Each row counts
+lifecycle records since the previous row.
+
+For each irreversible moving choice, pollUs is the start of the actual
+ingress check. A Ready successor suppresses later polls. For a win use
+the poll that admitted it, for a loss use the final poll on the B tick.
+This is a conservative opportunity timestamp, just before the acquire.
+The choice itself is authoritative. For moving jobs, predecessorPollUs
+minus each milestone is its signed margin. Positive means earlier.
+Admission follows the poll, so admitMarginUs can be negative on a win.
+No completion time is extrapolated for a cancelled search. A blank
+commit is a missing milestone. Choice 1 enters the successor and 2
+takes the alternative. Classification 2 is a private candidate and
+3 is obsolete. A choice without a moving solve remains on the predecessor
+row. NRT observation times are separate from executor timestamps.
+
+### Route selection and elapsed time
+
+Median Run to visible completion in ms. There were 24 rotations of
+the four detailed arms at 3x and 50x and four at 1x and on long.
+Legacy has four reference runs per workload. It uses different planning
+and the lighter base probe.
+
+| Workload | Legacy | Synchronous | Worker | Input | Proof |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linear 1x | 1080.70 | 1091.58 | 1091.38 | 1091.48 | 1091.21 |
+| Linear 3x | 501.69 | 481.56 | 581.40 | 581.21 | 581.10 |
+| Linear 50x | 396.40 | 341.09 | 351.82 | 351.44 | 351.53 |
+| Long 50x | 1586.73 | 1241.15 | 1351.14 | 1356.22 | 1356.63 |
+
+At 1x all detailed arms committed 24 windows without a supply rest.
+At 3x the median paired worker deficit was 99.60 ms. The route itself
+changed. Synchronous and worker median simulated program times were
+1.3325 and 1.4585 s, respectively, with 144 and 286 held ticks out
+of 1,440 and 1,740 total ticks. The worker's median 254 ms of private
+solve time was below the synchronous 281 ms. Adding either duration
+to simulated motion or producer blocking would double count overlap.
+
+| 3x arm | Successors | Alternatives | No moving solve at B | Obsolete moving solves | Median supply rests per run |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Synchronous | 321 | 115 | 22 | 93 | 5 |
+| Worker | 167 | 169 | 0 | 169 | 7 |
+| Input | 168 | 168 | 0 | 168 | 7 |
+| Proof | 168 | 168 | 0 | 168 | 7 |
+
+The denominators vary because a successful continuation changes the
+next cursor. Every committed window in the detailed completions
+activated and reached real motion. There was no observed declined
+commit in these runs. All 169 baseline worker losses requested
+cancellation and produced no motion from that job. In 167 the
+solver exit was later than the poll. On wins the median worker margins
+at slice return, legal search, solver exit, receipt and commit were
++17.411, +16.472, +3.298, +2.756 and +0.032 ms. On losses they were
++8.041, +7.482, −1.146 and −2.141 ms through receipt. These exits
+include cancellation. The synchronous obsolete searches even had a
+median +0.106 ms at solver exit, still without a usable commit.
+The session must process the ordered decision before classification.
+Observing the decision took a median 1.011 ms for the worker. Its
+stationary event reached ordered observation in 0.490 ms. Neither
+delay extends the executor deadline.
+
+### Supply and verification costs
+
+The linear program delivered 4,276 records including 4,206 lifecycle
+records and 66 slices. Between ordinary adjacent slices there were
+64 lifecycle records. The first slice had 71 before it and the last
+39. At 3x the worker hit a full queue a median 23 times, predominantly
+on the slice itself. The geometry calls took 54.62 ms. Of 387.67 ms
+blocked for space, 229.80 ms coincided with solving. Just 5.58 ms of
+geometry calls overlapped solves. There were 88 view reconstructions,
+66 below threshold without starting a solve, taking 11.04 ms across
+all loads. The 66 append scans including bookkeeping took 2.95 ms,
+candidate history checks 1.03 ms and preflight traversal 0.54 ms.
+The median delay from legal search to solver entry was
+11 us. Worker quiet to receipt took 797 us.
+
+Coalescing reduced median return-to-consumption time on the records
+used by legal searches from 766 to 8 us at 3x and 661 to 7 us at 50x.
+This is a signed observation gap, including end records and reuse
+of a cursor. At 3x the open input reached legal search earlier on
+losses, with +8.544 ms median margin. Solver exit still had −1.154 ms.
+The host recorded 537.5 versus 492 sleep sites and 190.5 versus 136
+empty reads. Median 64-step budget exhaustions fell from 32 to 23.
+At 50x sleep sites rose from 286 to 335 and budget exhaustions fell
+from 25.5 to 12. Neither traffic pattern justifies relaxing the
+command checks. The empty-read estimate fell from 73.36 to 61.52 ms.
+The producer often had only a lifecycle record at that point.
+
+For 50x worker runs, 44 indexed copies transferred 4,329,952 bytes
+in a median 159 us total. Reservation to association staging took
+14.1 us and staging itself 4.5 us total. Restart yield to verification
+took 2.8 us per restart. Across eleven local commits, median total
+verification was 24.64 ms. Of that, normal packet verification took
+23.19 ms, independent stop verification 80 us, position verification
+297 us, marker and normal ID and seam work 489 us, resident traversal
+348 us and final association checks through descriptor assignment
+11 us. Ingress push through the commit mark took 0.49 us in total.
+These are nested or partial intervals with independent medians.
+Remaining work includes structural validation, tail IDs, descriptor
+endpoints and container destruction. The allocation experiment lowered
+normal verification to 20.85 ms and overall verification to 22.28 ms.
+Median per-run cost divided by commit count fell from 2.24 to 2.03 ms
+at 50x and from 2.28 to 2.07 ms at 3x. The change left position tests
+and the outward-rounded traversal untouched.
+
+### Getting motion into an earlier batch
+
+All 96 primary 50x runs selected 11 alternatives, reached 11 supply
+rests and made ten restarts. At 240 of the 264 baseline worker choices
+there was no moving solve. The remaining 24 had negative solver-exit
+margins and became obsolete. The worker used a median 17,500 ticks,
+15,911 held, for 1.5917 s of simulated program time. The long arms
+had 44 supply rests and 43 restarts. No measured change let a moving
+successor through at 50x.
+
+| 50x arm | Before successful solves ms | Successful solves ms | Exit to commit ms | Commit to motion ms |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronous | 107.23 | 151.60 | 27.95 | 28.31 |
+| Worker | 113.18 | 151.62 | 32.17 | 43.63 |
+| Input | 102.86 | 152.16 | 32.27 | 51.36 |
+| Proof | 108.53 | 151.09 | 30.00 | 51.62 |
+
+Each row summarizes disjoint wall intervals with separate medians.
+Before includes the time since prior motion or Run, including obsolete
+work. Final motion to visible completion is separate. The baseline
+worker's median Idle publication, executor tick and fence drain were
+344.71, 350.09 and 350.81 ms from Run. Its paired deficit against
+synchronous was 14.89 ms. Both variants beat the baseline worker in
+15 of 24 pairs, median changes −0.73 and −0.67 ms, with ranges
+−21.11 to +10.24 and −20.56 to +21.25 ms respectively. At 3x the
+paired changes were −0.10 and −0.23 ms. On long both won two of four.
+The eight paired detailed-minus-light observer comparisons per mode
+gave median worker changes +0.32 ms at 3x and −0.57 ms at 50x.
+Synchronous changes were +9.91 and −9.81 ms. Observation and phase
+variation can move a whole batch. The measurements cannot resolve a
+portable sub-millisecond throughput effect.
+
+For [matched restarts](atomic_planning_supply_restarts.csv) I joined
+by rotation and recovery input sequence. I subtracted the predecessor
+S batch from the first advancing batch to exclude phase shifts inherited
+from earlier decisions. In the baseline 230 of 240 restarts took three
+batches, nine took four and one took two. Input was earlier 13 times,
+equal 224 and later three. Proof was earlier 12 times, equal 225 and
+later three. Thus a small saving sometimes coincided with crossing a
+batch boundary. Most of the time it increased the wait until motion.
+
+### Controls, recovery and storage
+
+The original matrix has 328 throughput rows, 211 braking responses,
+145 stationary responses, 24 peer responses and eight missed overlaps.
+All closed with zero live tickets. All misses were synchronous
+obsolete-work targets, four base and four detailed. The trial reached
+completion without issuing a request. There was no rejected API request,
+timeout, truncated trace or unpaired worker handoff.
+
+The following medians are API entry to demand publication in us.
+Each cell uses two Hold and two Stop processes. Moving linear, gentle
+ended and late, Adaptive initial and Rosette relief gave 20 natural
+overlaps per detailed arm. Every worker arm published before solve exit
+in 20/20, compared with 0/20 synchronous. Across the 20, median
+publication took 7.354 us worker, 6.673 us input, 6.958 us proof and
+30.063 ms synchronous.
+
+| Target | Synchronous | Worker | Input | Proof |
+| --- | ---: | ---: | ---: | ---: |
+| Linear moving 1x | 13960 | 7.99 | 7.51 | 6.60 |
+| Adaptive initial 50x | 30063 | 6.67 | 7.41 | 6.89 |
+| Rosette 30k F3600 relief 50x | 18657 | 8.61 | 5.16 | 7.85 |
+| Translated 100k outside search 50x | 6.98 | 8.96 | 7.34 | 8.81 |
+| Same with continuous snapshot reader | 77.74 | 79.23 | 98.54 | 78.54 |
+
+Demand does not establish rest. In the moving linear worker sample
+the medians from entry to the control tick, rest, match and visible
+response were 6.40, 76.51, 77.13 and 77.97 ms. With gentle late Stop
+the two worker cancellations took 2.722 and 2.475 ms to quiet, input
+2.589 and 2.309 ms, proof 2.809 and 2.617 ms. The separate intrusive
+stage probe measured late Stop cancellation to quiet at 2.428 and
+2.125 ms. Detection took 1 and 80 us, with most time in unwind.
+The fence drained at 14.70 and 8.36 ms from API entry. Join finished
+at 17.68 and 11.31 ms. Cancellation during route verification instead
+took 1.37 and 1.28 ms just to detect. No wall-time guarantee follows.
+
+The obsolete and recovery probes deliberately delayed moving work by
+120 ms. Baseline worker median publication was 6.82 us on obsolete work,
+6.55 us during recovery on the way to S at 1x and 7.10 us during
+recovery at S at 50x. One input 1x recovery request already saw supply
+rest. The Simulation supply target observes natural supply at 50x.
+The distinct hardware-free peer starvation hook withheld planning after
+commit. All four peer Holds resumed explicitly under renewed Run and
+observed one restart. All four Stops observed none. In the ordinary
+peer moving controls, the worker medians from API entry were 8.47 us
+to publication, 111 us to forwarding, 0.97 ms to peer acknowledgement
+observation and 48.85 ms to peer rest observation. The synchronous
+figures were 14.41, 14.43, 15.04 and 120.67 ms. Peer snapshots timestamp observation. The exact executor tick can be earlier.
+
+The [allocation probe](atomic_planning_supply_memory.csv) ran three
+50x reset epochs per process with a return to origin. All twelve
+completed 2,104 blocks. Worker tracked peak live bytes were 28,910,080
+linear and 139,594,064 gentle. Synchronous peaks were 28,907,728 and
+139,623,504. All four returned to zero tracked bytes after destruction.
+This probe covers the unchanged modes. It cannot attribute allocations
+to a particular proof or count thread stacks, direct C allocations or
+allocator slack. The detailed 50x worker, input and proof processes
+had median peak RSS of 39,220, 39,216 and 39,104 KiB. RSS includes
+touched trace pages. Neither series establishes a fixed memory bound.
+
+### Regression and host checks
+
+The [standalone checks](../tools/atomic_planning_check77.cpp) passed.
+Eight rounds exercise the private producer through half occupancy,
+full rejection, ordered drain, wraparound and independent notification
+for fences, pause, end and failure. The 7.6 signal harness checks
+publication before registration, wait entry, redundant signals and
+cancellation. The proof check compares all three scalar extrema with
+the original implementation over 7,776 coefficient vectors, including
+both signs of zero, small nonzero terms and internal roots. The private
+proof build passed ngc_window_pool_tests. Existing tests retain the
+route, cursor, activation, marker order, delayed worker, forced B
+selection, exact batch-end and mid-batch crossings, Hold, Stop, fault,
+repeated epoch, failed start, peer loss and teardown checks. The pool
+suite exercises corrupt resident packets, seams, associations, counts
+and traversal limits. The timing runs rely on those deterministic
+oracles for endpoint and marker identity. No timing threshold was added.
+
+The configured [RT results](atomic_planning_supply_rt.csv) used
+6.18.40-rt6-arch2-3-rt-lts, realtime active, isolated 6–7 and 14–15,
+CPU 15 paired with 7, caller affinity 0–5 and 8–13, FIFO limit 98,
+unlimited memlock, performance governor, timer migration 0 and workqueue
+mask 3f3f. Six hardware-free connections confirmed FIFO 98 on CPU 15
+and 30,168–30,172 KiB locked. Over 9,800 ticks there were no misses
+or skips. Maximum wake lateness was 17.612 us, maximum execution
+7.795 us and minimum slack 977.508 us. The separate deliberate fault
+had one miss and three skips, −2,525,452 ns slack at tick 170, safe
+output on tick 170 and unchanged X 0.050345245441623436 for 31 later
+ticks. The Faulted fence drained and shutdown acknowledged safety.
+Use the 7.6 host and suite commands above with ngc77 log names after
+rechecking [prerequisites](linux_build.md#shared-planning-windows-on-a-configured-rt-host).
+Compare with ngc76, stripping only elapsed seconds.
+
+The production Release build was current. With benchmarks idle, all
+six focused tests passed in 144.54 s. Both consecutive permitted suites
+passed 19/21 in 164.93 and 165.29 s. Both normalized logs matched the
+corresponding 7.6 logs exactly. ngc_tests, all IPC and all PathTempo
+suites passed twice. The existing first failures were the Mesa HostMot2
+following-error fixture and the Huanyang rejected startup Stop response.
+Later cases in those two executables remain unverified. The physical
+executable test was excluded. No physical backend ran and no host
+configuration changed.
+
+### Confirmation and decision
+
+After both suites I repeated 24 rotations at 50x with proof, input
+and baseline worker in reverse order and no synchronous arm. The
+[confirmation](atomic_planning_supply_confirmation.csv) kept all 72
+trials, each with 11 commits, 11 supply rests, ten advancing restarts,
+a completed fence and zero tickets. There was no overflow. Input
+reached an earlier batch 8 times, the same batch 227 times and a
+later batch 5 times. Proof gave 4, 230 and 6 respectively. Median
+paired elapsed changes were +0.041 ms input and −0.382 ms proof.
+Mean changes were −1.640 and +0.036 ms. This weaker result leaves a
+possible small benefit from input notification, with extra waits,
+synchronization and a dependency on the host mutex. The reduced
+proof cost did not consistently move restarts forward.
+
+**Phase 7.7 is complete for this Linux investigation. Keep production
+unchanged.** Both changes improved their local measurements. Neither
+materially changed moving selection at 3x or reliably improved visible
+completion at 50x. Leave the experiments independent and disposable.
+Legacy stays default, synchronous Shared stays available and the worker
+remains opt-in for Simulation and the hardware-free test peer only.
+No change to PathTempo, pacing, ABI 13, the failed-start fix, physical
+selection or feed override. These results establish no physical timing
+or safety property.
+
+Next, profile successful and cancelled private moving searches at 3x
+by exact starting cursor and available timing pieces. Compare time
+spent searching for a feasible boundary and proving the alternative
+with time spent materializing the winning route. Start with the lost
+opportunities that already had complete input several milliseconds
+before B. Preserve the proof gates and command service, and measure
+the route before interpreting elapsed time. A cancelled search's
+observed exit cannot predict how long a successful one would need.

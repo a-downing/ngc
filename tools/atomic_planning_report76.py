@@ -9,11 +9,21 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument('--root', type=Path, required=True)
+parser.add_argument('--supply', action='store_true')
+parser.add_argument('--confirmation', action='store_true')
 args = parser.parse_args()
 root = args.root
-out = root / 'evidence'
+out = root / ('repeat-evidence' if args.confirmation else 'evidence')
+if args.confirmation:
+    args.supply = True
 out.mkdir()
 groups = ['base-controls', 'phase', 'control', 'main', 'long', 'trial-controls', 'guard', 'normal', 'observer', 'late']
+if args.supply:
+    from atomic_planning_report77 import supply
+    slices = []
+    groups = ['sweep', 'base-controls', 'supply', 'responses', 'stages', 'starvation']
+    if args.confirmation:
+        groups = ['confirmation']
 with (out / 'trials.csv').open('x') as stream:
     subprocess.run([sys.executable, Path(__file__).with_name('atomic_planning_latency_report.py'),
                     *(root / group for group in groups)], check=True, stdout=stream)
@@ -30,6 +40,7 @@ def write(name, rows):
 
 
 def reduce(path):
+    offset = len(windows)
     events = []
     for line in path.read_text().splitlines():
         if line.startswith('L '):
@@ -210,10 +221,15 @@ def reduce(path):
                 row[key] = value
             else:
                 row[key + 'Us'] = us(value)
+    if args.supply:
+        supply(path, by, row, windows[offset:], slices, stamp)
     summary.append(row)
 
 
-for group in ('phase', 'control', 'guard', 'normal', 'observer', 'late'):
+detailed = ['phase', 'control', 'guard', 'normal', 'observer', 'late']
+if args.supply:
+    detailed = ['confirmation' if args.confirmation else 'supply']
+for group in detailed:
     for path in sorted((root / group).iterdir()):
         if '-legacy-' in path.name or 'light' in path.name:
             continue
@@ -252,6 +268,22 @@ def compare(first, second, rate=50, name='linear'):
                 diff[field] = round(float(timing[key][field]) - float(timing[other][field]), 3)
         differences.append(diff)
 
+
+if args.supply:
+    from atomic_planning_report77 import restarts
+    write('restarts.csv', restarts(windows, lookup))
+    if args.confirmation:
+        sys.exit()
+    write('slices.csv', slices)
+    for rate, name in [(1, 'linear'), (3, 'linear'), (50, 'linear'), (50, 'long')]:
+        compare('trace10-worker', 'trace10-shared', rate, name)
+        for variant in ('proof', 'input'):
+            compare(variant + '10-worker', 'trace10-worker', rate, name)
+    for rate in (3, 50):
+        for mode in ('worker', 'shared'):
+            compare('repeat10-' + mode, 'light10-' + mode, rate)
+    write('pairs.csv', differences)
+    sys.exit()
 
 for rate, name in [(1, 'linear'), (50, 'linear'), (50, 'long')]:
     compare('base10-worker', 'base10-shared', rate, name)
