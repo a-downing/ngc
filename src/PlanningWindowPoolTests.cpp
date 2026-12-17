@@ -1036,6 +1036,54 @@ namespace {
         }
     }
 
+    void readyWorkerAtDecision(bool alternative) {
+        WorkerGate gate;
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {}, gate.block(WindowFailureScope::Moving, true));
+        const auto wait = [&] {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            while (!owner.ready()) {
+                check(std::chrono::steady_clock::now() < deadline, "worker did not quiesce");
+                std::this_thread::yield();
+            }
+            check(owner.ready() && !owner.candidate() && owner.solve() == Outcome::Waiting,
+                "repeated readiness checks never classify or publish");
+        };
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(owner.append(lineSlice(i)).value(), "initial worker input");
+        }
+        check(owner.solve() == Outcome::Pending, "post initial worker input");
+        wait();
+        check(owner.finish() == Outcome::Candidate, "collect first window");
+        const auto first = owner.candidate();
+        check(owner.bindUpload(activated(first).handle) && owner.observe(activated(first)), "first activation");
+        for (unsigned i = 5; i <= 8; ++i) {
+            check(owner.append(lineSlice(i)).value(), "successor input");
+        }
+        check(owner.end({1, 9, 1}).has_value() && owner.solve() == Outcome::Pending, "post successor");
+        check(gate.reached.try_acquire_for(std::chrono::seconds(3)) && owner.finish() == Outcome::Pending,
+            "private result stays pinned until release");
+        gate.release.release();
+        wait();
+        if (alternative) {
+            check(owner.observe(fork(first)) && owner.finish() == Outcome::Obsolete && !owner.candidate(),
+                "ordered Alternative supersedes a ready result");
+        } else {
+            check(owner.finish() == Outcome::Candidate, "collect successor before B");
+            const auto next = owner.candidate();
+            auto activation = activated(next);
+            activation.handle = {1, 1, 2};
+            check(owner.bindUpload(activation.handle) && owner.observe(fork(first, next->window->id))
+                && owner.observe(activation) && owner.observe(fork(next)), "selected successor owns its alternative");
+        }
+        check(!gate.escaped && owner.solve() == Outcome::Pending, "post from selected stopped cursor");
+        wait();
+        check(owner.finish() == Outcome::Candidate && owner.recovery()->window->id == 3
+            && !owner.bindUpload({1, 0, 3}, 1), "ready recovery cannot consume unverified rest");
+        owner.close();
+        check(owner.solve() == Outcome::Closed && !owner.recovery(), "teardown releases private recovery");
+    }
+
     void cursorSelection(bool activationFirst) {
         TrajectoryPlanner planner{{}, 2};
         Coordinator owner(planner, {});
@@ -2367,6 +2415,86 @@ namespace {
         check(rests == !cancel && writer.requestLegacy(1), "accelerated selected effects drain");
         runtime.serviceImmediate();
         check(writer.ownership() == WindowOwnership::Legacy, "accelerated ownership return");
+        static_cast<void>(runtime.stop());
+    }
+
+    void acceleratedBatchBoundary(const Fixture &f, bool late) {
+        MachineConfiguration configuration;
+        configuration.simulation.servoPeriod = 0.001;
+        configuration.simulation.schedulerPeriod = 0.002;
+        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        runtime.start();
+        auto &endpoint = runtime.endpoint();
+        auto &writer = *endpoint.planningWindows();
+        check(writer.registerEpoch(1, 0) && endpoint.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
+            && writer.requestWindows(1), "batch boundary entry");
+        runtime.serviceImmediate();
+        const auto plan = timed(f, 2, 1, 0.002);
+        const auto successor = timed(f, 1, 1, 0.002, 3);
+        const auto first = submit(writer, plan, f.planner);
+        runtime.setTickMultiplier(2);
+        check(runtime.beginTimedExecution(), "four ticks per batch");
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        const auto wait = [&](unsigned ticks) {
+            while (runtime.snapshot().servoTicks != ticks || runtime.executorBatchActive()) {
+                check(std::chrono::steady_clock::now() < deadline, "missing batch boundary");
+                std::this_thread::yield();
+            }
+        };
+        wait(2);
+        reply(writer, first, Status::Ok, plan);
+        reply(writer, first, Status::Activated, plan);
+        Pool::Handle next;
+        if (!late) {
+            next = submit(writer, successor, f.planner);
+        }
+        // Hold the next batch at entry. Tick four must still select a route.
+        runtime.setNrtRefillActive(true);
+        runtime.releaseRefillOpportunity();
+        wait(4);
+        WindowSnapshot selected;
+        check(writer.tryTakeWindowSnapshot(selected) && selected.window == (late ? 1 : 2)
+            && selected.phase == (late ? WindowPhase::Alternative : WindowPhase::Normal), "last tick selects exactly once");
+        if (late) {
+            next = submit(writer, successor, f.planner);
+        }
+        // No refill release at tick four. Only the batch guard prevents entry.
+        runtime.setNrtRefillActive(false);
+        wait(6);
+        if (!late) {
+            runtime.releaseRefillOpportunity();
+        }
+        while (!writer.returned(first) || !writer.returned(next)) {
+            check(std::chrono::steady_clock::now() < deadline, "batch boundary returns");
+            std::this_thread::yield();
+        }
+        check(endpoint.publishDemand({2, 1, ExecutorDemandMode::Stop}) == DemandPublishResult::Published, "boundary Stop");
+        ExecutionEpochFence fence;
+        while (!writer.pollFence(fence)) {
+            check(std::chrono::steady_clock::now() < deadline, "batch boundary drain");
+            runtime.releaseRefillOpportunity();
+            std::this_thread::yield();
+        }
+        runtime.endTimedExecution();
+        WindowEvent event;
+        unsigned events = 0;
+        while (writer.tryTakeWindowEvent(event)) {
+            if (events == 8) {
+                check(std::get<WindowDecision>(event.effect).choice == (late ? WindowChoice::Alternative : WindowChoice::Successor),
+                    "ordered choice at B");
+            }
+            ++events;
+        }
+        check(events == (late ? 16 : 21) && fence.result == EpochResult::Stopped, "only selected effects reach rest");
+        Pool::Disposition disposition;
+        std::shared_ptr<const PlannedExecution> associations;
+        unsigned replies = 0;
+        while (writer.poll(disposition, associations)) {
+            ++replies;
+        }
+        check(replies == (late ? 2 : 4) && writer.requestLegacy(1), "all tickets settled");
+        runtime.serviceImmediate();
+        check(writer.ownership() == WindowOwnership::Legacy, "batch boundary ownership return");
         static_cast<void>(runtime.stop());
     }
 
@@ -5430,6 +5558,8 @@ int main(int argc, char **argv) {
         }
         workerControl(WindowFailureScope::Initial, false, true);
         workerException();
+        readyWorkerAtDecision(false);
+        readyWorkerAtDecision(true);
         workerSelection(false, true);
         workerSelection(false, false);
         workerSelection(true, false);
@@ -5553,6 +5683,8 @@ int main(int argc, char **argv) {
         sharedSupplyHold(fixture);
         acceleratedSupply(fixture, false);
         acceleratedSupply(fixture, true);
+        acceleratedBatchBoundary(fixture, false);
+        acceleratedBatchBoundary(fixture, true);
         protectedRoutes(fixture);
         protectedOverride(fixture);
         sealedUpload(fixture);

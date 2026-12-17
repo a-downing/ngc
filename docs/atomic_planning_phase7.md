@@ -1564,3 +1564,499 @@ traversal proofs, exact Finish count, outward rounding, E-stop, terminal
 Unavailable and checked shutdown remain unchanged. There is no physical
 Machine enablement, feed override, Windows validation or finite response
 guarantee in this phase.
+
+## Phase 7.6 · Accelerated Shared refill and scheduler coordination
+
+**Keep the existing polling worker opt-in.** On the pinned Linux Release
+build its median paired deficit was 20.41 ms in 24 rotated linear 50x
+comparisons. The main difference was when a committed restart got an
+advancing tick. Synchronous planning often kept an already awake scheduler
+waiting at batch entry. The worker let that batch run while the solve was
+private. It frequently finished publication several milliseconds before
+the *next* batch. Reducing the wait for individual geometry messages did
+not improve overall worker throughput. No production change follows from
+these measurements.
+
+### Where each participant can make progress
+
+* [MachineSessionManager and MachineSessionHost](../src/include/machine/MachineSessionManager.h)
+  serialize target, generation and command admission. The host mutex
+  protects admission and the displayed state. The program thread takes a
+  snapshot and notes batch eligibility under that mutex, then releases it
+  for [session service](../src/include/machine/MachineSession.h).
+  [ProgramExecutionController](../src/ProgramExecutionController.cpp)
+  takes its own lock and services commands before the first backend work
+  check. Even a deferred pass can publish demand. A racing command can
+  still wait for the current step. Stop supersedes queued work.
+* The geometry thread owns interpretation. It waits for space in the
+  [64-entry owning channel](../src/include/machine/OwningSpscChannel.h)
+  and for appropriate feedback at barriers. A pop can wake a blocked
+  producer. Publishing a record normally does not signal the host's
+  command condition variable. The
+  [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h)
+  polls its input. A service pass drains backend observations and selected
+  effects with presentation updates under the host lock. At most 64
+  successful pump steps follow, with batch checks, a command check at
+  supply rest and checks between steps. A zero-progress step ends this
+  fill. The limit bounds neither service time nor solve time.
+* The host yields after progress or batch deferral. On an ordinary
+  zero-progress pass it releases the refill guard and waits up to one
+  servo period for join, pause or commands. The paused path releases the
+  refill request and polls at 16 ms for join, power change or commands.
+  Its guard can survive until loop exit. External loss has no local wake.
+  The separate reader drains the latest execution and timing mailboxes,
+  caches under the snapshot mutex and normally sleeps up to 1 ms. The
+  host overlays that cache and joins the reader for final drain.
+  Window snapshots and ordered events have their own session consumer.
+  The reader's latest Held observation alone cannot authorize recovery.
+* [WindowExecution](../src/WindowExecutionAccounting.cpp) yields after
+  calling [solve](../src/WindowPlanningCoordinator.cpp). A synchronous
+  call includes search and collection inside the service pass. A worker
+  call posts one job through a semaphore. The worker owns the private
+  compiler and pinned geometry until its completion release or join.
+  The host services commands and ordered traffic while pending. It cannot
+  append or publish another candidate. On a later pass, after dispositions
+  and ordered choices, acquire of readiness permits receipt, ID advancement,
+  capacity and traversal measurement and classification. A moving result
+  can already be obsolete at receipt. Classification has no motion authority.
+* The session reserves, stages one indexed chunk per step and verifies
+  both routes and associations at [commit](../src/PlanningWindowPool.cpp).
+  A restart requires an exact stopped cursor, ordered supply rest,
+  stationary matching window snapshot, settled obligations and current
+  acknowledged Run. It explicitly yields again before commit to renew
+  authorization. Only [executor activation](../src/ProductionExecutorWindows.cpp)
+  consumes S. The [core](../src/ProductionExecutorCore.cpp) samples demand,
+  converges, handles bounded ingress and checks admission before advancement.
+  Missing admission at B selects the resident alternative through S.
+  No residual time crosses rest. Hold requires operator Resume. Stop,
+  protection, cancellation, return, Idle, the fence and terminal
+  acknowledgement retain their independent progress requirements.
+* [InProcessSimulationRuntime](../src/InProcessSimulationRuntime.cpp)
+  sleeps for timed execution, service, E-stop work or shutdown on its
+  scheduler condition variable. During timed execution the
+  [pacer](../src/WindowsServoPacer.h) advances absolute deadlines, skipping
+  missed periods. The scheduler reads the multiplier once per batch.
+  Above 1x it yields at entry on m_nrtRefillActive or m_rollingSupplyActive,
+  sets m_executorBatchActive and rechecks. The host sets the first flag
+  for an eligible accelerated pass and releases it at guard destruction
+  or before the ordinary sleep. The flag can cover an entire synchronous
+  solve. It does not cover a private job across passes. These are atomic
+  coordination checks, without a guaranteed handoff across successive passes.
+* Each tick services E-stop and calls SimulationExecutor. A chunk crossing
+  with ticks remaining sets m_executorRefillRequested, drops batch activity
+  and yields for release or timed shutdown. Accelerated Legacy additionally
+  waits for rolling supply. At this point the general NRT guard is absent
+  from the wait predicate. A normal or paused host pass releases the
+  opportunity. A crossing on the last tick simply ends the batch. Shared
+  disables the Legacy rolling wait throughout. Holding the clock until
+  private work finishes would obstruct genuine tick-dependent progress.
+  None of these Simulation waits govern the physical servo.
+
+### Matched execution and attribution
+
+The [trials](atomic_planning_scheduler_trials.csv) use the verified
+d3cd1d4 / 4bc4b55 pair. Time starts at the first Run publication and
+ends on the diagnostic's visible status poll. It excludes the subsequent
+join. The primary 50x rotation used one fresh process per cell, advancing
+the starting variant each round. Baseline and input wake used the 7.5
+latency probe. The longer fixture extends the same exact line increments
+from 2,100 to 8,400. The brief 1x and longer comparisons have four rounds
+each. Legacy is a reference with independent planning and no window fence.
+
+| Workload | Baseline synchronous ms | Baseline worker ms | Input wake synchronous ms | Input wake worker ms | Legacy ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Linear 50x, 24 rounds | 321.67 | 351.18 | 321.17 | 351.46 | 386.36 (4 separate runs) |
+| Linear 1x | 1091.91 | 1091.51 | 1091.42 | 1091.07 | 1081.75 |
+| Longer linear 50x | 1270.73 | 1341.51 | 1240.99 | 1341.07 | 1516.88 |
+
+The difference of group medians is 29.51 ms on linear 50x. Within rounds
+the median difference is 20.41 ms and the mean is 21.82 ms. The worker
+was slower in all 24 pairs. Synchronous ranged from 300.71 to 351.55 ms,
+worker from 340.85 to 352.31 ms. Median recorded solver totals were
+158 and 148 ms. Each had 12 solves, 11 commits, 11 supply rests and
+10 restart activations. The final moving attempt can become obsolete
+while the last alternative completes the chain. Its shorter cancelled
+lifetime helps explain the worker's lower recorded solve total. At 1x
+all four Shared variants had 24 commits and zero supply rests. The long
+50x runs had 45 solves, 44 commits, 44 rests and 43 restarts.
+
+The [window timeline](atomic_planning_scheduler_windows.csv) and
+[batch timeline](atomic_planning_scheduler_batches.csv) separate executor
+timestamps from session receipt. For example, in trace10 round zero the
+second synchronous solve ended at 59.510 ms. A scheduler wake at 60.078
+preceded commit at 62.055 and activation at 62.060. The worker's second
+solve ended at 61.947, receipt was at 62.179, commit at 64.533 and the
+activating wake at 70.101. Motion advanced at 70.105. The worker had
+already spent the preceding batch. This repeats with varying phase.
+Across eight 10 ms trace pairs, 47 of 88 synchronous activations used
+a batch that woke before commit, against zero of 88 worker activations.
+
+Partition each 50x trace by the eleven **committed** searches. From Run
+or the preceding first advancing tick, charge time to solve entry, then
+solve entry to exit, exit to commit and commit to first advancing tick.
+After the last first advancing tick charge everything to visible completion
+to the final interval, including obsolete work and drain. This partitions
+wall time exactly once. The following are means of paired worker minus
+synchronous differences in the eight detailed rounds. The five components
+sum to the elapsed difference before rounding.
+
+| Prior motion or Run to solve | Solve | Exit to commit | Commit to motion | Final interval | Total |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| +2.64 ms | +0.41 ms | +7.06 ms | +31.71 ms | −7.47 ms | +34.34 ms |
+
+The trace sample has a larger elapsed gap than the main rotation.
+Individual timing also varies. Median worker quiet to receipt was 583 us.
+Across the 88 successful windows per mode, median local commit verification
+took 2.10 ms synchronous and 2.34 ms worker. The restart yield to the start
+of commit verification took about 2–3 us. Median commit to admission was
+27 us versus 5,185 us. Admission to measured motion took about 1 us here.
+All those activations were on tick one. At 1x, a moving successor can be
+admitted well before its activation. The two worker traces had a median
+20.01 ms between admission and first measured motion. A first post-commit
+tick is therefore an inadequate proxy for motion.
+
+In these 50x traces the first ten windows reached S on tick 146 and the
+last on tick 140. Each run crossed 44 chunks mid-batch. Ordered rest,
+stationary window observation and first authorization followed S by
+roughly 9 us each at the median. These are overlapping offsets from S.
+The normal and alternative program time totaled 1.591733414 seconds,
+including the cost of real supply stops. The worker ran 17,500 ticks,
+15,911 ending Held. Synchronous median counts were 15,750 and 14,161.
+Every difference here was in Held counts. The last moving tick can itself
+end Held. At 1x the same program took 1.044271063 simulated seconds and
+the detailed runs had 44 mid-batch crossings and four last-tick crossings.
+The different 50x path duration is consistent with the selected stops.
+Faster receipt after B cannot undo them.
+
+### Perturbations and decision
+
+The [scheduler summaries](atomic_planning_scheduler.csv) use a fixed
+1 ms servo period, 50x multiplier and eight rotated pairs per scheduler
+period. The diagnostic overrides the scheduler period before constructing
+the runtime. A missed pacer period still advances the absolute deadline.
+Every executed full batch retains its requested tick count.
+
+| Period and ticks | Synchronous ms | Worker ms | Median skipped periods, synchronous / worker | Median cumulative commit to motion ms, synchronous / worker |
+| --- | ---: | ---: | ---: | ---: |
+| 10 ms, 500 | 316.51 | 351.91 | 0 / 0 | 23.88 / 57.22 |
+| 5 ms, 250 | 291.35 | 291.33 | 14 / 0 | 4.32 / 4.89 |
+| 2 ms, 100 | 284.76 | 286.88 | 69 / 1 | 0.09 / 0.09 |
+
+The smaller periods narrow the gap but change the distribution of
+work and missed periods. They are unsuitable as a configuration fix.
+At 10 ms the median synchronous wake-to-batch total was 117.20 ms,
+almost entirely concurrent with NRT work. The worker total was 0.005 ms.
+Median pacer lateness per wake was 67 and 59 us respectively. Across
+those runs three synchronous wakes missed a period and none did for the
+worker. Mid-batch handoffs totaled a median 20.09 and 12.73 ms, including
+the service they requested. Adding those intervals to solve or elapsed
+time would double count them.
+
+**Direct test of the guard.** In another 12 rotated triples at 10 ms,
+a diagnostic switch allowed a batch to enter despite the NRT guard
+while the synchronous search was in its initial or recovery solve.
+It left moving search, mid-batch handoffs and all publication steps in
+place. This isolated the effect of letting the clock run during search
+without changing its frequency or moving work onto a worker. The same
+binary without the switch provided both controls. An exploratory set
+that overlapped a build was discarded and rerun idle.
+
+| Mode | Median elapsed ms | Activating wake before commit | Median cumulative commit to motion ms |
+| --- | ---: | ---: | ---: |
+| Synchronous | 326.12 | 59 / 132 | 25.12 |
+| Synchronous with diagnostic bypass | 351.82 | 8 / 132 | 61.54 |
+| Worker | 341.32 | 14 / 132 | 46.89 |
+
+Bypass was slower in every pair, median +29.84 ms. The mean paired
+increase was 27.63 ms, including +35.55 ms in commit to motion and
+offsetting savings elsewhere. All three modes retained the same route
+counts and simulated time. This is evidence for the timing of batch
+entry as the main cause. It also shows why a private solve must not
+borrow the same apparent advantage by withholding executor ticks.
+On a different workload those ticks can be needed for admission,
+continued motion, Hold, Stop, return, recovery or shutdown.
+
+**Prepared input wake.** The same triples recorded empty forward pops
+and successful producer returns. In a typical run about 63 empty reads
+led to sleep with a subsequent publication. The sum from the later of
+sleep indication and first subsequent producer return to the next
+eligible pass was about 65 ms in both modes. The input could be a
+lifecycle message. The time until a complete planning input becomes
+available is different. An eligible pass can also be delayed by a
+batch. The producer timestamp follows publication and this estimate
+excludes races with earlier pushes.
+
+The [disposable patch](../tools/atomic_planning_input_wake.patch) armed
+a one-shot notification for accelerated Shared Simulation after a
+zero-progress pass that started with empty input. The host rechecked
+the queue under its mutex. The producer exchanged the registration
+after publication and paired notification with that mutex. Existing
+command predicates and timeouts remained. Previously queued input
+blocked by a job or barrier could not by itself repeatedly wake the
+host. The [standalone check](../tools/atomic_planning_input_wake.cpp)
+exercises early input, registration, spurious and redundant notifications,
+cancellation and reuse with finite escape paths.
+
+The worker won only 9 of 24 paired linear comparisons with this patch.
+Median paired elapsed change was +0.094 ms, mean +0.926 ms. For the
+longer fixture the paired median was −0.446 ms, mean +2.049 ms. In the
+detailed worker traces the median count of idle wait sites rose from
+286 to 3,033. Waking on individual lifecycle records repeatedly ran
+service before the next useful slice. Time before the successful solves
+remained about 100 ms in total. The signal adds synchronization and a
+producer dependency on the host lock. Keep it disposable. The 7.5 result
+wake and this input wake target different waits. Neither reliably
+improved this workload.
+
+### Observer cost and variability
+
+A second comparison used the same diagnostic and 200 us polling loop
+with only demand publication instrumented inside NGC. It removed the
+per-tick probe along with job, service and planning marks. The four-way
+rotation compared this light build to the detailed trace binary in each
+mode. All 96 processes retained the same 12/11/11/10 solve, commit,
+supply and restart counts.
+
+| Series | Light synchronous / worker ms | Trace synchronous / worker ms | Median paired worker deficit, light / trace ms |
+| --- | ---: | ---: | ---: |
+| First 8 | 356.30 / 351.93 | 350.99 / 351.68 | 0.24 / 5.58 |
+| Next 16 | 326.49 / 351.38 | 331.26 / 351.47 | 24.82 / 20.22 |
+
+Across 24 rounds the median paired effect of adding tracing was −0.189 ms
+synchronous and −0.036 ms worker. The means were −1.616 and +0.420 ms.
+Individual pairs ranged from −40.66 to +41.07 ms synchronous and
+−11.13 to +20.89 ms worker. These comparisons include noise and phase
+changes. They cannot isolate a clock-read cost. The visible poll, status
+copying and instrumentation of Run are common to both arms.
+
+The first eight illustrate why the deficit is not a fixed worker cost.
+Their synchronous traces spent a median 109.56 ms before the successful
+solves and used a median 2.5 batches that woke before commit for activation.
+The next sixteen spent 100.59 ms and used four. Worker totals before
+solves also fell from 111.74 to 102.12 ms. The mean paired difference
+in commit to motion rose from 4.39 to 24.41 ms. Faster preparation can
+leave the worker waiting longer for the same deadline. The synchronous
+case is particularly sensitive to whether the waiting batch starts
+before or after commit. There was no attempt to assign changes in host
+load, thread placement or CPU frequency to individual samples.
+
+Across the original eight detailed pairs the medians for eligible NRT
+service were 196.62 ms synchronous and 45.12 ms worker, including inline
+search only for synchronous. Sleep indication to next eligible pass
+totaled 113.92 and 302.94 ms respectively, overlapping private work.
+The host reached 64 successful steps a median 30.5 and 27.5 times.
+Final Idle publication, tick and fence drain in the worker traces were
+at median offsets of 344.43, 350.09 and 350.77 ms. The ordinary reader
+saw Idle at 350.91 ms. The two independent consumers can observe these
+in either order. In the separate 1x runs with the post-commit tag the
+median tag-sampling tick to first motion interval was about 20.02 ms
+in both modes. All 148 detailed uninterrupted 50x runs across periods
+and experiments agreed on simulated duration to nine decimal places.
+
+### Control, recovery and resource observations
+
+The unperturbed Simulation controls cover moving linear, Adaptive initial,
+higher-speed 30k Rosette moving, gentle ended and gentle late search.
+Each mode has 20 natural overlaps from two Hold and two Stop trials per
+target. The 30 ms late target is an observer offset. These runs introduce
+no solver delay. Each set included eight braking and twelve stationary
+responses. Times below are medians except the last column.
+
+| Mode | API to demand | API to visible Hold or Stop | Publications before solve exit | Gentle late Stop cancellation to quiet |
+| --- | ---: | ---: | ---: | ---: |
+| Synchronous | 29.586 ms | 117.871 ms | 0 / 20 | n/a |
+| Worker | 6.763 us | 8.163 ms | 20 / 20 | 2.198 and 2.514 ms |
+| Input wake worker | 6.863 us | 8.411 ms | 20 / 20 | 2.260 and 3.036 ms |
+
+Queue delay, executor acknowledgement, first braking observation,
+stationary acknowledgement, reader and controller observation, visible
+status and join are separate trial columns. The initial Hold response
+ends at pause. Cleanup can subsequently issue Stop. Operator response
+is still sensitive to contention and scheduling. The largest input
+wake worker publication delay in these overlaps was 714 us. With an
+additional snapshot reader on linear and translated 100k Rosette,
+baseline worker median publication outside solves rose from 7.179 to
+44.109 us. The corresponding synchronous medians were 6.728 and
+62.013 us. Snapshot counts depend on the observer loop.
+
+The obsolete and recovery targets inject 120 ms into moving search.
+Synchronous missed all four obsolete targets and completed. No latency
+is assigned to those misses. The worker serviced all four while the
+alternative was active. The delayed recovery trials reached private
+recovery during Alternative at 1x and at supply rest at 50x. Median
+worker publication over those eight requests was 6.508 us, synchronous
+13.832 ms. The separate 50x supply target watches actual starvation.
+The test peer's planning deferral callback is absent from Simulation.
+Hold at supply required explicit Resume and a new Run before restart.
+A poll could miss motion and observe completion first. All recorded
+trials ended with zero live tickets. Completed Shared epochs had a
+Completed fence and stopped ones had a Stopped fence.
+
+On the hardware-free IPC peer, four natural moving requests per
+baseline mode had median publication times of 14.315 ms synchronous and
+8.767 us worker. All four worker publications preceded exit, including
+a 628 us outlier. Outside-solve controls and the repeated peerworker
+runs are included separately. IPC adds forwarding, peer and frontend
+observations. The disposable input signal is inactive for Machine.
+
+Median peak RSS for linear 50x was 36,124 KiB synchronous, 36,378 KiB
+worker and 36,326 KiB input wake worker. For the longer line these
+were 47,096, 47,098 and 47,276 KiB. The translated 100k snapshot trials
+peaked at 238,048 KiB across those three modes. These are whole-process
+high-water marks, affected by input copies, touched probe pages and
+allocator behavior. Retained bytes are the coordinator's separate
+accounting. The [7.5 allocation results](atomic_planning_cancellation_memory.csv)
+still describe the unchanged production path. No new memory bound or
+control deadline follows from these observations.
+
+### Reproduction and reading the evidence
+
+Run from the NGC root with a configured normal Release build, fresh
+build/refill76 and the original Rosette SHA-256 from 7.5. The
+[replay](../tools/atomic_planning_replay76.sh) checks patch applicability,
+uses a private copy of PathTempo and restores the pinned sources only in
+that copy. It reuses the 7.5 diagnostic, observer and control matrix.
+The [input generator](../tools/atomic_planning_inputs.py) performs G64
+insertion and translation in the isolated run directory. Run from the
+same checkout with matching submodules, dependency headers, fixtures
+and tools. The archives freeze the two source revisions, not the compiler
+or system libraries. The replay builds the hardware-free peer once and
+reuses it. No instrumentation is installed into the normal build.
+
+~~~bash
+cmake --build build -j8
+bash tools/atomic_planning_replay76.sh
+~~~
+
+The [runner](../tools/atomic_planning_trials76.py) rotates order within
+each comparison. The broader baseline and experimental control matrices
+were run separately. The [probe generator](../tools/atomic_planning_timeline.py)
+uses steady-clock timestamps and fixed arrays, with 131,072 records
+for a detailed trace and 8,192 for the lighter latency traces. Raw files
+remain under the private root. The [reducer](../tools/atomic_planning_report76.py)
+checks overflow through the [latency reader](../tools/atomic_planning_latency_report.py),
+which now also accepts a completed Legacy run with its absent fence.
+It checks pairing, job order, completed motion counts and handoffs.
+The probes allocate no growing servo log. Clocks, shared counters,
+polling and snapshot copies can still perturb scheduling. Results are
+Linux samples, without a timing guarantee.
+
+* The five result files in build/refill76/evidence correspond to the
+  checked-in atomic_planning_scheduler files. The [paired differences](atomic_planning_scheduler_pairs.csv)
+  subtract the second named case from the first by round. A negative
+  elapsed difference favors the first case. There is no pairing between
+  independently run control matrices.
+* In trials, base and base10 are the pinned latency builds. Trial10 and
+  the poll-prefixed control rows here use the disposable input wake.
+  The poll label comes from the worker-only option of the 7.5 runner.
+  Trace, detail, guarded and bypass are detailed baseline, input wake,
+  additional observation and diagnostic guard bypass respectively.
+  The number denotes scheduler milliseconds. Light and repeat are the
+  minimal and detailed observer comparison. Latelight and latetrace repeat
+  that comparison in a second series. The remaining name fields
+  identify fixture, mode, multiplier, target, action and round.
+* Trial response timestamps are signed microseconds from control entry.
+  Run-to-visible and the detailed timelines use first Run as origin.
+  A blank means the event was absent or unobserved. A job without
+  classification, stale result, or no-motion outcome is retained.
+  Scope 1/2/3 means initial/moving/recovery. Classification 2 is
+  candidate, 3 obsolete. Choice 1/2 is successor/alternative.
+  Window generation is the restart Run generation supplied at reserve.
+  The commit mark follows successful ingress push. Submit precedes it.
+  NextTick is the first tick sampling the diagnostic post-push tag in
+  the additional observation builds. A push racing that sample can
+  already be eligible. Admit and activate are recorded inside executor
+  service. Motion is the first observed positive program advance with
+  nonzero endpoint speed for that ID on these fixtures.
+* Batch and tick indices start at one. Crossings list ticks within the
+  batch. The held count uses post-tick backend state. Program seconds
+  sum executor observations. Guard and rolling are samples at wake,
+  before the entry loop. Scheduler service time includes measured
+  eligible passes through host lock reacquisition. Sleep and yield to
+  next pass include scheduling, lock acquisition and intervening batch
+  deferral. These are wall intervals, not thread CPU measurements.
+  The detailed traces cover the linear cases. The other workloads use
+  the lighter per-trial controls, solve totals and route observations.
+
+### Regressions and host checks
+
+[Window pool tests](../src/PlanningWindowPoolTests.cpp) now gate a real
+worker after moving search. Repeated readiness checks give no publication
+rights. An ordered Alternative can supersede even a quiet result. The
+other ordering promotes a verified successor and selects its own
+alternative. Both paths spend the correct physical IDs, require verified
+rest for recovery and close cleanly. A four-tick accelerated batch test
+submits the successor at the tick-two refill or after B on the exact
+last tick. The NRT guard holds the next batch while the test observes
+selection. No release is sent for the last tick. Tick six, both returns,
+the selected event count, disposition drain, Stop fence and Legacy
+handoff must progress. Deadlines provide escape paths, with no latency
+acceptance thresholds.
+
+Existing tests still cover the initial, moving and recovery control gates,
+in-solve cancellation, complete successful polynomial and activation
+comparisons, endpoint proofs, selected markers, repeated Simulation epochs,
+protected failures, interrupted publication and terminal worker peer
+loss. There is no new RT work, synchronization or storage in production.
+Legacy remains default, synchronous Shared remains available and worker
+selection remains limited to opt-in Simulation and the hardware-free peer.
+ABI 13, exact Finish checks, slot and traversal bounds, outward rounding,
+failed-start cleanup, Unavailable, E-stop and checked shutdown are unchanged.
+
+The [configured checks](atomic_planning_scheduler_rt.csv) used
+6.18.40-rt6-arch2-3-rt-lts with realtime active, isolated CPUs 6–7 and
+14–15, caller affinity 0–5 and 8–13, CPU 15 sibling 7, FIFO limit 98,
+unlimited memlock, timer migration 0, workqueue mask 3f3f and performance
+governor. The hardware-free peer verified CPU 15, FIFO 98 and
+30,168–30,172 KiB locked. Six connections covered 9,800 ticks with no
+misses or skips. Maximum wake lateness was 16.528 us, maximum execution
+9.157 us and minimum slack 978.036 us. The separate injected deadline
+fault caused one miss and three skips. Tick 170 had −2,526,894 ns slack
+and safe output on that tick. X remained at 0.050345245441623436 through
+31 later ticks. The Faulted fence drained and shutdown acknowledged safety.
+No physical executor ran and no host configuration changed.
+
+After checking [host prerequisites](linux_build.md#shared-planning-windows-on-a-configured-rt-host),
+use the temporary host file and CPU appropriate for that host. Run the
+following checks with benchmarks idle. Run both complete suites regardless
+of the first result.
+
+~~~bash
+host=$(mktemp --suffix=.toml)
+printf '%s\n' '[runtime]' 'realtime_cpu = 15' 'realtime_priority = 98' 'lock_memory = true' > "$host"
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-realtime "$host"
+./build/ngc_ipc_tests ./build/ngc_ipc_test_peer.exe --windows-deadline-fault "$host"
+cmake --build build -j8
+ctest --test-dir build -R '^ngc_(window_pool|window_transport|production_executor|ipc_window|ipc_window_manager|ipc)_tests$' --output-on-failure --output-log /tmp/ngc76-focus.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc76-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc76-release2.log
+for i in 1 2; do
+    diff -u <(sed -E 's/ +[0-9.]+ sec$//' /tmp/ngc75-release$i.log) \
+            <(sed -E 's/ +[0-9.]+ sec$//' /tmp/ngc76-release$i.log)
+done
+~~~
+
+### Verification and disposition
+
+All six focused tests passed in 144.32 s. Both consecutive permitted
+Linux Release runs passed 19/21 in 164.99 and 165.06 s. Both logs matched
+7.5 exactly after elapsed-time removal. The first failures remain the
+Mesa HostMot2 following-error fixture and the rejected Huanyang startup
+Stop response in the physical backend tests. Later cases in those
+executables remain unverified. All IPC tests, ngc_tests and all four
+PathTempo suites passed twice. The physical executable test was excluded.
+The final observer comparison ran after both suites. The separate
+notification harness passed. Across 612 trial rows the reducer found
+no overflow or live tickets. Four missed overlaps are retained.
+
+**Phase 7.6 is complete for this Linux investigation.** Keep the
+production scheduler and worker unchanged. For the next investigation,
+measure how long it takes to supply the next complete prepared slice
+under channel backpressure, including geometry production, lifecycle
+messages and verification before commit. Use a workload where moving
+admission is feasible near B as well as these deliberately accelerated
+runs. Test whether earlier useful supply can change the route or cross
+a scheduler deadline without postponing a tick. Preserve the command
+and ordered-service boundaries. The evidence does not support a new
+default, physical Machine rollout, feed override, a Windows performance
+claim or a physical safety conclusion.

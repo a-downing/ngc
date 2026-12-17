@@ -79,7 +79,7 @@ def read(path):
             row["noticeUs"] = round(row["stage_seen"] - row["stage_cancel"], 3)
             row["unwindUs"] = round(row["stage_quiet"] - row["stage_seen"], 3)
     if "-complete-" in path.name:
-        if result != "completed" or int(tickets) or fence != "0":
+        if result != "completed" or int(tickets) or fence != ("-1" if "-legacy-" in path.name else "0"):
             raise ValueError(f"{path}: incomplete throughput trial")
         return dict(row, response="throughput")
     if not entry:

@@ -1,0 +1,174 @@
+diff --git a/src/MachineSession.cpp b/src/MachineSession.cpp
+index f336c03..7679e9d 100644
+--- a/src/MachineSession.cpp
++++ b/src/MachineSession.cpp
+@@ -453,7 +453,7 @@ namespace ngc {
+     }
+
+     std::expected<GeometryEpoch, std::string> MachineSession::beginExecutionEpoch(
+-        StartProgram start, const position_t &startingPosition) {
++        StartProgram start, const position_t &startingPosition, GeometryRefillSignal *refill) {
+         if (executionEpochActive()) {
+             return std::unexpected("a program or MDI execution epoch is already active");
+         }
+@@ -491,7 +491,7 @@ namespace ngc {
+
+         m_geometryProducer = std::make_unique<GeometryStreamProducer>(
+             m_interpreter, m_geometryForward, m_geometryFeedback, m_geometryCancelled,
+-            m_geometryPolicy);
++            m_geometryPolicy, refill);
+         m_geometryThread = std::thread([this, epoch] {
+             (void)m_geometryProducer->run(epoch);
+         });
+diff --git a/src/include/machine/GeometryStreamProducer.h b/src/include/machine/GeometryStreamProducer.h
+index 43f5a3c..415d3f6 100644
+--- a/src/include/machine/GeometryStreamProducer.h
++++ b/src/include/machine/GeometryStreamProducer.h
+@@ -5,10 +5,12 @@
+ #include <chrono>
+ #include <cmath>
+ #include <concepts>
++#include <condition_variable>
+ #include <format>
+ #include <limits>
+ #include <map>
+ #include <memory>
++#include <mutex>
+ #include <optional>
+ #include <ranges>
+ #include <set>
+@@ -34,6 +36,34 @@ namespace ngc {
+     using GeometryFeedbackChannel =
+         OwningSpscChannel<PreparedFeedbackMessage, GEOMETRY_FEEDBACK_QUEUE_CAPACITY>;
+
++    // Optional NRT notification for a host that waits on commands and input
++    // together. The host owns the signal until the producer has joined.
++    class GeometryRefillSignal {
++        std::mutex &m_mutex;
++        std::condition_variable &m_cv;
++        std::atomic<bool> m_armed{false};
++
++    public:
++        GeometryRefillSignal(std::mutex &mutex, std::condition_variable &cv) : m_mutex(mutex), m_cv(cv) { }
++
++        void arm() {
++            // Acquire any publication that raced registration. The host
++            // rechecks the queue under its lock before sleeping.
++            m_armed.exchange(true, std::memory_order_acq_rel);
++        }
++
++        void disarm() {
++            m_armed.exchange(false, std::memory_order_acq_rel);
++        }
++
++        void published() {
++            if (m_armed.exchange(false, std::memory_order_acq_rel)) {
++                std::scoped_lock lock(m_mutex);
++                m_cv.notify_all();
++            }
++        }
++    };
++
+     struct GeometryStreamPolicy {
+         double publishNominalDuration = 0.25;
+         spline_detail::SplineFitSolver splineFitSolver =
+@@ -64,6 +94,7 @@ namespace ngc {
+         GeometryFeedbackChannel &m_feedback;
+         std::atomic<bool> &m_cancelled;
+         GeometryStreamPolicy m_policy;
++        GeometryRefillSignal *m_refill;
+         GeometryStreamDiagnostics m_diagnostics;
+         GeometryEpoch m_epoch = 0;
+         GeometrySequence m_sequence = 1;
+@@ -106,6 +137,9 @@ namespace ngc {
+             auto value = std::make_unique<PreparedStreamMessage>(std::move(message));
+             if(!m_forward.waitPush(std::move(value), [&] { return m_cancelled.load(std::memory_order_acquire); }))
+                 return false;
++            if (m_refill) {
++                m_refill->published();
++            }
+             ++m_diagnostics.messagesPublished;
+             m_diagnostics.forwardQueueHighWater = std::max(m_diagnostics.forwardQueueHighWater,
+                 m_forward.size());
+@@ -448,9 +482,9 @@ namespace ngc {
+                                PreparedGeometryForwardChannel &forward,
+                                GeometryFeedbackChannel &feedback,
+                                std::atomic<bool> &cancelled,
+-                               GeometryStreamPolicy policy = {})
++                               GeometryStreamPolicy policy = {}, GeometryRefillSignal *refill = nullptr)
+             : m_session(session), m_forward(forward), m_feedback(feedback),
+-              m_cancelled(cancelled), m_policy(policy) { }
++              m_cancelled(cancelled), m_policy(policy), m_refill(refill) { }
+
+         GeometryStreamProducer(const GeometryStreamProducer &) = delete;
+         GeometryStreamProducer &operator=(const GeometryStreamProducer &) = delete;
+diff --git a/src/include/machine/MachineSession.h b/src/include/machine/MachineSession.h
+index 2766db2..3a32a35 100644
+--- a/src/include/machine/MachineSession.h
++++ b/src/include/machine/MachineSession.h
+@@ -234,7 +234,8 @@ namespace ngc {
+         [[nodiscard]] std::expected<std::optional<DispatchedSessionOperation>, std::string>
+         dispatchNextOperation();
+         [[nodiscard]] std::expected<GeometryEpoch, std::string> beginExecutionEpoch(
+-            StartProgram start, const position_t &startingPosition);
++            StartProgram start, const position_t &startingPosition, GeometryRefillSignal *refill = nullptr);
++        bool geometryPending() const { return !m_geometryForward.empty(); }
+         [[nodiscard]] ExecutionEpochFinish finishExecutionEpoch(ExecutionEpochOutcome outcome);
+         [[nodiscard]] bool setToolTable(const ToolTable &tools);
+         [[nodiscard]] bool toolTableInitialized() const noexcept;
+diff --git a/src/include/machine/MachineSessionManager.h b/src/include/machine/MachineSessionManager.h
+index 689ca59..d0e2112 100644
+--- a/src/include/machine/MachineSessionManager.h
++++ b/src/include/machine/MachineSessionManager.h
+@@ -308,6 +308,7 @@ class MachineSessionHost {
+
+     mutable std::mutex m_mutex;
+     std::condition_variable m_cv;
++    ngc::GeometryRefillSignal m_geometryRefill{m_mutex, m_cv};
+     std::thread m_thread;
+     mutable std::mutex m_timedSnapshotMutex;
+     std::condition_variable m_timedSnapshotCv;
+@@ -1835,8 +1836,10 @@ private:
+                 applyActivePresentation(sessionPresentation());
+             }
+             start.programs = std::move(programs);
++            const bool sharedSimulation = m_machineSession.driver().windowEnabled()
++                && m_controlAuthority.target == MachineControlTarget::Simulation;
+             const auto epochResult = m_machineSession.beginExecutionEpoch(
+-                std::move(start), startingPosition);
++                std::move(start), startingPosition, sharedSimulation ? &m_geometryRefill : nullptr);
+             if (!epochResult) {
+                 (void)joinGeometry(ngc::ExecutionEpochOutcome::Abandoned);
+                 lock.lock();
+@@ -1913,6 +1916,10 @@ private:
+                 auto backendUnavailable = false;
+                 const auto joining = m_join;
+                 const auto backendWorkAllowed = !m_runtime.executorBatchActive();
++                // An already queued record may be blocked on a job, a tick
++                // or a barrier. Only new input can interrupt an idle pass.
++                const bool awaitGeometry = sharedSimulation && m_runtime.tickMultiplier() > 1
++                    && !m_machineSession.geometryPending();
+                 struct NrtRefillGuard {
+                     SessionBackendRuntime &runtime;
+                     bool enabled = false;
+@@ -2137,13 +2144,20 @@ private:
+                     continue;
+                 }
+                 nrtRefillGuard.release();
++                if (awaitGeometry) {
++                    m_geometryRefill.arm();
++                }
+                 m_cv.wait_for(lock,
+                                std::chrono::duration<double>(m_runtime.servoPeriod()),
+                                [&] {
+                                    return m_join
++                                       || (awaitGeometry && m_machineSession.geometryPending())
+                                        || m_machineSession.programExecution().paused()
+                                        || !m_machineSession.coordinator().commands().empty();
+                                });
++                if (awaitGeometry) {
++                    m_geometryRefill.disarm();
++                }
+                 lock.unlock();
+             }
+         }
