@@ -1,0 +1,15 @@
+type,bytes
+Core,2115712
+Core::PlanSlot,98432
+Core::WindowRuntime,1437888
+decltype(Core::m_events),1280000
+decltype(Core::WindowRuntime::events),1430848
+Pool::Slot,3936912
+HostedExecutorRuntime,51392
+ngc::detail::MachineSessionHost,18240
+MachineSession,11136
+GeometryStreamProducer,1008
+PreparedTrajectoryExecutionDriver,5560
+WindowExecution,3696
+TrajectoryPlanner,4248
+PresentationTracker,1016

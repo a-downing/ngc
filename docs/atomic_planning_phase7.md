@@ -768,3 +768,148 @@ done
 All four focused tests passed in 49.15 s. Both consecutive permitted Release runs passed **18/21** in 148.36 s and 148.34 s with benchmarks idle. All three IPC suites passed twice. Both logs matched their corresponding Phase 7.2.4 logs after removing elapsed times. The same first failures remain in `ngc_tests` (moving Simulation snapshots), `ngc_mesa_tests` (following-error latch) and `ngc_physical_backend_tests` (rejected Huanyang startup Stop). Later cases in those executables remain unverified. Regenerating the layout reproduced the CSV exactly. Both session tool tables, real_parameters.var, prompt.md and the original Rosette retained their initial SHA-256 digests.
 
 **Phase 7.2.5 is complete for ABI 13 staging and conditional progress in the portable and hardware-free Linux scope.** The next proposed stage is **7.2.6, total simultaneous memory and locked-memory sufficiency**. Include distinct retained plans, history, presentation, transient proofs, mapping and process-local storage under concurrent load. Shared remains opt-in and Legacy remains the default. This stage made no RT-host changes, ran no physical backend and leaves Phase 7.3 control latency open.
+
+## Phase 7.2.6 Simultaneous memory and Linux peer locking
+
+### What must coexist
+
+The unit of accounting is a live allocation at one instant. For a frontend with a connected Machine, count frontend private storage (including Simulation), peer private storage and **one** shared region. For virtual address space and lock limits, charge the region to each process that maps or locks it. Add code, libraries, stacks, allocator slack, page rounding and other mappings separately. Summing RSS double counts shared pages. A sum of proportional set sizes (PSS) approximates the pair's physical share, including fractional charges for libraries shared outside the pair.
+
+[Measured layouts](atomic_planning_memory_layout.csv) on Linux x86-64 Release give the following **partial fixed totals** in bytes. Each row includes its nested objects. Only the increments belong on top of their base.
+
+| Owner | Bytes | Included storage |
+| --- | ---: | --- |
+| ProductionExecutorCore, either mode | 2,115,712 | Eight 98,432-byte legacy slots, 24-position ingress, controls, snapshots, demand, motion state and the 1,280,000-byte ring for 2,104 legacy events |
+| Shared WindowRuntime increment | 1,437,888 | Includes the 1,984-byte pool, failure and fence channels and 1,430,848-byte ring for 8,128 route events |
+| Shared slot allocation increment | 7,873,824 | Two times (40 times 98,408 + 576 descriptor + 16 atomic metadata), regardless of occupancy |
+| Shared core including both increments | 11,427,424 | Applies independently to each Shared executor |
+| Linux hosted runtime | 51,392 | Includes the local 64-entry timing channel, excludes separately allocated core, accumulator, emergency state and I/O |
+| Shared peer additional allocations | 98,800 | Upload and bound peer state from 7.2.5 |
+| Shared frontend additional upload | 98,440 | One per connected proxy |
+| ABI 13, both modes | 1,883,456 | 460 pages or 1,840 KiB per endpoint with 4 KiB pages. Includes 64 IPC route positions, both legacy and window staging and the emergency block |
+
+Thus the listed private host, core and staging objects cost 2,167,104 Legacy or 11,577,616 Shared in the peer. The difference is 9,410,512. Add the mapping once to either peer budget. The 100,992-byte bridge, its transient legacy item, the optional PeerBridge and verification call frames use the NRT stack. Do not add them again to a fully charged stack mapping. The [transport inventory](atomic_planning_ipc_layout.csv) includes alignment, spare ring cells and nested record layouts. Neither full rings nor blocked readers cause another slot allocation. Legacy retains the same shared region even with the window channels unused.
+
+[MachineSessionManager](../src/include/machine/MachineSessionManager.h) constructs a persistent Simulation host and optionally a Machine host. Each host (18,240) embeds its MachineSession (11,136), including the driver (5,560), its planner (4,248), presentation tracker (1,016) and channel storage. Add runtime allocations, threads, queued payloads and container backing separately. The external branch owns a proxy. Its production core lives only in the peer. The [Simulation adapter](../src/InProcessSimulationRuntime.cpp) embeds a separate core in its heap implementation even when Machine has authority. Shared Simulation adds 9,311,712 bytes without IPC. The Shared Machine manager test constructor keeps Legacy Simulation. Neither switching authority nor ending an epoch frees the persistent Simulation executor. A direct driver fixture lacks the manager's second host and idle Simulation.
+
+### Simultaneous variable storage
+
+For an instantaneous heap model start with those fixed heap objects and add the following sets, taking the union by allocation address. Count each vector's capacity times element size, then separately allocated children. Include transient old and new buffers during growth. Count inline elements, short strings and shared curves only once. Logical lengths and the conservative history charge are different quantities.
+
+1. The frontend retains source and interpreter state, command payloads (32 queue positions by default), tools, parameters, producer (1,008-byte header), reconstruction work, pending publication, up to 64 owning forward messages, 16 feedback messages and a driver-deferred message. The 192-source reconstruction window, 32 overlap candidates and 128 timing-piece publication target do not bound nested allocations or text. A producer can fill the forward queue while planning blocks its reader. A pending send and an inspected message can both sit outside it.
+2. In Shared, add the chain's WindowExecution (3,696), active plan, moving remainder B, stop geometry and restart remainder S, later slices and one speculative result. The stopped cursor can alias the alternative's remainder. Promotion discards superseded slices. Alternative selection drops moving work and invalidates the candidate, while the stopped entry survives for acknowledged recovery. The 7.2.1 checks cover 128 messages, 16,384 timing pieces, 16,384 command records per entry, 32,768 combined and 64 MiB charged prepared data across accepted owners, including nested presentation and activation/completion capacity. A crossing command may have multiple records. Separate allocations count even when IDs agree.
+3. Add executable arrays for each distinct live plan, including any detached association. For each use 98,416 times normal capacity plus 98,408 times alternative capacity, plus its 1,208-byte header, ownership metadata and any geometry outside the previous charge. Two fitting plans have at most 7,873,280 **populated** array bytes. The coordinator, upload, two proxy or local tickets and accounting map can reference the same plans. Peer slots contain independent copies with no frontend plan ownership. A returned slot can still have undelivered effects. [Accounting](../src/WindowExecutionAccounting.cpp) erases cancelled or drained final tickets. Count detached backing until the last reference dies, including during abandonment. Two slots alone do not prove a two-plan heap limit.
+4. While the active route runs, a solve can reconstruct a working view, deduplicate inputs, split geometry, keep one successful prefix or suffix while proving the other and allocate PathTempo stations, time law, correction passes, shadow records, emitted polynomials, marker indices and packet arrays. Up to eight rolling candidate descriptors do not imply eight simultaneous full solves. Finalization transfers the alternative and temporarily duplicates the normal array into ExecutionItems. The compiler's materialization scratch has a different lifetime. The [7.2.2 sample](atomic_planning_payload.csv) of 19,102,344 bytes at gentle materialization and 6,495,192 at finalization overlap the [7.2.1](atomic_planning_history.csv) 94,190,265-byte planning high water. Never sum these. Private rejected results can exceed the publication caps. Upload and solve share a single driver. The peer can verify a successor with its predecessor resident.
+5. Legacy publishes one pending plan incrementally and retains planner read-ahead and association state. It can still compile alternative proofs. It has no Shared history budget. Infinite lookahead can retain a whole chain. Neither mode bounds all command text, interpreter, solver, block or diagnostic data by window capacity.
+6. [PresentationTracker](../src/PresentationTracker.cpp) limits selected chunk detail to 80 after eviction. It can insert the next before evicting. Pending ordered closures, interpreted blocks, retired IDs, completed blocks, line flags, Legacy associations and snapshot copies require separate accounting. Closure traffic includes non-motion blocks. Ordered finish clears pending bookkeeping and preserves earned presentation. Simulation additionally records positions and jerk samples with execution time. Taking samples transfers ownership, clearing a vector can retain capacity, and copying trajectory or UI snapshots can temporarily duplicate history. Preview, when present, adds its own retained geometry. No whole-application hard ceiling follows.
+7. Include the frontend main thread, persistent host workers, Simulation scheduler, timed snapshot worker and geometry producer when live, plus UI or diagnostic threads as applicable. The peer here has one NRT thread and one servo. Default pthread reservations, guards, TLS and cached arenas affect virtual size even after a join. Machine shutdown joins the servo and checks safe outputs. The writer closes and the core drains residual tickets on destruction. The frontend disconnects, reaps and unmaps separately. Process exit releases peer locks. These lifetimes differ from epoch retirement.
+
+### Peer startup, verification and failure
+
+[ExternalExecutorRuntime](../src/ExternalExecutorRuntime.cpp) issues a fresh identity, creates and initializes the region, then starts the child. [IpcPlatform](../src/IpcPlatform.cpp) uses exclusive POSIX shared memory, ftruncate and MAP_SHARED. [IpcExecutorPeer](../src/IpcExecutorPeer.cpp) opens the mapping and validates identity, mode and parent before the [test peer factory](../tools/ngc_ipc_test_peer.cpp) builds the I/O policy, hosted runtime, core and optional slots. Emergency attachment and Shared PeerBridge construction (including the extra Upload and bound verification policy) precede start.
+
+[HostedExecutorRuntime](../src/HostedExecutorRuntime.cpp) excludes the selected CPU from the NRT caller and [locks](../src/RealtimeHost.cpp) current **and future** mappings before creating the servo. Current locking alone would miss the new stack. The child thread pins itself, writes 128 KiB at the host page stride and the final byte, then enters FIFO. The rebuilt Release disassembly reserves 0x20088 bytes, calls getpagesize, loops to 0x20000 and writes offset 0x2007f before pthread_setschedparam. That explicit touch covers at least 32 pages. It is not the size of the stack reservation. Startup waits for thread setup before PeerReady. Running precedes bridge service. Future heap growth, additional mappings, stack expansion and library work still need headroom. There is no process-wide unlock between verification passes.
+
+[Peer Finish](../src/PlanningWindowPool.cpp) validates the consumed count and staged bytes on the NRT publisher. At most 40 times (256 + 16) = 10,880 distinct polynomial IDs and 4,096 marker IDs coexist in two unordered sets. Their raw 64-bit keys cost at most 119,808 bytes. Include nodes, buckets, overlapping rehash tables, per-packet numerical checks and traversal history. The traversal deque retains up to 64 intervals plus temporary insertion, with copied tail traversal state. The frontend also checks associations with a bit vector sized by records. A private result need not fit the wire. None of this creates additional resident packets. The fixed per-tick limits remain 64 execution spans touched, eight chunk transitions and 256 markers. No scheduled outputs enter continuous packets. The residual rounding, event reservations, 16 control tickets through reply dequeue, protective paths and exact Finish count check are unchanged.
+
+**Corrected shutdown evidence.** Both runtime implementations previously cleared the last stop result before startup. After failed host setup or a rejected handshake that closed the mapping, a subsequent stop could then return a default successful snapshot. The session's separate terminal Unavailable path was already correct. Both runtimes now start an attempt with an unverified RuntimeFailure result. A successful stop still needs the normal checked safe-output operation or verified peer report. The [regression](../src/IpcTests.cpp) checks repeated stop after rejected CPU setup and after two incompatible Shared handshakes. The hosted assertion failed against the pre-fix library. The ordinary IPC suite also checks non-existent peer startup, failed safe shutdown and terminal session loss. No success is inferred from a disappeared mapping, a zero exit code or a stationary snapshot.
+
+### Configured Linux observations
+
+Linux 6.18.40-rt6-arch2-3-rt-lts, x86-64, 4 KiB pages, 31,195 MiB RAM with about 27 GiB initially available. The launcher had CPUs 0–5 and 8–13, effective cpuset 0–15, isolated 6–7 and 14–15, no effective capabilities, FIFO limit 98, unlimited soft and hard memlock, 8 MiB soft stack and unlimited hard stack. The temporary policy selected CPU 15, FIFO 98, locking and a 1 ms period. No simulated UDP, physical peer or persistent policy change. These are measurements of this binary, libc, scheduling policy and load.
+
+The [external observer](../tools/atomic_planning_memory.py) reads procfs from a separate NRT process. It matches both mappings by inode, reads status and smaps, locates the sleeping FIFO thread's stack pointer via syscall and differences per-thread minor and major faults from stat. The [samples](atomic_planning_memory_ipc.csv) retain the row at maximum observed combined PSS per connection with separately named maxima, final observations and deltas. Values are KiB except counts, flags and IDs. A 20 ms sleep plus read time can miss short allocations. Sequential reads are not atomic. VmHWM and VmPeak are process high waters through that observation, not simultaneous totals. The observer cannot see faults before the first or after the last sample. An inaccessible syscall record or a running thread can prevent stack attribution.
+
+* The generated Machine fixture and actual Shared peer passed both Program/MDI cycles, pressure, supply recovery, protected failure and moving Stop. Across 9,800 reported ticks there were zero misses and skips. Minimum slack was 981,311 ns. The separate injected delay produced one miss and three skips, safe output on tick 170, a drained fault fence and acknowledged shutdown. The Legacy manager fixture ran through the same host policy. These workloads differ. The manager includes idle Simulation and the direct driver does not.
+* At peak pair PSS the six normal Shared peers showed 30,164–30,168 locked and 30,196–30,200 virtual, versus Legacy 20,880 locked and 20,912 virtual. Shared peak pair PSS ranged from 28,537 to 36,914 versus 21,260 Legacy. Frontend lock was zero. The complete 1,840 KiB mapping was resident on each side, 920 KiB PSS each. Only the peer VMA had the lock flag. Its smaps Locked contribution was proportional (920), while the peer lock budget includes the whole mapping.
+* The Shared FIFO stack pointer fell in a 19,360 KiB locked, fully resident VMA (10,260 Legacy). Adjacent anonymous allocations can merge with the stack. Do not call this a 19 MiB pthread stack or add the slots a second time. All 20,052–20,056 KiB of locked writable anonymous mappings were resident at those Shared samples. Each normal Shared connection had one minor and zero major faults on the observed servo at peak pair PSS and zero first-to-last deltas. This supports prefaulting for the paths observed, without demonstrating fault-free startup or proving worst-case stack depth.
+* Separate process-local limits of zero and 24 MiB rejected the first power-on. Zero failed mlockall. At 24 MiB the peer reported Resource temporarily unavailable, consistent with the future thread reservation after locking. A 32 MiB launch passed the six normal cases with as little as 2,600 KiB nominal margin over sampled locks. This is neither a recommended setting nor a demonstrated minimum.
+
+Clang Release recompilation with `-fstack-usage` (repeat the appropriate build/compile_commands.json entry from build with that flag and a scratch output path) reported individual static frames in bytes. The peer entry used 103,672 and submitInputs 98,488. On the servo side configureCurrentRealtimeThread used 131,224 during initialization, runServoLoop 9,064, hosted tick 9,048, servoTick 456 and beginPlanStop 17,224. These include inlining and omit callees. Prefault and execution are separate phases. This is a cross-check on stack scale, not a whole-call-chain proof.
+
+### Full payload, teardown and headroom
+
+The [full driver](../tools/atomic_planning_memory_peer.cpp) uses the real external backend and unmodified test peer. It activates a 39 + 1 packet predecessor, then uploads and admits a 40-packet successor with 4,096 markers. Each of the 80 packets has 256 constant normal polynomials and 16 independent tail polynomials with distinct IDs. This reaches maximum ID occupancy while the predecessor runs. Constant position is intentional. It isolates verification storage and does not exercise the cost of executing all those polynomials. The driver requires the Disabled fence, explicit Legacy handoff, drained delivery, clean timing and checked shutdown. The first diagnostic waited for drain without requesting Legacy and timed out. Correcting the caller preserved the protocol. The final 200 reported ticks had zero misses or skips and 982,916 ns minimum slack. Peak sampled pair PSS was 37,965 KiB, with zero sampled servo fault deltas.
+
+The coarse observer initially caught an 87,916 KiB lock reading near peer exit. Two additional passes recorded changes in status with 0.3 ms sleeps and separate maps reads, including startup and teardown without a FIFO filter. [Full workload](atomic_planning_memory_full.csv) grew from 21,888 KiB locked before thread creation to 30,084 with the new reservation, 30,168 running, 30,596 during the first upload/verification and **30,864** during the second, then fell to 30,436. The 8,196 KiB thread increment is consistent with the default stack plus one guard. The 696 KiB increase above the running baseline is consistent with the separate allocator probe below. These transitions are samples and do not identify the exact allocation site.
+
+[Normal connections](atomic_planning_memory_transitions.csv) reached **95,700 KiB VmLck** around thread exit, with 95,732 KiB VmSize, 30,280 KiB RSS and 65,408 KiB of inaccessible private mappings in that sample. VmPeak reached 161,272 KiB across the run and 161,540 KiB on the full case. The 65,536 KiB lock jump, large inaccessible reservation and higher transient virtual peak are consistent with glibc arena allocation. The exact origin is unresolved. This is a lock-accounting cost even though most of the reservation is inaccessible. It cannot be explained by another slot pair. The values in each transitions file are milliseconds since observer launch, counts and KiB. The maps read can race the status read. Size changes while mlockall runs and partial teardown samples are included.
+
+**Headroom assessment.** The configured unlimited host had ample lock and physical headroom for these tests, including thread setup, resident verification and shutdown. Even 162 MiB of virtual reservations is small relative to the available RAM observed here. MemAvailable is a point sample and cannot guarantee future free memory. The full case also passed under a 32 MiB child limit. That leaves 1,904 KiB above the observed unrestricted full verification sample, but cannot accommodate the unrestricted teardown reservation unchanged. Allocation behavior can differ under a limit. A separate **30,300 KiB** run reached FIFO with 30,164 KiB locked, then the peer reported std::bad_alloc and the driver detected peer loss (exit 1). Startup success alone is insufficient. A finite deployment needs allowance for future allocation and allocator behavior through exit, or a separate design to preallocate those resources. Do not treat these observations as a portable minimum. The failure test lowered only the child limit and exercised existing peer-loss handling. No fallback to ordinary scheduling or Simulation was added.
+
+### Live allocations and reclamation
+
+The [standalone allocation probe](../tools/atomic_planning_memory.cpp) counts glibc usable sizes at replacement C++ allocation and deallocation functions across the process, including aligned allocations. It charges each live allocation once, including internal slack. It omits direct C allocations, allocator metadata outside usable sizes, free arenas, mappings and stacks. Instrumentation can alter scheduling. The [results](atomic_planning_memory.csv) give start, maximum live and end bytes per interval, smaps_rollup RSS at the end and getrusage process high water through that point. Kernel accounting and sampling differ, so RSS can slightly exceed the reported high water. A destroyed row follows each fixture group and carries the last interval's peak. Only its end and RSS are post-destruction measurements.
+
+* Isolated peer Finish increased live bytes by 1,432 for one packet with two markers and by 630,120 for 40 fully populated packets with 4,096 markers. Both returned to their exact starting live byte totals. These deltas exclude the pre-existing pool, scratch Upload and source plan.
+* Three repetitions of the exact dense admission, missed exit and speculative staging tests returned from 32,742,584 peak to 510,912 bytes each time. The [event](atomic_planning_events.csv), [traversal](atomic_planning_traversal.csv) and [staging](atomic_planning_staging.csv) fixtures separately exercise delayed drains, seam rejection, return pressure and partial cancellation. The process suites cover interrupted Finish, loss and recovery. Their high waters are not added here.
+* For Simulation, run three epochs per manager at 50x with 1 ms snapshot polling. Add G0 X0 Y0 in each isolated input so the next program starts its cut at the intended origin. Repeating the absolute linear input from its previous endpoint without repositioning produced a non-unit station tangent error on the return path. That distinct geometry case remains outside this measurement. Each Shared linear epoch took 11 alternatives and discarded one obsolete candidate. Each Shared gentle epoch committed a single terminal window. All completed with zero live tickets. The 7.2.2 full accelerated Rosette observation adds 214 alternatives and 89 obsolete candidates over 1,200,001 continuous markers without a long rerun.
+* With ordinary presentation reset, the second and third end counts differed by at most 1,056 bytes across all four cases. With preserveState, completed blocks grew from 2,104 to 4,208 to 6,312. This is live program history. For Shared gentle the third preserved epoch ended at 19,376,464 bytes versus 16,990,952 with reset. Each manager destruction returned tracked ownership to zero. Shared gentle with reset still had 123,252 KiB RSS after destruction, consistent with allocator retention and untracked process storage. Persistent RSS alone does not establish a plan leak.
+
+| Three reset epochs | Maximum simultaneous tracked bytes | End of third epoch | End RSS KiB |
+| --- | ---: | ---: | ---: |
+| Legacy linear | 18,437,824 | 8,255,592 | 28,300 |
+| Shared linear | 28,907,760 | 15,567,704 | 40,564 |
+| Legacy gentle | 109,064,000 | 9,985,200 | 132,636 |
+| Shared gentle | 139,624,640 | 16,990,952 | 201,384 |
+
+### Reproduction
+
+Base 2f59b22 with these changes, Clang 22 Release. No historical patch is needed. Standalone probes include the current test fixtures. The layout build uses private type access only in the test executable. The allocation counter is absent from both IPC endpoints. Run serially from the repository root on the [configured host](linux_build.md#shared-planning-windows-on-a-configured-rt-host). The Simulation inputs below use only the two synthetic files from the Phase 7.1 isolated directory. If absent, prepare that directory first with tools/atomic_planning_inputs.py.
+
+```bash
+cmake --build build -j8
+./build/ngc_window_transport_tests --layout | diff - docs/atomic_planning_ipc_layout.csv
+d=$(mktemp -d)
+cp build/test-fixtures/machine.toml "$d"
+printf '%s\n' '[runtime]' 'realtime_cpu = 15' 'realtime_priority = 98' 'lock_memory = true' > "$d/ipc_test_peer.toml"
+flags=(-std=c++23 -O3 -DNDEBUG -Isrc -Isrc/include -Ipath_tempo/third_party/ruckig/include -isystem tomlplusplus/include)
+libs=(build/libngc_core.a build/libngc_configuration.a build/path_tempo/libPathTempo.a build/path_tempo/third_party/ruckig/libruckig.a)
+clang++ "${flags[@]}" -fno-access-control tools/atomic_planning_memory.cpp "${libs[@]}" -o "$d/memory"
+clang++ "${flags[@]}" -DNGC_TEST_DIR="\"$d\"" tools/atomic_planning_memory_peer.cpp "${libs[@]}" -o "$d/driver"
+"$d/memory" | diff - docs/atomic_planning_memory_layout.csv
+"$d/memory" pool
+mkdir "$d/sim"
+cp -r build/phase7/inputs/{autoload,machine.toml,tool_table.txt,linear.nc,gentle.nc} "$d/sim/"
+sed -i '1a G0 X0 Y0' "$d/sim/"*.nc
+for fixture in linear gentle; do
+    for mode in shared legacy; do
+        for state in reset preserve; do
+            (cd "$d/sim" && "$d/memory" "$fixture.nc" "$mode" "$state")
+        done
+    done
+done
+peer=./build/ngc_ipc_test_peer.exe
+host="$d/ipc_test_peer.toml"
+observe=(python3 tools/atomic_planning_memory.py)
+TMPDIR="$d" "${observe[@]}" shared ./build/ngc_ipc_tests "$peer" --windows-realtime "$host"
+TMPDIR="$d" "${observe[@]}" deadline ./build/ngc_ipc_tests "$peer" --windows-deadline-fault "$host"
+TMPDIR="$d" "${observe[@]}" legacy "$d/driver" "$peer" "$host" legacy
+TMPDIR="$d" "${observe[@]}" full "$d/driver" "$peer" "$host" full
+TMPDIR="$d" "${observe[@]}" transitions ./build/ngc_ipc_tests "$peer" --windows-realtime "$host"
+TMPDIR="$d" "${observe[@]}" transitions "$d/driver" "$peer" "$host" full
+for k in 30300 32768; do
+    TMPDIR="$d" prlimit --memlock=$((k*1024)):$((k*1024)) "$d/driver" "$peer" "$host" full || echo "full failed at $k KiB"
+done
+for k in 0 24576 32768; do
+    TMPDIR="$d" prlimit --memlock=$((k*1024)):$((k*1024)) ./build/ngc_ipc_tests "$peer" --windows-realtime "$host" || echo "failed at $k KiB"
+done
+```
+
+### Release verification and disposition
+
+Run separately with the probes and benchmarks idle. The exception excludes the test that launches the physical executable. Run both full commands even after a failing result.
+
+```bash
+ctest --test-dir build -R '^ngc_(window_pool|window_transport|production_executor|ipc_window)_tests$' --output-on-failure --output-log /tmp/ngc726-focus.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc726-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc726-release2.log
+for i in 1 2; do
+    diff -u <(sed -E 's/ +[0-9.]+ sec$//' "/tmp/ngc725-release$i.log") \
+            <(sed -E 's/ +[0-9.]+ sec$//' "/tmp/ngc726-release$i.log")
+done
+```
+
+All four focused tests passed in 49.26 s. The [pool tests](../src/PlanningWindowPoolTests.cpp) include 2,000 alternating cancellations and stale dispositions with sole plan ownership, zero tickets and diagnostic eviction checked, plus 2,000 concurrent admission/revocation generations. Both consecutive Release runs passed **18/21** in 148.34 and 148.40 s. All three IPC suites passed twice. Both normalized logs matched 7.2.5 exactly. Existing first failures remain moving Simulation snapshots in ngc_tests, following-error latching in ngc_mesa_tests and Huanyang startup Stop response validation in ngc_physical_backend_tests. Later cases in those executables remain unverified.
+
+**7.2.6 and Phase 7.2 are complete for the current opt-in implementation, Linux Release fixtures and configured hardware-free host.** The result supports the existing capacities and host policy in that scope. It does not certify a fixed process budget for arbitrary programs, finite memlock policies or other platforms. Before deployment, repeat lock, fault and stack checks with the target allocator, libraries, thread set and resource limits. Size frontend memory against the intended program, retained presentation, Preview and diagnostic workload. Physical I/O and additional workers require separate measurements and qualification. Independent near-limit tail feasibility remains a separate review. The next proposed stage is **7.3 control latency**, including obsolete solves and recovery. No latency qualification, physical execution or commissioning was performed. ABI 13, Legacy default and Shared opt-in are unchanged.

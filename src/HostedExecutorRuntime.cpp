@@ -146,7 +146,9 @@ namespace ngc {
             return;
         }
 
-        m_lastStopResult.reset();
+        // Host setup or thread creation may throw before m_started is set.
+        // Keep shutdown unverified until stop checks the safe outputs.
+        m_lastStopResult = std::unexpected(BackendStopFailure{});
 
         if (m_realtime.realtimeEnabled) {
             excludeCpuFromCurrentThread(

@@ -212,7 +212,9 @@ namespace ngc {
                 return;
             }
             closeConnection();
-            m_lastStopResult.reset();
+            // Failed startup can close the mapping before the caller asks
+            // for shutdown. Only a checked peer report can establish success.
+            m_lastStopResult = std::unexpected(BackendStopFailure{});
 
             m_lastRejection = IpcRejection::None;
             const auto offer = m_connections.issue(m_configuration.mode, m_configuration.servoPeriod);

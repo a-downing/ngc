@@ -1484,6 +1484,19 @@ sub _tool_change[#tool_number] {
 
     void testWindowHandshake(const std::filesystem::path &peer) {
         using namespace ngc;
+        HostedExecutorRuntimeConfiguration host;
+        host.realtime.realtimeEnabled = true;
+        host.realtime.realtimePriority = 1;
+        host.realtime.realtimeCpu = CPU_SETSIZE;
+        HostedExecutorRuntime hosted(host);
+        bool rejected = false;
+        try {
+            hosted.start();
+        } catch (const std::runtime_error &) {
+            rejected = true;
+        }
+        require(rejected && !hosted.stop() && !hosted.stop(), "failed host setup cannot verify shutdown");
+
         for (const bool stale : {false, true}) {
             auto options = configuration(peer);
             options.mode = window_transport::Mode::Shared;
@@ -1498,6 +1511,7 @@ sub _tool_change[#tool_number] {
             } catch (const std::runtime_error &) {
                 require(runtime.lastRejection() == IpcRejection::WindowContract && !runtime.connected(),
                     "peer must reject an incompatible connection before Running");
+                require(!runtime.stop() && !runtime.stop(), "failed handshake cannot verify shutdown");
                 continue;
             }
             throw std::runtime_error("peer accepted an incompatible window contract");
