@@ -111,6 +111,12 @@ namespace ngc::ipc_detail {
         return m_impl ? m_impl->name : empty;
     }
 
+    void SharedMemory::unlinkOnClose() noexcept {
+        if (m_impl) {
+            m_impl->owner = true;
+        }
+    }
+
     void SharedMemory::close() noexcept {
         if (!m_impl) {
             return;

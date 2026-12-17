@@ -329,3 +329,41 @@ ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
 | Complete permitted suite | 130.13 s | 130.10 s |
 
 Both logs matched the 6.8b baseline after removing elapsed times. The same first assertions failed in `ngc_tests` (Simulation snapshots), `ngc_mesa_tests` (following error) and `ngc_physical_backend_tests` (Huanyang startup Stop). Later cases in those executables remain unverified. No new regression appeared. No configured RT test, physical Mesa execution, hardware command or commissioning was performed.
+
+## Stage 6.8c.2 private upload and Finish interruption
+
+These cases share one publication sequence and need no further subdivision. The [Linux tests](../src/IpcTests.cpp) use the same prepared driver, program controller and ABI 13 connection as 6.8c.1. Each runs a fresh, explicitly shared, ordinary-scheduler [hardware-free Machine peer](../tools/ngc_ipc_test_peer.cpp). Legacy selection remains the default.
+
+### Deterministic interruption points
+
+The observer now also copies published records after acquiring the ring head. The frontend controls the next request and leaves the corresponding reply unread. No slot being inspected can be overwritten during inspection. The observer never advances a ring, acknowledges a return or reads a mailbox. Only the frontend pauses publication or ordered consumption. The peer continues to service protective demand, uploads, replies, returns and motion. Deadlines only bound failed waits.
+
+- **Stop before Finish.** Send one packet of a multi-packet reservation and wait for the peer to consume it. Queue Stop and observe stationary acknowledgement at the origin before servicing cancellation. The live private writer still owns its generation. Check that cancellation names that handle and exactly one upload. The peer must release the generation independently while the successful cancellation reply remains unread. The frontend retains the ticket until acknowledgement. Require one cancellation, acquired storage, a Stopped fence and checked shutdown with no commit, disposition, route effect or command credit.
+- **Stop with submitted Finish pending.** Stop ordered consumption immediately after posting Finish. The 1,100-command terminal window exceeds the eight-packet upload ring. Wait for successful submission, a full route ring, independent storage return and all three dispositions on the wire. The retirement depends on more than 64 effects. Request and acknowledge Stop with the Finish reply still unread and no frontend commit or command credit. The first ordered pass must acquire the return and seal and resolve Finish before admission. Require one admission, one activation, all selected commands through the executed endpoint, ticket retirement, the Stopped fence and checked shutdown. No private cancellation is permitted. This exercises pending delivery at terminal rest without relying on a race with a servo tick.
+- **Frontend process loss.** A Linux child subreaper supervises a disposable frontend that starts its own peer. After the first packet is consumed the frontend reports the mapping name and waits. The supervisor opens the mapping, verifies the live identities and private reservation, then kills the frontend with SIGKILL. It reaps both processes and checks the peer's parent-loss exit, PeerLost, the exact released but unacquired generation and absence of route effects, dispositions, fences and a terminal stop report. For observed loss the test peer also requires the hardware-free I/O safe-output call to succeed after the servo joins. This local check grants no frontend acknowledgement.
+
+### Orphaned mapping cleanup
+
+The first parent-loss run returned storage and reaped the peer, but the supervisor could still open the POSIX shared-memory name. The killed creator could never run its unlink operation. The [peer](../src/IpcExecutorPeer.cpp) now remembers the validated parent and assumes [name cleanup on close](../src/IpcPlatform.cpp) when it detects reparenting. The ordinary shutdown sequence still closes the writer, disables and stops the runtime, then quiesces the pool. Existing mappings survive unlink until their owners close them. The supervisor requires a fresh open to fail with ENOENT while it still holds its observation mapping. A rejected handshake or a bridge failure alone leaves cleanup with the creator. This does not cover simultaneous loss of both processes or death before parent validation.
+
+### Remaining Stage 6.8 boundaries
+
+- **6.8c.3** covers interruptions on both sides of protected failure-latch acknowledgement and shutdown during active protection. Check Interrupted versus verified failed rest, independent returns, ordered dependencies and fencing. Pausing a peer between core fence capture and forwarding remains separate from withholding frontend reads.
+- **Configured RT-host verification** remains a later stage. Ordinary Linux tests provide no evidence for locked memory, RT scheduling or deadline handling. Keep physical selection disabled.
+
+### Linux Release verification
+
+The focused `ngc_ipc_window_tests` run passed in 33.58 s. Two consecutive Clang/Ninja Release runs with simulated UDP loopback access each passed 18 of 21 permitted tests.
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.27 s | 50.26 s |
+| `ngc_ipc_window_tests` | 33.59 s | 33.59 s |
+| `ngc_ipc_tests` | 42.71 s | 42.71 s |
+| Complete permitted suite | 134.48 s | 134.31 s |
+
+After removing elapsed times, each complete log matched its corresponding 6.8c.1 log. The first failures remain Simulation snapshot timing in `ngc_tests`, the following-error fixture in `ngc_mesa_tests` and Huanyang startup Stop response validation in `ngc_physical_backend_tests`. Later cases in those executables remain unverified. No new regression appeared. No configured RT test, physical Mesa execution, hardware command or commissioning was performed.

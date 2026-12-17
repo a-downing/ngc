@@ -578,7 +578,11 @@ The peer's sole NRT publisher services legacy ingress, independent demand and
 window traffic against one hosted core. Keep ordinary and window snapshot
 consumers separate. Count only core events toward delivery dependencies.
 An item overtaken by epoch closure can settle its wire index without earning
-execution credit. Invalidate unresolved ownership on peer loss and retain
+execution credit. The frontend normally unlinks the shared-memory name.
+If the peer observes loss of its previously validated parent, it assumes
+name cleanup on close. A bridge error alone never transfers that duty.
+Parent loss cannot produce a verified shutdown report for the lost frontend.
+Invalidate unresolved ownership on peer loss and retain
 terminal Unavailable. The last sample can retain the pre-loss position and
 velocity for diagnostics. An Unavailable snapshot must never advertise active
 motion, including after the timed observation thread drains and joins.

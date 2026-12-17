@@ -24,6 +24,7 @@ namespace ngc::ipc_detail {
 
         [[nodiscard]] void *data() const noexcept;
         [[nodiscard]] const std::string &name() const noexcept;
+        void unlinkOnClose() noexcept;
         void close() noexcept;
 
     private:

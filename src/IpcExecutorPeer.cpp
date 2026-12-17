@@ -110,11 +110,23 @@ namespace ngc {
 
             return 2;
         }
-        if (ipc_detail::parentProcessId() != region.frontendProcessId) {
+        const auto frontend = region.frontendProcessId;
+        if (ipc_detail::parentProcessId() != frontend) {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
 
             return 3;
         }
+
+        // Only a change from the validated parent transfers name cleanup.
+        // A rejected handshake or bridge failure alone leaves it with the frontend.
+        const auto lostParent = [&] {
+            if (ipc_detail::parentProcessId() == frontend) {
+                return false;
+            }
+            memory.unlinkOnClose();
+
+            return true;
+        };
 
         auto peerRuntime = makeRuntime();
         if (!peerRuntime.runtime) {
@@ -123,7 +135,7 @@ namespace ngc {
         }
         auto &runtime = *peerRuntime.runtime;
         runtime.attachEmergencyStopControl(region.emergencyStop);
-        if (ipc_detail::parentProcessId() != region.frontendProcessId) {
+        if (lostParent()) {
             setIpcConnectionState(region, IpcConnectionState::PeerLost);
 
             return 3;
@@ -141,14 +153,14 @@ namespace ngc {
 
             return 3;
         };
-        if (ipc_detail::parentProcessId() != region.frontendProcessId) {
+        if (lostParent()) {
             return stopBeforeBridge();
         }
 
         region.peerProcessId = ipc_detail::currentProcessId();
         setIpcConnectionState(region, IpcConnectionState::PeerReady);
         while (ipcConnectionState(region) == IpcConnectionState::PeerReady) {
-            if (ipc_detail::parentProcessId() != region.frontendProcessId) {
+            if (lostParent()) {
                 return stopBeforeBridge();
             }
             std::this_thread::yield();
@@ -174,7 +186,7 @@ namespace ngc {
 
                 return 0;
             }
-            if (ipc_detail::parentProcessId() != region.frontendProcessId) {
+            if (lostParent()) {
                 return stopAfterFrontendLoss();
             }
 

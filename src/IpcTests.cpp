@@ -1,8 +1,10 @@
 #include <atomic>
 #include <bit>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <csignal>
+#include <cstring>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -14,6 +16,9 @@
 #include <variant>
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -1516,6 +1521,8 @@ sub _tool_change[#tool_number] {
             close(m_pipe[1]);
         }
 
+        const std::string &name() const { return m_memory.name(); }
+
         const ngc::IpcSharedRegion &afterHandshake() {
             char name[256];
             const auto size = read(m_pipe[0], name, sizeof(name));
@@ -1534,14 +1541,35 @@ sub _tool_change[#tool_number] {
         return std::atomic_ref(value).load(std::memory_order_acquire);
     }
 
-    enum class WindowCase { Pressure, Recovery, Failure, Stop, Loss, StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal };
+    // Read only while the sole producer cannot reuse this record. The frontend
+    // controls request publication and leaves pending peer replies unconsumed.
+    template<typename T, std::size_t N>
+    T lastPublished(const ngc::IpcRingStorage<T, N> &ring) {
+        const auto head = observed(ring.head);
+        T record;
+        std::memcpy(&record, ring.values[head ? head - 1 : N].data(), sizeof(record));
 
-    void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario) {
+        return record;
+    }
+
+    void waitForWindow(auto ready, std::string_view message) {
+        const auto deadline = std::chrono::steady_clock::now() + 8s;
+        while (!ready()) {
+            require(std::chrono::steady_clock::now() < deadline, message);
+            std::this_thread::sleep_for(200us);
+        }
+    }
+
+    enum class WindowCase { FrontendLoss, PrivateStop, SubmittedStop, Pressure, Recovery, Failure, Stop, Loss, StopAckFirst, DrainFirst, LossBeforeStop, BlockedLoss, LossAfterSeal };
+
+    void testWindowDriver(const std::filesystem::path &peer, WindowCase scenario, int supervisor = -1) {
         using namespace ngc;
         auto options = configuration(peer);
         options.mode = window_transport::Mode::Shared;
         std::optional<WindowObserver> observer;
-        if (scenario == WindowCase::StopAckFirst || scenario == WindowCase::DrainFirst
+        const bool partial = scenario == WindowCase::FrontendLoss || scenario == WindowCase::PrivateStop;
+        const bool submitted = scenario == WindowCase::SubmittedStop;
+        if (partial || submitted || scenario == WindowCase::StopAckFirst || scenario == WindowCase::DrainFirst
                 || scenario == WindowCase::LossBeforeStop || scenario == WindowCase::BlockedLoss || scenario == WindowCase::LossAfterSeal) {
             observer.emplace(options);
         }
@@ -1557,6 +1585,7 @@ sub _tool_change[#tool_number] {
         GeometryFeedbackChannel feedback;
         std::atomic<bool> cancelled{false};
         const auto limits = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory;
+        const auto *regionView = observer ? &observer->afterHandshake() : nullptr;
         const bool pressure = scenario == WindowCase::Pressure || observer.has_value();
         const unsigned lines = pressure ? 1100 : 8;
         const double distance = pressure ? 0.0005 : 0.15;
@@ -1622,20 +1651,70 @@ sub _tool_change[#tool_number] {
             controller.observeDriverState();
         };
 
+        const auto requestStop = [&] {
+            require(commands.tryPush(Stop{}), "queue independent Stop");
+            controller.service(snapshot, false);
+            require(demand.mode() == ExecutorDemandMode::Stop, "Stop must bypass ordered delivery");
+        };
+        const auto acknowledgeStop = [&] {
+            waitForWindow([&] {
+                backend.tryTakeSnapshot(snapshot);
+                controller.service(snapshot, false);
+
+                return controller.stoppedPosition().has_value();
+            }, "stationary Stop acknowledgement");
+        };
+
+        const auto interruptPrivate = [&] {
+            const auto &wire = regionView->windows;
+            waitForWindow([&] { return observed(wire.uploads.tail) == 1; }, "peer consumed first private packet");
+            const auto request = lastPublished(wire.requests);
+            const auto *reserve = std::get_if<window_transport::Reserve>(&request.operation);
+            const auto handle = lastPublished(wire.replies).value.handle;
+            require(reserve && reserve->normal > 1 && observed(wire.uploads.head) == 1 && stats.liveTickets == 1
+                && wire.returns.valid(request.session, handle), "expected one partial private window");
+            const auto &cell = wire.returns.cells[handle.slot];
+            require(!observed(cell.released) && !stats.commits && !stats.cancellations, "private writer released early");
+            if (scenario == WindowCase::FrontendLoss) {
+                const auto &name = observer->name();
+                require(write(supervisor, name.data(), name.size()) == static_cast<ssize_t>(name.size()), "notify supervisor");
+                pause();
+                _exit(2);
+            }
+
+            requestStop();
+            acknowledgeStop();
+            require(controller.active() && !driver.epochDrained() && stats.liveTickets == 1, "Stop cannot release pending publication");
+            require(!observed(cell.released) && controller.stoppedPosition()->x == 0, "Stop cannot return private storage");
+            serviceOrdered();
+            const auto cancel = lastPublished(wire.requests);
+            const auto *finish = std::get_if<window_transport::Finish>(&cancel.operation);
+            require(finish && finish->cancel && finish->uploadedThrough == 1 && finish->handle == handle, "cancel exact private upload");
+            waitForWindow([&] {
+                return observed(cell.released) == handle.generation && observed(wire.replies.head) != observed(wire.replies.tail);
+            }, "private return before cancellation delivery");
+            const auto reply = lastPublished(wire.replies).value;
+            require(reply.request == cancel.request && reply.status == PlanningWindowPool::Status::Ok && reply.handle == handle
+                && !observed(cell.acquired) && stats.liveTickets == 1 && !stats.cancellations && controller.active(), "pending private acknowledgement");
+            waitForWindow([&] {
+                serviceOrdered();
+
+                return !controller.active();
+            }, "private cancellation drain");
+            require(controller.state() == ProgramExecutionState::StopComplete && driver.epochDrained() && stats.fence == EpochResult::Stopped
+                && stats.cancellations == 1 && !stats.commits && !stats.liveTickets && observed(cell.acquired) == handle.generation
+                && !observed(wire.dispositions.head) && !observed(wire.routes.head) && !activated && !completed, "private Stop without execution credit");
+            require(lifecycle.disableAndStop().has_value(), "shutdown after private Stop");
+        };
+
         const auto interruptBlockedDelivery = [&] {
-            const auto &region = observer->afterHandshake();
+            const auto &region = *regionView;
             const auto &wire = region.windows;
-            const auto wait = [&](auto ready, std::string_view message) {
-                while (!ready()) {
-                    require(std::chrono::steady_clock::now() < deadline, message);
-                    std::this_thread::sleep_for(200us);
-                }
-            };
             const auto full = [&] {
                 return (observed(wire.routes.head) + 1) % wire.routes.values.size() == observed(wire.routes.tail);
             };
             const window_transport::ReturnCell *returned = nullptr;
-            wait([&] {
+            waitForWindow([&] {
                 for (const auto &cell : wire.returns.cells) {
                     if (observed(cell.released)) {
                         returned = &cell;
@@ -1653,7 +1732,7 @@ sub _tool_change[#tool_number] {
                 require(pid > 1 && waitid(P_PID, pid, &info, WEXITED | WNOHANG | WNOWAIT) == 0 && !info.si_pid,
                     "expected live test child");
                 require(kill(pid, SIGKILL) == 0, "terminate blocked test peer");
-                wait([&] { return !runtime.connected(); }, "blocked peer exit");
+                waitForWindow([&] { return !runtime.connected(); }, "blocked peer exit");
                 serviceOrdered();
                 require(lost && controller.state() == ProgramExecutionState::Error && !driver.epochFence() && !driver.epochDrained()
                     && !backend.planningWindows()->deliveryDrained() && completed < lines && !runtime.stop(),
@@ -1664,10 +1743,21 @@ sub _tool_change[#tool_number] {
                 return;
             }
 
-            require(commands.tryPush(Stop{}), "queue Stop behind route pressure");
-            controller.service(snapshot, false);
-            require(demand.mode() == ExecutorDemandMode::Stop, "Stop must bypass ordered service");
-            wait([&] {
+            if (submitted) {
+                const auto request = lastPublished(wire.requests);
+                const auto &finish = std::get<window_transport::Finish>(request.operation);
+                waitForWindow([&] { return observed(wire.dispositions.head) == 3; }, "submitted retirement");
+                const auto final = lastPublished(wire.dispositions);
+                const auto reply = lastPublished(wire.replies).value;
+                require(!finish.cancel && finish.uploadedThrough > 8 && reply.request == request.request && reply.handle == finish.handle
+                    && reply.status == PlanningWindowPool::Status::Ok && observed(wire.replies.head) != observed(wire.replies.tail)
+                    && returned == &wire.returns.cells.at(finish.handle.slot) && observed(returned->released) == finish.handle.generation
+                    && final.value.handle == finish.handle && final.value.status == PlanningWindowPool::Status::Retired
+                    && final.through.routes > 64 && !observed(wire.dispositions.tail) && !stats.commits && !activated && !completed,
+                    "submitted Finish must still own all pending dispositions");
+            }
+            requestStop();
+            waitForWindow([&] {
                 return observed(wire.fences.head) != observed(wire.fences.tail);
             }, "peer must forward fence despite blocked route");
             require(full() && !driver.epochFence() && controller.active(), "wire fence cannot release operation");
@@ -1677,38 +1767,38 @@ sub _tool_change[#tool_number] {
                 return;
             }
 
-            const auto acknowledge = [&] {
-                wait([&] {
-                    backend.tryTakeSnapshot(snapshot);
-                    controller.service(snapshot, false);
-
-                    return controller.stoppedPosition().has_value();
-                }, "stationary Stop acknowledgement");
-            };
-            if (scenario == WindowCase::StopAckFirst) {
-                acknowledge();
+            if (scenario == WindowCase::StopAckFirst || submitted) {
+                acknowledgeStop();
                 require(controller.active() && full() && !driver.epochDrained(), "Stop acknowledgement cannot bypass delivery");
             }
             serviceOrdered();
             require(observed(returned->acquired) == observed(returned->released) && backend.planningWindows()->sealed()
                 && !driver.epochFence() && stats.liveTickets && completed < lines, "return and seal must precede logical retirement");
+            if (submitted) {
+                require(stats.commits == 1 && !stats.cancellations && !stats.admissions && !activated && !completed,
+                    "Finish must settle before admission and selected effects");
+            }
             if (scenario == WindowCase::LossAfterSeal) {
                 losePeer();
                 return;
             }
 
-            wait([&] {
+            waitForWindow([&] {
                 serviceOrdered();
+                if (submitted && completed < lines) {
+                    require(stats.liveTickets == 1 && !driver.epochFence() && controller.active(), "retirement overtook selected effects");
+                }
 
                 return driver.epochDrained();
             }, "ordered Stop drain");
             if (scenario == WindowCase::DrainFirst) {
                 require(controller.active() && !controller.stoppedPosition(), "drain cannot replace stationary acknowledgement");
-                acknowledge();
+                acknowledgeStop();
                 controller.observeDriverState();
             }
             require(controller.state() == ProgramExecutionState::StopComplete && controller.stoppedPosition() && stats.fence == EpochResult::Stopped
                 && !stats.liveTickets && completed == lines && activated == lines && stats.commits == 1
+                && stats.admissions == 1 && stats.activations == 1 && !stats.cancellations && !stats.revocations && !stats.rejections
                 && std::abs(controller.stoppedPosition()->x - lines * distance) < 1e-8, "joined Stop under route pressure");
             require(lifecycle.disableAndStop().has_value(), "shutdown after pressured Stop");
         };
@@ -1719,6 +1809,14 @@ sub _tool_change[#tool_number] {
             serviceOrdered();
             if (controller.active() && !controller.stopRequested() && !lost) {
                 driver.pumpOne([](const MachineCommand &, const ExecutionItem &) { });
+            }
+            if (partial && observed(regionView->windows.uploads.head)) {
+                interruptPrivate();
+                return;
+            }
+            if (submitted && stats.reservations && std::holds_alternative<window_transport::Finish>(lastPublished(regionView->windows.requests).operation)) {
+                interruptBlockedDelivery();
+                return;
             }
             if (!interrupted && scenario == WindowCase::Stop && driver.hasPendingPublication()) {
                 require(commands.tryPush(Stop{}), "Stop pending publication");
@@ -1749,6 +1847,7 @@ sub _tool_change[#tool_number] {
             }
             std::this_thread::sleep_for(200us);
         }
+        require(!partial && !submitted, "missed publication interruption");
         if (scenario == WindowCase::Loss) {
             require(lost && stats.enteredChunks && !driver.epochDrained() && !backend.planningWindows()->deliveryDrained() && !runtime.stop(),
                 "lost Machine peer cannot report drain or verified shutdown");
@@ -1772,6 +1871,88 @@ sub _tool_change[#tool_number] {
             require(controller.state() == ProgramExecutionState::StopComplete && !activated && !completed, "Stop cannot credit pending publication");
         }
         require(lifecycle.disableAndStop().has_value(), "Machine window shutdown");
+    }
+
+    void testFrontendLoss(const std::filesystem::path &peer) {
+        using namespace ngc;
+        require(prctl(PR_SET_CHILD_SUBREAPER, 1) == 0, "adopt orphaned test peer");
+        int ready[2];
+        require(pipe2(ready, O_CLOEXEC) == 0, "create disposable frontend pipe");
+        const auto frontend = fork();
+        require(frontend >= 0, "fork disposable frontend");
+        if (!frontend) {
+            close(ready[0]);
+            try {
+                testWindowDriver(peer, WindowCase::FrontendLoss, ready[1]);
+            } catch (const std::exception &error) {
+                std::cerr << error.what() << '\n';
+            }
+            _exit(1);
+        }
+
+        close(ready[1]);
+        pollfd notice{ready[0], POLLIN, 0};
+        char name[256]{};
+        const auto size = poll(&notice, 1, 15000) == 1 ? read(ready[0], name, sizeof(name) - 1) : -1;
+        close(ready[0]);
+        const auto reap = [](pid_t pid) {
+            int status = 0;
+            waitForWindow([&] {
+                const auto result = waitpid(pid, &status, WNOHANG);
+                require(result >= 0, "expected supervised child");
+
+                return result == pid;
+            }, "supervised process did not exit");
+
+            return status;
+        };
+
+        ipc_detail::SharedMemory memory;
+        pid_t child = -1;
+        bool reaped = false;
+        try {
+            require(size > 0, "frontend did not reach partial upload");
+            memory = ipc_detail::SharedMemory::open(name, sizeof(IpcSharedRegion));
+            auto &region = *static_cast<IpcSharedRegion *>(memory.data());
+            require(ipcConnectionState(region) == IpcConnectionState::Running && region.frontendProcessId == static_cast<unsigned>(frontend)
+                && region.peerProcessId > 1, "live supervised Machine connection");
+            child = static_cast<pid_t>(region.peerProcessId);
+            const auto &wire = region.windows;
+            const auto handle = lastPublished(wire.replies).value.handle;
+            const auto &cell = wire.returns.cells.at(handle.slot);
+            require(handle.session == region.offer.connection.session && handle.generation && !observed(cell.released)
+                && observed(wire.uploads.head) == 1 && observed(wire.uploads.tail) == 1
+                && std::holds_alternative<window_transport::Reserve>(lastPublished(wire.requests).operation), "private upload before frontend loss");
+
+            require(kill(frontend, SIGKILL) == 0, "terminate disposable frontend");
+            const auto status = reap(frontend);
+            reaped = true;
+            require(WIFSIGNALED(status) && WTERMSIG(status) == SIGKILL, "unexpected frontend exit");
+            const auto peerStatus = reap(child);
+            child = -1;
+            require(WIFEXITED(peerStatus) && WEXITSTATUS(peerStatus) == 3 && ipcConnectionState(region) == IpcConnectionState::PeerLost
+                && ipcStopReport(region).status == static_cast<unsigned>(IpcStopStatus::None), "expected peer shutdown on parent loss");
+            require(observed(cell.released) == handle.generation && !observed(cell.acquired) && !observed(wire.dispositions.head)
+                && !observed(wire.routes.head) && !observed(wire.fences.head), "shutdown must return only private storage");
+            const auto fd = shm_open(name, O_RDONLY, 0);
+            if (fd >= 0) {
+                close(fd);
+            }
+            require(fd < 0 && errno == ENOENT, "orphaned Machine mapping after frontend loss");
+        } catch (...) {
+            if (!reaped) {
+                kill(frontend, SIGKILL);
+                waitpid(frontend, nullptr, 0);
+            }
+            if (child > 1 && waitpid(child, nullptr, WNOHANG) == 0) {
+                kill(child, SIGKILL);
+                waitpid(child, nullptr, 0);
+            }
+            if (size > 0) {
+                shm_unlink(name);
+            }
+            throw;
+        }
     }
 
     void testExternalStartupFailureMakesSessionUnavailable() {
@@ -1810,10 +1991,11 @@ int main(const int argc, char **argv) {
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesLegacy(argv[1]);
             testWindowSession(argv[1]);
-            for (const auto scenario : {WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,
+            for (const auto scenario : {WindowCase::PrivateStop, WindowCase::SubmittedStop, WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,
                     WindowCase::StopAckFirst, WindowCase::DrainFirst, WindowCase::LossBeforeStop, WindowCase::BlockedLoss, WindowCase::LossAfterSeal}) {
                 testWindowDriver(argv[1], scenario);
             }
+            testFrontendLoss(argv[1]);
             std::cout << "Machine IPC windows passed\n";
 
             return 0;

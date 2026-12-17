@@ -351,8 +351,8 @@ namespace {
     public:
         explicit TemporaryTriggeredInputs(
             const std::optional<SimulatedUdpConfiguration> simulatedUdp = std::nullopt,
-            const bool failSafeOutputs = false)
-            : m_failSafeOutputs(failSafeOutputs) {
+            const bool failSafeOutputs = false, bool *safeOutputsObserved = nullptr)
+            : m_failSafeOutputs(failSafeOutputs), m_safeOutputsObserved(safeOutputsObserved) {
             if (simulatedUdp.has_value()) {
                 m_simulatedUdp =
                     std::make_unique<SimulatedUdpExchange>(*simulatedUdp);
@@ -377,6 +377,10 @@ namespace {
         void applyOutputs(const ngc::ProductionExecutorOutputState &) noexcept override { }
 
         std::uint32_t establishSafeOutputs() noexcept override {
+            if (m_safeOutputsObserved) {
+                *m_safeOutputsObserved = !m_failSafeOutputs;
+            }
+
             return m_failSafeOutputs ? 0x4950'4301 : 0;
         }
 
@@ -540,6 +544,7 @@ namespace {
         ngc::position_t m_axisTarget{};
         bool m_preparedInputsArmed = false;
         bool m_failSafeOutputs = false;
+        bool *m_safeOutputsObserved;
         std::unique_ptr<SimulatedUdpExchange> m_simulatedUdp;
         std::atomic<std::uint32_t> m_faultCode{0};
     };
@@ -648,7 +653,10 @@ namespace {
             close(*options.observerPipe);
         }
 
-        return ngc::runIpcExecutorPeer(
+        // Hosted shutdown calls establishSafeOutputs after joining the servo.
+        // Keep this evidence local even when there is no frontend to read it.
+        bool safeOutputsObserved = false;
+        const auto result = ngc::runIpcExecutorPeer(
             options.ipc, loaded.fingerprint, loaded.runtime.servoPeriod, loaded.limits ? &*loaded.limits : nullptr, [&] {
                 if (options.ipc.mode == ngc::window_transport::Mode::Shared) {
                     loaded.runtime.windowSession = options.ipc.connection;
@@ -656,7 +664,7 @@ namespace {
                 auto triggeredInputs =
                     std::make_unique<TemporaryTriggeredInputs>(
                         options.simulatedUdp,
-                        options.failSafeOutputs);
+                        options.failSafeOutputs, &safeOutputsObserved);
                 auto *policy = triggeredInputs.get();
 
                 return ngc::IpcExecutorPeerRuntime{
@@ -666,6 +674,11 @@ namespace {
                     .policy = policy,
                 };
             });
+        if (options.observerPipe && result == 3 && !safeOutputsObserved) {
+            throw std::runtime_error("observed peer loss without acknowledged safe outputs");
+        }
+
+        return result;
     }
 }
 
