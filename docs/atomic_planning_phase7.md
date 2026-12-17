@@ -1,8 +1,12 @@
-# Phase 7.1 · Legacy and Shared Simulation performance
+# Phase 7 · Planning window validation
+
+[Phase 7.2.1 retained history](#phase-721-retained-geometry-and-planning-history) · [History measurements](atomic_planning_history.csv)
+
+## Phase 7.1 · Legacy and Shared Simulation performance
 
 [Accepted design](atomic_planning_windows.md) · [Protocol](atomic_planning_protocol.md) · [Primary data](atomic_planning_phase7.csv) · [Input manifest](atomic_planning_phase7.sha256)
 
-## Disposition
+## Phase 7.1 disposition
 
 **Phase 7.1 characterization is complete. Successful playback of every fixture is still blocked.** All 32 primary cases ran through completion, requested Stop or an explicit program error. Legacy completed eight of eight at 50x. Shared completed seven. At both rates Shared rejected the gentle curve before motion on the 65th retained slice. A separate observer-frequency check exposed a command-history failure on Shared 1.2M even though that primary pair completed. Keep Shared opt-in.
 
@@ -257,3 +261,118 @@ Both consecutive runs passed **18/21** in 146.63 s each. All three IPC suites pa
 | ngc_ipc_tests | 42.71 | 42.70 |
 
 The existing first failures remain moving Simulation snapshot timing in ngc_tests, following-error fault latching in ngc_mesa_tests and rejection of the Huanyang startup Stop response in ngc_physical_backend_tests. Later cases in those three executables remain unverified. The benchmark source copies and generated inputs were reproduced byte for byte, and both retained CSVs were regenerated from logs and compared. The original Rosette, operator tool tables and real_parameters.var retained their pre-run hashes.
+
+## Phase 7.2.1 Retained geometry and planning history
+
+The [accepted progress rules](atomic_planning_windows.md#immutable-geometry-and-independent-cursors) require the original ordered input and both exact exits to survive speculation. The [protocol budgets](atomic_planning_protocol.md#proposed-resource-tests) were provisional. The two failures exposed different problems with treating a queue depth and a single collection of commands as the whole retention requirement.
+
+### Reproduction and diagnosis
+
+Base `6492eed`, Linux Clang Release, same [inputs](atomic_planning_phase7.sha256) and Simulation configuration as 7.1. The original trace binary with digest `112196d771911d52651b127b15c735b8f7e73a3c36354490e0988d1f169e38f3` reproduced both errors with 250 ms polling.
+
+* Gentle rejected message 65 of 64 at 1x and 50x before motion, as it had with 1 ms polling. The new trace saw **66** slices. At 64 the coordinator held 8,193 timing pieces. At 65 it needed 8,321 and at 66 it needed 8,397. The last slice still preceded the explicit end. There were 61 unsuccessful rolling searches before the sole verified terminal solve. No earlier consumer could free history. The failed searches establish what the bounded algorithm found, without proving infeasibility of every possible moving cut.
+* Sparse Shared Rosette 1.2M at 50x failed at 2,458.411 program seconds with **16,427 of 16,384** command records. The last accepted high water was 16,235. Of 364 verified candidates, 327 committed and 36 became obsolete. There was one latched failure, 57 supply rests, 56 restarts and zero tickets after join. Compare 16,432 required at 2,611.978 seconds in 7.1 and a successful primary run peaking at 15,450. A particular line, time or exact overshoot is unsuitable as a regression oracle.
+* Neither error involved a pool size rejection or retry. The first occurs on append. The second occurs after successful private planning and executable preflight, before reservation. Shrinking an executable prefix can leave **more** geometry pinned in both suffixes.
+
+### Ownership and accounting
+
+The [coordinator](../src/WindowPlanningCoordinator.cpp) checks the prospective state before moving an inspected slice and again with a verified candidate present. High waters describe accepted coordinator states. The [new measurements](atomic_planning_history.csv) include a simultaneous breakdown at the greatest command count. Other maxima can refer to different states.
+
+| Owner | Storage and release |
+| --- | --- |
+| Producer and driver | The producer retains source records while constructing geometry and copies referenced records into slices. Adjacent slices can own the same anchor ID. Only its first occurrence activates. The 64-entry forward channel carries all message types. A producer can hold a pending push. The driver has a separate validated inspection slot. Neither is part of the coordinator deque. |
+| Current entry | Later slices remain in order, including all initial input before first activation. A moving active plan owns normal inputs, the B-to-S stop geometry and its exact S remainder. Its independent B cursor owns the unsplit suffix. The stationary cursor aliases the plan's remainder. Count that remainder once. |
+| Candidate | One private solve at a time. The same categories apply to its result. Terminal results only need normal inputs and associations. The candidate cannot spawn a descendant. Initial or restart activation, or the combination of moving activation and the matching decision, promotes it and releases the previous coordinator state and consumed slices. Receipt of the chain end survives promotion. |
+| Alternative | Drop the obsolete candidate, its retry state and the active B cursor. Preserve S, the owning plan, later slices and any stream error. Classify a pending result after service. Private planning may use predicted S. Submission still requires matching stationary evidence and Run authorization. Revocation can require a fresh solve. |
+| Publication and delivery | Upload, backend and accounting ticket references share the immutable plan. The IPC frontend retains NRT associations locally. A cancelled writer must quiesce. Slot return alone releases no logical effect. A plan can outlive its coordinator reference until the final disposition and dependent effects drain. No extra copy per reference is charged. Peaks of two live tickets are observations, not a proof of transport storage bounds. |
+| Presentation | Ordered marker effects borrow the selected association. The tracker copies active metadata, retains detail for 80 entered chunks and drains ordered block closures on selected completion through the source ID. A crossing command can outlive B and S. Unentered work closes no block. Completed blocks and line flags accumulate for the program and snapshots copy them again. |
+
+The [limits](../src/include/machine/WindowPlanningCoordinator.h) apply together. A value equal to a limit fits.
+
+| Resource | Previous | Current | Basis |
+| --- | ---: | ---: | --- |
+| Retained slice messages | 64 | 128 | 16,384 / 128 at the producer's dense timing-piece publication target. Independent of the channel size. Duration, anchor placement, reconstruction and final flush can produce smaller slices. |
+| Timing pieces | 16,384 | 16,384 | Sum each retained piece's knot intervals or one for a piece without intervals, including both physically stored partitions and B. Normal inputs carry no timed geometry here. |
+| Command records | 16,384 combined | 16,384 per entry, 32,768 combined | Active ownership plus all later slices form one entry. The sole speculative result must independently fit as the next active entry. Neither may consume the other's allowance. Before a candidate exists, the original read-ahead limit still applies. |
+| Prepared payload | 64 MiB | 64 MiB combined | Both entries must fit together. The new charge also includes the vector capacities of timed activations and completion IDs for both routes. |
+
+Count live command objects by size and charge vector storage by capacity. Include geometry headers, command and piece arrays, activation stations, source IDs, replaced intervals, geometric samples, knot intervals, active block and modal arrays and string capacities including terminators and WCS name. This string charge conservatively includes inline storage. Count each immutable curve by address once across all owners, including replaced source curves, spline controls, derivative nets, knots and arc-length tables. Equal values in separate allocations still cost twice. The command identity count is diagnostic only. A repeated ID can own another full record, presentation and different activation responsibility.
+
+**Measured overlap.** Sparse candidate 565 held 17,882 records for 7,453 distinct IDs. It had 14 later messages, 1,828 timing pieces, 13,643 curve references to 5,262 curves and 31,606,504 charged bytes, including 10,294,584 bytes of nested presentation charge.
+
+| At peak commands | Later | Normal inputs | B | Stop geometry | S remainder | Total |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Current entry | 2,423 | 2,412 | 2,665 | 17 | 2,649 | 10,166 |
+| Candidate | 0 | 2,665 | 2,525 | 38 | 2,488 | 7,716 |
+
+Across 676 verified candidates the largest sampled candidate was 7,743 records. All 34 observations above 16,384 combined included the moving cursor. Recovery results peaked at 15,065 combined. Choosing 16,432 as a new aggregate would already fail this repeat. The per-entry rule follows the single-successor ownership limit and preserves the old independent working set for each possible active state. The byte and timing guards still reject costly combinations. There is no guarantee that every chain or every route schedule fits.
+
+Counting IDs alone hides real allocations. Reconstructing B from S would lose the original partition. Releasing later slices at solve or submission would lose input on stale admission or alternative selection. Repackaging slices changes the sequence visible to planning. Instead keep the existing reclamation points and the producer's publication policy. At the gentle terminal solve 2,165 slice records, including 65 repeated anchors, coexist with 2,100 normal inputs. A message allowance tied to dense publication covers that workload without changing the proof search, partition, timing or producer queue.
+
+### Progress and failure
+
+The driver pumps planning before taking further input. With a pending result, upload or candidate it services delivery and controls and can defer the inspected message. A full forward channel sleeps the producer with cancellation wakeup. Feedback is independent. An exhausted open S still waits for ordered input. An end can be accepted at the exact slice limit because it occupies no slice. An intervening slice cannot be skipped. If the current history cannot advance and the inspected slice exceeds a bound, report the required and allowed counts as an epoch stream failure. Waiting for a producer blocked behind that slice could never make progress.
+
+A post-solve history excess stays private and carries the original initial, moving or restart target. An obsolete moving failure can be discarded after selection. A current failure follows the independent protected failure transaction through trusted rest, with restart inhibited. Neither case creates a stationary cut, permits partial publication or consumes an executable capacity retry. Demand, emergency stop, fencing and service ordering are unchanged.
+
+### Temporary allocations and other owners
+
+The [history patch](../tools/atomic_planning_history.patch) adds owner samples at candidate checks and late dense appends, forward and producer statistics, pending closure high water and [allocation probes](../tools/PlanningHistoryProbe.h) only to the disposable diagnostic. The Linux probe tags ordinary C++ allocations on the synchronous planning thread from before `load()` through working-state cleanup on each dirty pass, including passes below the rolling threshold. It subtracts same-pass releases. It measures requested bytes, excluding pre-existing storage, other threads, allocator bookkeeping, direct C allocations, over-aligned allocations and stack. Its replacement allocation functions and logging perturb scheduling and process RSS.
+
+* `work_loaded` measures new live bytes after reconstructing the selected geometry, deduplicating command IDs in the working view and populating the planner input deque. `work_peak` includes trial partitions, solver work, materialization, finalization copies, result allocations and diagnostic scratch. `work_remaining` includes allocations surviving that pass, such as a winning result or cached failed prefix keys. These are independent maxima. Adding them or adding the full result charge to the work peak would double count.
+* Gentle's terminal pass measured 24,141,544 loaded, 94,190,265 peak and 5,654,660 remaining. Before that pass 29,737,263 bytes were charged to slices alone. The final accepted charge was 32,511,915 bytes. Sparse Rosette peaked at 31,928,144 new live bytes during a pass and 31,711,720 accepted bytes across passes. The 64 MiB limit governs retained prepared payload only. Rejected private results can also exist temporarily before classification.
+* The forward queue reached 64 on both inputs. The producer's source high waters were 2 and 192 respectively. Pending ordered closures peaked at 2,101 and 5,966. That queue depends on interpreter lifecycle traffic, including blocks without motion. There is no general bound on it from command count alone. Its contents, completed program history, selected diagnostics, detached ticket references, fixed plan headers, executable arrays, allocator overhead, inspection and channel payloads and Simulation jerk samples are outside the coordinator charge. This stage establishes neither a hard process heap ceiling nor locked-memory sufficiency.
+
+### Reproduction on Linux
+
+Use a fresh directory for each generated tree and result set. Reuse the original `build/phase7/inputs` if its manifest matches, otherwise generate it once with the 7.1 recipe in a fresh build tree. The identified source Rosette lacks G64. The generator inserts it and translates coordinates only in isolated files. Each child gets fresh copies and no operator parameter stores or session tables. These are Simulation-only commands. For pre-change comparison use a 6492eed trace build and the 7.1 sparse invocation. With the updated runner, `--modes shared` selects just the affected endpoint for the long repeats.
+
+```sh
+python3 tools/atomic_planning_source.py --history
+cmake -S build/phase7-history/source -B build/phase7-history/bin -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/phase7-history/bin --target ngc_simulation_diagnostic -j8
+python3 tools/atomic_planning_phase7.py build/phase7-history/short --history --fixtures gentle linear --rates 1 50
+NGC_BENCH_SPARSE=1 python3 tools/atomic_planning_phase7.py build/phase7-history/sparse --history --fixtures full --rates 50 --modes shared
+python3 tools/atomic_planning_phase7.py build/phase7-history/regular --history --fixtures full --rates 1 50 --modes shared
+python3 -B tools/atomic_planning_history.py build/phase7-history/{short,sparse,regular} > build/phase7-history/history.csv
+```
+
+The [report](../tools/atomic_planning_history.py) reuses 7.1 accounting checks, verifies fixture digests and compares completed endpoints and markers with retained Legacy results. It requires matching aggregate normal fingerprints on uninterrupted completed trajectories. `atPeak_*` fields come from one observation. `sampledMax_*` fields cover the logged history checks. `over16384` counts samples above the former combined record limit. Zero work counters on Legacy mean the coordinator was absent. Each row includes the diagnostic digest. Some compilation and focused testing overlapped the regular Rosette observations. Use the measurements for resource and outcome checks only.
+
+### Deterministic regression coverage
+
+Run `cmake --build build --target ngc_window_pool_tests -j8` and `ctest --test-dir build -R '^ngc_window_pool_tests$' --output-on-failure`. The [pool suite](../src/PlanningWindowPoolTests.cpp) exercises the following cases without an external program file.
+
+* `denseHistory` generates the 2,100 rounded coordinates and partitions the prepared curve at shared anchors. It verifies an unsuccessful search at the old limit, rejected slice 65 with ownership intact, no moving publication under the current search and a terminal candidate covering all stations and the endpoint under the new budget.
+* `overlappingCommandHistory` reproduces the **exact count** from 7.1 with synthetic collinear stations. Nine active records plus four later groups of 1,368 give 5,481. The candidate adds seven earlier records and two copies of each later group, giving 16,432 combined. The old aggregate rejects the moving result. The same records now fit. This isolates the charge independently of Rosette's actual geometry or decision schedule.
+* `historyOwnership`, `historyBytes` and `historyLimits` exercise promotion, candidate backpressure, obsolete release, inspection retry, independent candidate excess, aliased versus copied curves, nested presentation strings and individual guards. Existing `failureOwnership` checks current versus stale candidate excess and persistent invalid input.
+* `exhaustedHistory` uses the shared driver in whole-chain mode. Slice 129 precedes an end. The driver leaves the end queued and reports one latched failure at rest with no solve, publication, marker or live ticket. Existing recovery, blocked delivery, reclamation and fencing tests remain enabled.
+
+### Outcome comparison
+
+* **Gentle, 1x and 50x.** Both modes completed with normal fingerprint `7400498195169737329`, 33 normal chunks, 8,401 normal execution spans and 2,100 markers at (0.208459899846, 0.021969085276, 0) inches. Polynomial time agrees at 1.802712908 s. Legacy also consumed one microsecond of tail padding. Shared needed no moving decision.
+* **Dense line control.** Both 1x results match the retained 24-plan fingerprint `13794247130610835163`. Shared 50x repeated the 7.1 fingerprint `11746994122792915371`, 11 alternatives, ten restarts and one exhausted closure. All four completed with 2,100 markers at (0.21, 0, 0).
+* **Rosette 1.2M, 1x.** The 20-second Shared sample matched the retained Shared fingerprint `5193644948906325104`, 2,437 markers and the same commanded Stop position within 1e-8 inches. This sample ends during execution.
+* **Sparse Rosette 1.2M, 50x.** All 609 committed windows activated. All 5,162 entered chunks completed. There were 457 successors, 151 spontaneous alternative selections and 151 automatic restarts. The remaining 67 verified results were obsolete. The observer spent 13.225 s in 401 completion-history copies over 116.006 s wall. This run passed through the old failure region without a history error.
+* **Regular Rosette 1.2M, 50x.** All 604 committed windows activated and all 5,510 entered chunks completed. There were 59 successors, 544 spontaneous alternatives and 544 restarts, with three obsolete candidates. The observer spent 321.405 s in 22,596 copies over 421.560 s wall. The 15,275-record maximum occurred in recovery with no active B cursor. The maximum charge was 27,128,901 bytes and the largest work peak was 32,071,918 bytes.
+
+Both full accelerated runs crossed **1,200,001 continuous markers plus three individual markers**, matching 7.1 Legacy. Both finished at (2.3622047244094486, 2.952755905511811, −0.19685039370078738) inches with ABC zero. All completed comparisons agreed within 1e-8 on every axis, with no capacity retry, latched planning failure or outstanding ticket. The sparse and regular full normal fingerprints were `9189585162889083731` and `7109535484061149496`. The 7.1 Legacy fingerprint was `6171216793219617747`. Different routes change the next solve's entry and the aggregate includes obsolete work. Normal equality across these runs would be an invalid oracle. Endpoint and count agreement alone cannot prove complete trajectory identity.
+
+The frequent observer contends for the session mutex. During accelerated starvation the executor can choose the alternative before the next solve starts, releasing B before a recovery result coexists with S. Faster supply can increase simultaneous retention. Copy times overlap other work and the probe itself changes allocation costs. Neither polling period provides a worst-case route schedule. No performance change or physical timing conclusion follows from the comparison.
+
+### Release verification and scope
+
+With benchmarks idle, run both permitted Linux Release suites consecutively. The exclusion keeps the physical executable out of CTest.
+
+```sh
+cmake --build build -j8
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc721-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc721-release2.log
+```
+
+The focused suite passed. Both consecutive Release runs passed **18/21** in 147.59 s and 147.52 s. The three IPC suites passed twice, taking 50.26 s for window manager, 45.84 s for windows and 42.70 s for general IPC in each run. Replacing only trailing elapsed seconds with a common token yielded exact matches against `/tmp/ngc71-release1.log` and `/tmp/ngc71-release2.log` respectively. The existing first failures remain moving Simulation snapshot timing in `ngc_tests`, following-error handling in `ngc_mesa_tests` and Huanyang rejected startup Stop validation in `ngc_physical_backend_tests`. Cases after those failures remain unverified. The source Rosette, real_parameters.var and operator tool-table digests were unchanged. Regenerating the diagnostic sources and the history CSV reproduced the instrumented translation units and retained results.
+
+**Phase 7.2.1 is complete for the bounded coordinator history and Linux Simulation fixture scope.** The next proposed stage is **7.2.2, executable window and slot sizing**, including combined normal and alternative payloads, oversized and unsplittable cases and bounded retry progress. Event reservations, conservative per-tick traversal, IPC staging, total simultaneous memory and locked-memory validation remain open. Before enablement, account separately for presentation and other downstream history, transport-held references and transient allocation peaks on the target host.
+
+Legacy remains the default. Shared stays opt-in. No change to ABI 13, protective demand, RT code, verified motion, delivery, recovery or lifecycle invariants was required. The hardware-free IPC regressions and prior configured RT execution and deadline-fault tests on CPUs 15 and 3 retain their own scopes. These Simulation measurements do not qualify Machine. No physical execution, commissioning, host configuration change, performance optimization or control-latency verification was performed.

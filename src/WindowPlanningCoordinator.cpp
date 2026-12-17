@@ -89,11 +89,14 @@ namespace ngc {
         if (extra) {
             used.geometry(*extra);
         }
+        std::size_t entryCommands = used.commands;
         for (const auto *window : {&m_active, &m_next}) {
             if (!*window) {
                 continue;
             }
             const auto &plan = *(*window)->plan;
+            used.charge(plan.activations);
+            used.charge(plan.completesThrough);
             used.charge(plan.inputs);
             used.commands += plan.inputs.size();
             for (const auto &input : plan.inputs) {
@@ -103,8 +106,13 @@ namespace ngc {
                 used.geometry(*(*window)->moving->geometry);
             }
             if (const auto &stop = plan.window->alternative) {
+                used.charge(stop->activations);
+                used.charge(stop->completesThrough);
                 used.geometry(stop->geometry);
                 used.geometry(stop->remainder);
+            }
+            if (window == &m_active) {
+                entryCommands = used.commands;
             }
         }
         const auto excess = [](const char *resource, std::size_t required, std::size_t allowed) {
@@ -116,6 +124,13 @@ namespace ngc {
         }
         if (used.pieces > m_limits.timingPieces) {
             return excess("timing piece", used.pieces, m_limits.timingPieces);
+        }
+        const auto candidateCommands = used.commands - entryCommands;
+        if (entryCommands > m_limits.entryCommands) {
+            return excess("entry command", entryCommands, m_limits.entryCommands);
+        }
+        if (candidateCommands > m_limits.entryCommands) {
+            return excess("candidate command", candidateCommands, m_limits.entryCommands);
         }
         if (used.commands > m_limits.commands) {
             return excess("command", used.commands, m_limits.commands);

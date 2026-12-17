@@ -1091,8 +1091,202 @@ namespace {
         throw std::runtime_error("capacity retries exceeded bound");
     }
 
+    void denseHistory() {
+        TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        TrajectoryPlanner planner(limits);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+        Coordinator owner(planner, {});
+        TrajectoryPlanner previous(limits);
+        previous.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+        Coordinator old(previous, {.messages = 64});
+
+        std::vector<PreparedCommandRecord> commands;
+        position_t from{};
+        for (unsigned i = 1; i <= 2100; ++i) {
+            const double t = i / 10000.0;
+            const auto rounded = [](double value) { return std::round(value * 1e12) / 1e12; };
+            const position_t to{rounded(std::sin(t)), rounded(1 - std::cos(t)), 0, 0, 0, 0};
+            auto &record = commands.emplace_back();
+            record.id = i;
+            record.command = MoveLine{from, to, 180};
+            record.metadata = {ExecutablePathMode::Continuous, 0.00001};
+            from = to;
+        }
+        auto geometry = prepareContinuousGeometry(commands, 0.00001, {});
+        check(geometry && geometry->pieces.size() == 4199, "gentle curve preparation");
+
+        // Cut after the first retained line and each following group of
+        // 32 junction blends and retained lines. Repeat the shared anchor.
+        GeometrySequence sequence = 0;
+        for (unsigned first = 0; first < commands.size() - 1; first += 32) {
+            const auto last = std::min<std::size_t>(commands.size() - 1, first + 32);
+            PreparedGeometrySlice slice{.epoch = 1, .sequence = ++sequence, .chain = 1,
+                .commands = {commands.begin() + first, commands.begin() + last + 1},
+                .pieces = {geometry->pieces.begin() + (first ? 2 * first + 1 : 0), geometry->pieces.begin() + 2 * last + 1}};
+            if (first) {
+                slice.commands.front().presentationActivation = false;
+            }
+            if (sequence <= 65) {
+                if (sequence == 65) {
+                    check(old.solve() == Outcome::Pending && old.finish().value() == Outcome::Waiting,
+                        "old history cannot advance before the next slice");
+                }
+                auto copy = slice;
+                const auto result = old.append(std::move(copy));
+                if (sequence == 65) {
+                    check(!result && result.error().contains("message capacity exceeded: required=65 allowed=64")
+                        && !copy.pieces.empty(), "old message limit preserves inspected geometry");
+                } else {
+                    check(result && *result, "old message budget inclusive");
+                }
+            }
+            check(owner.append(std::move(slice)).value(), "retain dense slice");
+            const auto outcome = owner.solve();
+            check(outcome == Outcome::Waiting || (outcome == Outcome::Pending && owner.finish().value() == Outcome::Waiting),
+                "gentle open chain must wait for a verified cut");
+        }
+        check(owner.end({1, sequence + 1, 1}).has_value() && owner.solve() == Outcome::Pending
+            && owner.finish().value() == Outcome::Candidate, "gentle terminal solve");
+        const auto plan = owner.candidate();
+        const auto &stats = planner.diagnostics().windows;
+        check(plan && !plan->window->alternative && plan->activations.size() == commands.size()
+            && (plan->window->normalExit.position - from).length() < 1e-8 && stats.peakMessages == 66
+            && stats.peakTimingPieces == 8397 && stats.peakCommands == 4265 && !stats.capacityRetries,
+            "terminal result covers the full dense chain once");
+    }
+
+    void historyOwnership() {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator owner(planner, {});
+        const auto a = initial(owner);
+        const auto &stats = planner.diagnostics().windows;
+        const auto initialRecords = stats.peakCommands;
+        check(initialRecords > 8 && owner.bindUpload(activated(a).handle) && owner.observe(activated(a)), "activate retained history");
+        for (unsigned i = 5; i <= 8; ++i) {
+            check(owner.append(lineSlice(i)).value(), "retain later records");
+        }
+        check(stats.peakCommands == initialRecords, "promotion releases four original slices");
+        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "overlapping candidate");
+        check(stats.peakCommands == 28 && !stats.capacityRejections, "post-solve command pressure before pool reservation");
+        auto later = lineSlice(9);
+        check(!owner.append(std::move(later)).value() && !later.commands.empty(), "candidate backpressure preserves inspection");
+        std::weak_ptr<const PlannedExecution> abandoned = owner.candidate();
+        check(owner.observe(fork(a)) && abandoned.expired() && owner.append(std::move(later)).value(),
+            "alternative drops private candidate and admits inspected slice");
+
+        TrajectoryPlanner limited{{}, 2};
+        Coordinator bounded(limited, {.entryCommands = 4});
+        for (unsigned i = 1; i <= 4; ++i) {
+            check(bounded.append(lineSlice(i)).value(), "exact entry command budget");
+        }
+        check(bounded.solve() == Outcome::Pending, "candidate budget checked after solve");
+        const auto failed = bounded.finish();
+        check(!failed && failed.error().target.scope == WindowFailureScope::Initial
+            && failed.error().message.contains("candidate command capacity") && !bounded.candidate(),
+            "candidate must fit as future active history");
+    }
+
+    void overlappingCommandHistory(bool originalBudget) {
+        TrajectoryPlanner planner{{}, 2};
+        Coordinator::Limits limits;
+        if (originalBudget) {
+            limits.commands = 16384;
+        }
+        Coordinator owner(planner, limits);
+        const auto a = initial(owner);
+        check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)), "activate before dense read-ahead");
+
+        // Synthetic collinear sources with one station per source. Both
+        // cuts and their stops precede all four later pieces. Each later
+        // record therefore occurs in the slice, next B and next S.
+        PreparedCommandId id = 4;
+        constexpr unsigned count = 1368;
+        for (unsigned i = 5; i <= 8; ++i) {
+            auto slice = lineSlice(i);
+            auto &piece = slice.pieces.front();
+            piece.primaryCommand = id + 1;
+            piece.sourceCommands.clear();
+            piece.activationStations.clear();
+            slice.commands.clear();
+            const auto position = [i](unsigned j) {
+                return position_t{8.0 * (i - 1) + 8.0 * j / count, 0, 0, 0, 0, 0};
+            };
+            for (unsigned j = 0; j < count; ++j) {
+                auto &command = slice.commands.emplace_back();
+                command.id = ++id;
+                command.command = MoveLine{position(j), position(j + 1), 60};
+                command.metadata = {ExecutablePathMode::Continuous, 0.01};
+                piece.sourceCommands.push_back(id);
+                piece.activationStations.push_back({id, 8.0 * j / count});
+            }
+            piece.completesThrough = id;
+            check(owner.append(std::move(slice)).value(), "dense later records fit entry budget");
+        }
+
+        const auto &stats = planner.diagnostics().windows;
+        check(stats.peakCommands == 5481 && owner.solve() == Outcome::Pending, "nine active records plus four later groups");
+        const auto result = owner.finish();
+        if (originalBudget) {
+            check(!result && result.error().target.scope == WindowFailureScope::Moving
+                && result.error().message.contains("command capacity exceeded: required=16432 allowed=16384")
+                && !owner.candidate() && stats.peakCommands == 5481, "reproduce old post-solve history failure");
+        } else {
+            check(result && *result == Outcome::Candidate && owner.candidate() && stats.peakCommands == 16432,
+                "candidate and entry each fit their own history budget");
+        }
+        check(!stats.capacityRejections && !stats.capacityRetries, "history pressure is independent of executable sizing");
+    }
+
+    void exhaustedHistory() {
+        TrajectoryLimits limits;
+        limits.lookaheadDuration = std::numeric_limits<double>::infinity();
+        DriverFixture f(limits);
+        check(f.driver.begin(), "begin open whole-chain history");
+        for (unsigned i = 1; i <= 129; ++i) {
+            f.send(lineSlice(i));
+            if (i == 129) {
+                f.send(PreparedContinuousEnd{.chain = 1});
+            }
+            f.service(true, true);
+            f.sim.advanceTick();
+        }
+        for (unsigned i = 0; i < 100 && !f.driver.error(); ++i) {
+            f.service(true, true);
+            f.sim.advanceTick();
+        }
+
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(f.driver.error() && f.driver.error()->contains("message capacity exceeded: required=129 allowed=128")
+            && f.driver.failedPosition() && stats.peakMessages == 128 && stats.latchedFailures == 1 && stats.failedRests == 1
+            && !stats.solves && !stats.commits && !stats.markers && !stats.liveTickets && f.forward.size() == 1,
+            "fail at rest without bypassing oversized history to reach the end");
+    }
+
+    void historyBytes() {
+        const auto measure = [](bool share, bool text) {
+            TrajectoryPlanner planner;
+            Coordinator owner(planner, {});
+            auto slice = lineSlice(1);
+            auto &piece = slice.pieces.front();
+            auto curve = share ? piece.curve : std::make_shared<const PreparedCurve>(*piece.curve);
+            piece.replacedSourceIntervals.push_back({1, curve, 0, piece.length()});
+            if (text) {
+                slice.commands.front().presentation.activeBlocks.push_back({1, std::string(4096, 'x'), "test", 1});
+            }
+            check(owner.append(std::move(slice)).value(), "charge prepared storage");
+
+            return planner.diagnostics().windows.peakBytes;
+        };
+        const auto shared = measure(true, false);
+        check(measure(false, false) == shared + sizeof(PreparedCurve), "only identical curve storage is shared");
+        check(measure(true, true) >= shared + 4097 + sizeof(BlockExecution), "deep presentation charge");
+    }
+
     void historyLimits() {
         for (const auto limits : {Coordinator::Limits{.timingPieces = 0}, Coordinator::Limits{.commands = 0},
+                Coordinator::Limits{.entryCommands = 0},
                 Coordinator::Limits{.bytes = 1}, Coordinator::Limits{.messages = 0}}) {
             TrajectoryPlanner planner;
             Coordinator owner(planner, limits);
@@ -3846,6 +4040,12 @@ int main() {
         driverStarvation(true);
         physicalIdentifiers();
         historyLimits();
+        historyOwnership();
+        overlappingCommandHistory(true);
+        overlappingCommandHistory(false);
+        exhaustedHistory();
+        historyBytes();
+        denseHistory();
         boundedSearch(false, false);
         boundedSearch(false, true);
         boundedSearch(true, false);

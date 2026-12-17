@@ -18,9 +18,13 @@ namespace ngc {
         };
         struct Limits {
             std::size_t timingPieces = 16384;
-            std::size_t commands = 16384;
+            // The active plan plus later slices and its one speculative
+            // result must each fit independently before promotion.
+            std::size_t entryCommands = 16384;
+            std::size_t commands = 2 * 16384;
             std::size_t bytes = 64 * 1024 * 1024;
-            std::size_t messages = 64;
+            // Cover a full timing budget at the producer's dense slice target.
+            std::size_t messages = 16384 / 128;
             double referencePeriod = 0.001;
             unsigned chunks = Pool::CHUNKS;
             unsigned markers = Pool::MARKERS;

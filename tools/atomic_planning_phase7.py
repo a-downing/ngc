@@ -58,9 +58,14 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--fixtures", nargs="+", choices=FIXTURES, default=FIXTURES)
     parser.add_argument("--rates", nargs="+", type=int, choices=(50, 1), default=(50, 1))
-    parser.add_argument("--trace", action="store_true", help="use separate investigative build")
+    build = parser.add_mutually_exclusive_group()
+    build.add_argument("--history", action="store_true", help="use prepared history probes")
+    parser.add_argument("--modes", nargs="+", choices=("legacy", "shared"), default=("legacy", "shared"))
+    build.add_argument("--trace", action="store_true", help="use separate investigative build")
     args = parser.parse_args()
     binary_root = ROOT.with_name("phase7-trace") if args.trace else ROOT
+    if args.history:
+        binary_root = ROOT.with_name("phase7-history")
     executable = binary_root / "bin/ngc_simulation_diagnostic"
     args.directory.mkdir(parents=True)
     with (args.directory / "sha256").open("x") as manifest:
@@ -71,7 +76,7 @@ def main():
         writer = None
         for rate in args.rates:
             for fixture in args.fixtures:
-                for mode in ("legacy", "shared"):
+                for mode in args.modes:
                     row = run(args.directory, fixture, rate, mode, executable)
                     if not writer:
                         writer = csv.DictWriter(stream, fieldnames=row.keys(), lineterminator="\n")

@@ -1,0 +1,126 @@
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -1,10 +1,14 @@
+ #include "machine/WindowPlanningCoordinator.h"
+
+ #include <stdexcept>
++#include "../tools/PlanningHistoryProbe.h"
+
+ namespace ngc {
+     namespace {
+         struct Retention {
++            std::size_t presentationBytes = 0;
++            std::size_t curveReferences = 0;
++            std::unordered_set<PreparedCommandId> ids;
+             std::size_t bytes = 0;
+             std::size_t commands = 0;
+             std::size_t pieces = 0;
+@@ -16,6 +20,7 @@
+             }
+
+             void curve(const std::shared_ptr<const PreparedCurve> &value) {
++                curveReferences += value != nullptr;
+                 if (!value || !curves.insert(value.get()).second) {
+                     return;
+                 }
+@@ -33,6 +38,7 @@
+             }
+
+             void presentation(const TrajectoryCommandPresentation &p) {
++                const auto before = bytes;
+                 charge(p.activeBlocks);
+                 charge(p.modalGCodes);
+                 for (const auto &block : p.activeBlocks) {
+@@ -44,6 +50,7 @@
+                 if (p.workCoordinateSystem) {
+                     bytes += p.workCoordinateSystem->name.capacity() + 1;
+                 }
++                presentationBytes += bytes - before;
+             }
+
+             void geometry(const auto &g) {
+@@ -52,6 +59,7 @@
+                 charge(g.pieces);
+                 commands += g.commands.size();
+                 for (const auto &record : g.commands) {
++                    ids.insert(record.id);
+                     presentation(record.presentation);
+                 }
+                 for (const auto &piece : g.pieces) {
+@@ -100,6 +108,7 @@
+             used.charge(plan.inputs);
+             used.commands += plan.inputs.size();
+             for (const auto &input : plan.inputs) {
++                used.ids.insert(input.commandId);
+                 used.presentation(input.presentation);
+             }
+             if ((*window)->moving) {
+@@ -114,6 +123,25 @@
+             if (window == &m_active) {
+                 entryCommands = used.commands;
+             }
++        }
++        if (m_next || used.commands > m_limits.commands || m_later.size() >= 64) {
++            const auto report = [](const auto &owner) {
++                if (!owner) {
++                    return std::array<std::size_t, 4>{};
++                }
++                const auto &stop = owner->plan->window->alternative;
++
++                return std::array<std::size_t, 4>{owner->plan->inputs.size(),
++                    owner->moving ? owner->moving->geometry->commands.size() : 0,
++                    stop ? stop->geometry.commands.size() : 0, stop ? stop->remainder.commands.size() : 0};
++            };
++            const auto a = report(m_active);
++            const auto n = report(m_next);
++            std::println(stderr, "HISTORY window={} recovery={} messages={} pieces={} commands={} ids={} bytes={} presentation={} curves={} refs={} later={} normal={} moving={} stop={} remainder={} nextNormal={} nextMoving={} nextStop={} nextRemainder={}",
++                m_next ? m_next->plan->window->id : 0, m_alternative, m_later.size() + (extra != nullptr),
++                used.pieces, used.commands, used.ids.size(), used.bytes, used.presentationBytes, used.curves.size(),
++                used.curveReferences, entryCommands - a[0] - a[1] - a[2] - a[3],
++                a[0], a[1], a[2], a[3], n[0], n[1], n[2], n[3]);
+         }
+         const auto excess = [](const char *resource, std::size_t required, std::size_t allowed) {
+             return std::format("prepared history {} capacity exceeded: required={} allowed={}", resource, required, allowed);
+@@ -230,7 +258,9 @@
+         }
+         m_dirty = false;
+         m_solveTarget = entryTarget();
++        history::Scope work;
+         load();
++        work.loaded = history::live;
+         if (m_streamFailure) {
+             clearWorkingGeometry();
+             m_solving = true;
+--- a/src/PresentationTracker.cpp
++++ b/src/PresentationTracker.cpp
+@@ -2,6 +2,7 @@
+ #include "machine/WindowExecutionAccounting.h"
+
+ #include <algorithm>
++#include <cstdio>
+ #include <concepts>
+ #include <ranges>
+ #include <type_traits>
+@@ -120,6 +121,11 @@
+             completeBlock(lifecycle.block);
+         } else {
+             m_orderedClosures.emplace_back(through, lifecycle.block);
++            static thread_local std::size_t peakClosures = 0;
++            if (m_orderedClosures.size() > peakClosures) {
++                peakClosures = m_orderedClosures.size();
++                std::fprintf(stderr, "CLOSURES %zu\n", peakClosures);
++            }
+         }
+     }
+
+--- a/tools/ngc_simulation_diagnostic.cpp
++++ b/tools/ngc_simulation_diagnostic.cpp
+@@ -93,6 +93,8 @@
+     std::println("METRIC singleSeconds={} singlePlanned={} shared={}",
+         p.totalPlanningSeconds - p.totalContinuousHorizonSeconds - p.rollingSearchSeconds,
+         p.plannedDuration - (w.epoch ? 0 : planning.normal.seconds), w.epoch != 0);
++    std::println("METRIC forward={} sources={} slices={}", finalSnapshot.geometryStream.forwardQueueHighWater,
++        finalSnapshot.geometryStream.retainedSourceHighWater, finalSnapshot.geometryStream.slicesPublished);
+     planning.normal.report("normal");
+     planning.alternative.report("alternative");
+     planning.published.report("published");
