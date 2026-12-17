@@ -1,10 +1,14 @@
 """Prepare isolated Phase 1 inputs. Run from the repository root."""
 from pathlib import Path
+import argparse
+import hashlib
 import math
 import re
 import shutil
 
-out = Path("build/atomic/runs")
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("directory", type=Path, nargs="?", default=Path("build/atomic/runs"))
+out = parser.parse_args().directory
 out.mkdir(parents=True, exist_ok=False)
 for name in ("machine.toml", "tool_table.txt"):
     shutil.copyfile(name, out / name)
@@ -12,6 +16,8 @@ shutil.copytree("autoload", out / "autoload")
 
 for name, before in (("adaptive", "N8265"), ("adaptive_pockets", "N25880")):
     program = Path(name + ".ngc").read_text()
+    if program.count(before + " ") != 1 or program.count("N15 G20\n") != 1:
+        raise ValueError(f"Unexpected fixture layout in {name}")
     if name == "adaptive":
         program = program.replace("N15 G20\n", "N15 G20\nG10 L2 P1 Z-5\n")
     (out / (name + ".nc")).write_text(program.replace(before + " ", "G49\n" + before + " "))
@@ -32,7 +38,14 @@ def translate(match):
 
 
 with Path("Rosette-1200k.nc").open() as source, (out / "full.nc").open("w") as full:
-    header = [next(source) for _ in range(7)]
+    digest = hashlib.sha256(Path(source.name).read_bytes()).hexdigest()
+    header = [next(source) for _ in range(6)]
+    if digest == "d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464":
+        header.insert(2, "G64 P0.127\n")
+    elif digest == "21e55b3ee439459f80e2834cb13ffbe434a8718ba054d8ca53f5bf4d30995f38":
+        header.append(next(source))
+    else:
+        raise ValueError("Unexpected Rosette SHA-256: " + digest)
     assert header[2].strip() == "G64 P0.127" and header[-1].strip() == "F3600"
     prefix = []
     for line in header:

@@ -1,0 +1,259 @@
+# Phase 7.1 · Legacy and Shared Simulation performance
+
+[Accepted design](atomic_planning_windows.md) · [Protocol](atomic_planning_protocol.md) · [Primary data](atomic_planning_phase7.csv) · [Input manifest](atomic_planning_phase7.sha256)
+
+## Disposition
+
+**Phase 7.1 characterization is complete. Successful playback of every fixture is still blocked.** All 32 primary cases ran through completion, requested Stop or an explicit program error. Legacy completed eight of eight at 50x. Shared completed seven. At both rates Shared rejected the gentle curve before motion on the 65th retained slice. A separate observer-frequency check exposed a command-history failure on Shared 1.2M even though that primary pair completed. Keep Shared opt-in.
+
+For 1.2M at 50x, Shared ran 548 automatic recoveries, took 481.47 s wall versus 411.90 s Legacy and reached the same endpoint with the same marker count. For 100k, Shared reached the same endpoint faster in wall time despite 12 automatic recoveries. At 1x the dense line completed uninterrupted on both paths. None of the six long 1x observations supports a whole-program conclusion.
+
+## Scope and method
+
+Linux x86-64, Ryzen 7 7700X, kernel 6.18.40-rt6-arch2-3-rt-lts, Clang 22.1.8, CMake 4.4.1, Ninja 1.13.2, Release. The process had ordinary scheduling on CPUs 0–5 and 8–13. The base was NGC e480f64, PathTempo 55547dd and Ruckig 1be60cc. Only a disposable source copy contains the measurement hooks. All primary rows use one binary. The [driver](../tools/atomic_planning_phase7.cpp) constructs MachineSessionManager with explicit SimulationWindowMode and clears the external executor option in memory. It powers Simulation, calls start, polls snapshots at approximately 1 ms, resumes ordinary program pauses, then calls Stop and joins as in the existing diagnostic. It never injects starvation, requests Feed Hold or issues Resume for supply hold.
+
+The [fixture generator](../tools/atomic_planning_inputs.py) implements the [Phase 1 recipes](atomic_planning_phase1.md) and [whole-program adjustments](program_benchmark.md#rolling-spatial-window-benchmarks). Each child gets a new working directory with just its program, machine.toml, tool_table.txt and autoload. There are no inherited parameter stores or session tool tables. The original Rosette SHA-256 was `d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464`. This version lacks G64. Insert G64 P0.127 after the metric units line in the copy only. Translate explicit Y by +75 mm and Z by −10 mm. Keep the F300 plunge and F3600 relief except for the second 30k relief feed. The 30k and 100k cuts count relief moves and append G0 Z-5 and M30. Adaptive adds G10 L2 P1 Z-5 after N15 and G49 before N8265. Pockets adds G49 before N25880. Both synthetic inputs use 2,100 G1 moves in inches, F180 and G64 P0.00001. For t = i / 10000, i = 1 through 2100, the line uses X = t, the curve uses X = sin(t), Y = 1 − cos(t) rounded to 12 places.
+
+Use rolling Spatial, velocity-targeted smoothing, 100% programmed feed, the default 350 timing-piece target, five-second lookahead, 1 ms servo and 10 ms scheduler. Run serially in the listed order, Legacy then Shared, in fresh processes. First use 50x to program end (86,400 program-second guard). Then use 1x to 20 program seconds for the six long programs and to program end for the two short ones. A program error ends observation immediately. Stopped means truncated, including any read-ahead. The cutoff is sampled and the controlled stop takes additional time. The operator Stop is distinct from automatic supply recovery. Each cell is a single observation. Scheduling, allocator state, cache order, snapshot polling and instrumentation affect timings. Do not infer small performance differences or latency bounds.
+
+[Phase 1.5](rolling_proof_search.md) changed probe order, reuse of failed prefixes, trial-speed proof sizing and geometry copying. [Phase 2](atomic_planning_phase2.md) retained the winning alternative even on the Legacy path. Both changes are present on both sides. Historical Windows timings serve as context only. The old comparison samples the latest published plan summary, which can skip plans. Shared private planning bypasses that summary. This experiment observes every prepared solve and separately records publication, ordered decisions and actual execution.
+
+## Reproduction
+
+From the repository root with the [Linux dependencies](linux_build.md) and existing submodules, use a fresh build/phase7 directory. Python 3.11 or newer is required. Leave operator data in place. Only build the diagnostic target in the instrumented tree. The counters assume a single Simulation program per process. Never run a Machine target from that tree.
+
+```sh
+python3 tools/atomic_planning_inputs.py build/phase7/inputs
+python3 tools/atomic_planning_source.py --phase7
+cmake -S build/phase7/source -B build/phase7/bin -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/phase7/bin --target ngc_simulation_diagnostic -j8
+python3 tools/atomic_planning_phase7.py build/phase7/results
+python3 tools/atomic_planning_phase7_report.py build/phase7/results > build/phase7/summary.csv
+```
+
+The [runner](../tools/atomic_planning_phase7.py) writes one log per case, results.csv and sha256. Compare input digests across runs. Build paths and toolchains may change the executable digest. Choose a new output directory on each repetition. Use `--fixtures linear gentle` or `--rates 1` to select a subset. Each process has a one-hour wall timeout. The [report](../tools/atomic_planning_phase7_report.py) checks pairing, mode, search counters, route accounting and completed duration and execution span totals. It preserves errors and flags endpoint or marker differences. Equal totals alone cannot prove source order or path accuracy.
+
+## Reading the data
+
+All times in the CSV are seconds. XYZ are commanded inches. ABC are zero for these inputs. Empty means unavailable. Zero first-time or minimum-buffer counters indicate no eligible sample.
+
+* **Startup and playback.** Time zero immediately precedes start, after file loading, configuration and power-on. firstPublication marks the first accepted individual item or committed window. firstVerified marks the first verified continuous result, which can follow rapid motion. firstMotion is the first nonzero polynomial velocity. observed ends at the polling exit, wall includes Stop, join and final snapshot. effective = motion / wall. Linux wait4 reports whole-process peak RSS in KiB and CPU times.
+* **Work.** The [instrumentation](../tools/atomic_planning_phase7.patch) wraps the same prepared planWindowImpl call in both modes. verified and unsuccessful count calls with and without an owning result. maximumSolve includes both. planner adds successfulSeconds, unsuccessfulSeconds and the existing single-command timer. The latter subtracts already recorded continuous successes and empty rolling searches from totalPlanningSeconds. Shared's own solveSeconds is a cross-check, never added again. Geometry preparation, collecting slices, reconstructing coordinator state before the call, pool checks, upload, presentation and playback are outside this timer. Phase 5's public plannedDuration alone omits private window motion.
+* **Compilations.** Prefix and suffix columns include discarded and failed attempts. failedSeconds covers failed compilations on either side, even inside a successful solve. Terminal solves also contribute to allSeconds. Tails are independent stop-tail compilation time inside each group. Cache hits avoid compilation. These timers overlap planner time. The frontier can advance without using a successful probe.
+* **Plans and publication.** normal and alternative count the two ranges of all verified continuous results before resource checks. peakChunks and peakMarkers combine the two ranges per result. fingerprint folds the Phase 2 normal fingerprints in solve order, including abandoned speculation, using unsigned 64-bit (hash XOR fingerprint) × 1099511628211 from zero. It excludes tail bytes and physical IDs. singlePlanned covers single-command packets. published counts actually accepted individual polynomial packets plus committed Shared normal packets. committedAlternative is separate. Adding both published ranges as motion would count exclusive routes. Legacy has no atomic window commit.
+* **Execution.** window_ fields are the [ordered Shared diagnostics](atomic_planning_phase5.md#reading-the-diagnostics), excluding individual-item execution. Only fully completed selected chunks earn window_normalSeconds or window_alternativeSeconds. Across both paths, chunks counts finished normal-motion arrays, spans counts completed execution spans including tailSpans, and markers counts actual crossings. polynomial includes fractional progress, even on a truncated packet, including selected on-path alternatives. trigger, tail and braking measure executor-owned probe, independent tail and controlled Stop time directly. motion sums these with polynomial. The diagnostic program clock (executed) samples the final tick observation, can lose residual time at transitions and excludes independent controlled Stop braking. Use that clock only for the observation cutoff. No sum of planned work or read-ahead substitutes for motion.
+* **Supply.** forks counts moving decisions. forkMin, forkMax and forkSum measure wall time from activation to that decision. restartSum, restartMean and restartMax run from supply rest at S to actual restart activation, excluding the stopping approach and exhausted closures. obsoleteSeconds charges the latest private solve discarded at alternative selection. waitBatch times accelerated batch acquisition and waitRefill times mid-batch refill coordination. Both include synchronization overhead and overlap other threads. Neither counts physical delays or proves starvation.
+* **Resources.** minimumLegacy samples active plus queued normal seconds at snapshot refresh on a continuation-required packet. minimumShared uses a matched NRT normal observation of a moving window plus an admitted successor. They have different sample points and eligibility. peakLegacy and peakRoute sample separate event rings after pushes. Concurrent draining can lower either. maxSpans, maxMarkers and maxEvents count completions, crossings and ordinary plus route event emissions per tick. They exclude pool dispositions and do not bound touched work. worstTick includes Simulation diagnostics. window_peakBytes follows the [coordinator charge](atomic_planning_phase5.md#retention-and-identifiers), excluding solver workspace, allocator overhead, executable packets and presentation history.
+
+## Primary comparisons
+
+Each pair is **Legacy / Shared**. Published seconds are normal polynomial payload accepted so far, including individual packets. They exclude committed alternatives. Motion includes all actually consumed routes, probes, padding and braking. Empty means prepared calls returning without a verified result. The execution tables exclude completed independent tail execution spans (¹). The event column (²) shows different channels, Legacy event ring / Shared route ring. An error at zero position means no motion. Pockets denotes Adaptive Pockets.
+
+### 50x playback
+
+| Input | Status | Published s | Motion s | Wall s | Effective × | First publication ms | First motion ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30k F3600 | Completed / Completed | 215.884 / 215.884 | 215.884240 / 215.884240 | 6.411 / 4.666 | 33.68 / 46.27 | 140.3 / 137.3 | 148.1 / 145.1 |
+| 30k F1828.8 | Completed / Completed | 215.377 / 215.377 | 215.376625 / 215.376625 | 6.346 / 4.667 | 33.94 / 46.15 | 137.9 / 139.0 | 145.7 / 146.8 |
+| Adaptive | Completed / Completed | 207.744 / 207.744 | 211.595270 / 211.595271 | 4.740 / 4.500 | 44.64 / 47.03 | 12.8 / 12.9 | 29.5 / 29.5 |
+| Pockets | Completed / Completed | 174.093 / 174.093 | 177.944376 / 177.944377 | 4.589 / 3.810 | 38.77 / 46.71 | 22.6 / 22.7 | 39.3 / 39.4 |
+| Dense | Completed / Completed | 1.044 / 0.723 | 1.044272 / 1.591733 | 0.395 / 0.345 | 2.64 / 4.61 | 32.5 / 41.6 | 96.4 / 41.6 |
+| Gentle | Completed / Error | 1.803 / 0.000 | 1.802714 / — | 0.857 / 0.877 | 2.10 / — | 823.0 / — | 824.0 / — |
+| 100k | Completed / Completed | 585.834 / 585.320 | 585.834056 / 587.422775 | 19.437 / 12.979 | 30.14 / 45.26 | 458.6 / 459.5 | 465.3 / 467.3 |
+| 1.2M | Completed / Completed | 4735.696 / 4700.570 | 4735.695878 / 4808.702086 | 411.904 / 481.472 | 11.50 / 9.99 | 5546.4 / 5560.5 | 5555.7 / 5566.5 |
+
+### 50x planning
+
+| Input | Verified · empty | Planner s | Max solve ms | Empty ms | Prefix calls · failed | Prefix ms | Suffix calls · failed | Suffix ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30k F3600 | 23·0 / 23·0 | 0.325 / 0.291 | 21.6 / 16.9 | 0.00 / 0.00 | 23·1 / 23·1 | 189.2 / 182.1 | 23·0 / 23·0 | 3.0 / 2.9 |
+| 30k F1828.8 | 23·0 / 23·0 | 0.306 / 0.291 | 17.6 / 17.8 | 0.00 / 0.00 | 22·0 / 22·0 | 182.9 / 181.6 | 22·0 / 22·0 | 2.7 / 2.7 |
+| Adaptive | 14·12 / 14·12 | 0.353 / 0.347 | 39.9 / 37.2 | 0.16 / 0.13 | 18·5 / 18·5 | 285.9 / 283.6 | 32·14 / 32·14 | 12.4 / 10.9 |
+| Pockets | 22·5 / 22·5 | 0.353 / 0.344 | 28.1 / 28.0 | 0.05 / 0.05 | 30·9 / 30·9 | 186.5 / 182.9 | 54·24 / 54·24 | 69.4 / 68.4 |
+| Dense | 24·0 / 12·0 | 0.287 / 0.163 | 16.8 / 17.2 | 0.00 / 0.00 | 23·0 / 11·0 | 83.0 / 56.0 | 23·0 / 19·8 | 149.4 / 73.7 |
+| Gentle | 1·61 / 0·59 | 0.788 / 0.526 | 248.5 / 17.5 | 539.05 / 525.51 | 12·12 / 12·12 | 8.5 / 8.2 | 736·736 / 708·708 | 475.7 / 455.3 |
+| 100k | 75·0 / 75·0 | 1.132 / 1.022 | 20.5 / 18.4 | 0.00 / 0.00 | 75·1 / 75·1 | 661.3 / 646.2 | 89·14 / 87·12 | 19.2 / 18.0 |
+| 1.2M | 611·0 / 605·0 | 13.433 / 10.605 | 34.3 / 25.5 | 0.00 / 0.00 | 611·1 / 605·1 | 6521.7 / 6002.9 | 637·26 / 619·14 | 151.2 / 130.3 |
+
+### 50x execution
+
+| Input | Finished chunks | Execution spans¹ | Markers | XYZ at rest (in) |
+| --- | ---: | ---: | ---: | ---: |
+| 30k F3600 | 135 / 135 | 14030 / 14030 | 30004 / 30004 | 0.349846 3.083551 -0.196850 / 0.349846 3.083551 -0.196850 |
+| 30k F1828.8 | 135 / 135 | 14226 / 14226 | 30004 / 30004 | 0.349846 3.083551 -0.196850 / 0.349846 3.083551 -0.196850 |
+| Adaptive | 79 / 79 | 14696 / 14696 | 1653 / 1653 | 1.252200 9.161400 0.000000 / 1.252200 9.161400 0.000000 |
+| Pockets | 77 / 77 | 13949 / 13949 | 5176 / 5176 | 0.599000 4.215200 0.000000 / 0.599000 4.215200 0.000000 |
+| Dense | 48 / 44 | 8424 / 8455 | 2100 / 2100 | 0.210000 0.000000 0.000000 / 0.210000 0.000000 0.000000 |
+| Gentle | 33 / 0 | 8401 / 0 | 2100 / 0 | 0.208460 0.021969 0.000000 / 0.000000 0.000000 0.000000 |
+| 100k | 440 / 452 | 41640 / 41711 | 100004 / 100004 | -0.356543 3.534028 -0.196850 / -0.356543 3.534028 -0.196850 |
+| 1.2M | 5037 / 5518 | 352764 / 354053 | 1200004 / 1200004 | 2.362205 2.952756 -0.196850 / 2.362205 2.952756 -0.196850 |
+
+### 50x process and scheduler observations
+
+| Input | Peak MiB | Geometry s | Batch wait s | Refill wait s | Worst tick ms | Peak events² |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30k F3600 | 187.8 / 179.4 | 0.989 / 0.996 | 0.134 / 0.218 | 2.159 / 0.148 | 13.448 / 13.206 | 148 / 154 |
+| 30k F1828.8 | 187.7 / 176.5 | 0.991 / 0.997 | 0.121 / 0.230 | 2.132 / 0.158 | 12.774 / 12.444 | 245 / 147 |
+| Adaptive | 102.5 / 115.5 | 0.368 / 0.370 | 0.069 / 0.326 | 0.604 / 0.068 | 13.498 / 13.762 | 19 / 21 |
+| Pockets | 112.2 / 122.4 | 0.883 / 0.869 | 0.130 / 0.269 | 1.142 / 0.091 | 12.789 / 13.157 | 57 / 50 |
+| Dense | 24.6 / 35.0 | 0.054 / 0.053 | 0.072 / 0.128 | 0.284 / 0.024 | 0.073 / 0.129 | 71 / 71 |
+| Gentle | 104.6 / 73.0 | 0.071 / 0.080 | 0.685 / 0.640 | 0.009 / 0.000 | 0.078 / 0.013 | 70 / 0 |
+| 100k | 621.2 / 533.4 | 3.321 / 3.334 | 0.120 / 0.976 | 8.809 / 0.723 | 50.138 / 50.559 | 258 / 216 |
+| 1.2M | 5750.3 / 4406.4 | 28.470 / 28.307 | 0.298 / 157.090 | 349.957 / 98.835 | 404.345 / 385.742 | 417 / 510 |
+
+### 1x playback
+
+| Input | Status | Published s | Motion s | Wall s | Effective × | First publication ms | First motion ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30k F3600 | Stopped / Stopped | 31.731 / 31.731 | 20.047437 / 20.048940 | 20.183 / 20.390 | 0.99 / 0.98 | 133.4 / 140.3 | 141.2 / 148.0 |
+| 30k F1828.8 | Stopped / Stopped | 31.731 / 31.731 | 20.047437 / 20.048940 | 20.198 / 20.387 | 0.99 / 0.98 | 148.4 / 137.9 | 156.1 / 145.7 |
+| Adaptive | Stopped / Stopped | 38.828 / 42.293 | 20.133359 / 20.142011 | 20.191 / 20.290 | 1.00 / 0.99 | 12.6 / 12.9 | 29.3 / 29.6 |
+| Pockets | Stopped / Stopped | 32.008 / 26.757 | 20.123986 / 20.123537 | 20.190 / 20.300 | 1.00 / 0.99 | 22.6 / 22.6 | 39.3 / 39.3 |
+| Dense | Completed / Completed | 1.044 / 1.044 | 1.044272 / 1.044271 | 1.095 / 1.105 | 0.95 / 0.94 | 32.1 / 42.7 | 34.9 / 45.0 |
+| Gentle | Completed / Error | 1.803 / 0.000 | 1.802714 / — | 2.627 / 0.798 | 0.69 / — | 804.2 / — | 807.2 / — |
+| 100k | Stopped / Stopped | 31.731 / 31.731 | 20.047437 / 20.048940 | 20.518 / 20.712 | 0.98 / 0.97 | 470.4 / 463.4 | 477.0 / 470.1 |
+| 1.2M | Stopped / Stopped | 31.731 / 31.731 | 20.047437 / 20.048940 | 25.554 / 25.750 | 0.78 / 0.78 | 5507.3 / 5502.0 | 5513.4 / 5508.1 |
+
+### 1x planning
+
+| Input | Verified · empty | Planner s | Max solve ms | Empty ms | Prefix calls · failed | Prefix ms | Suffix calls · failed | Suffix ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 30k F3600 | 4·0 / 3·0 | 0.062 / 0.049 | 16.9 / 17.1 | 0.00 / 0.00 | 4·0 / 3·0 | 37.0 / 30.1 | 4·0 / 3·0 | 0.5 / 0.3 |
+| 30k F1828.8 | 4·0 / 3·0 | 0.064 / 0.049 | 18.0 / 16.7 | 0.00 / 0.00 | 4·0 / 3·0 | 39.4 / 30.0 | 4·0 / 3·0 | 0.5 / 0.3 |
+| Adaptive | 2·0 / 2·0 | 0.053 / 0.053 | 29.5 / 29.0 | 0.00 / 0.00 | 3·1 / 3·1 | 44.3 / 44.5 | 5·2 / 5·2 | 0.8 / 0.7 |
+| Pockets | 3·1 / 2·1 | 0.048 / 0.037 | 23.7 / 23.0 | 0.01 / 0.01 | 5·2 / 4·2 | 26.1 / 18.7 | 8·3 / 7·3 | 9.3 / 9.2 |
+| Dense | 24·0 / 24·0 | 0.292 / 0.286 | 16.5 / 16.5 | 0.00 / 0.00 | 23·0 / 23·0 | 84.2 / 81.3 | 23·0 / 23·0 | 150.6 / 150.1 |
+| Gentle | 1·61 / 0·59 | 0.773 / 0.507 | 250.6 / 18.0 | 522.70 / 507.46 | 12·12 / 12·12 | 8.3 / 8.4 | 736·736 / 708·708 | 462.3 / 445.9 |
+| 100k | 4·0 / 3·0 | 0.063 / 0.050 | 17.8 / 17.5 | 0.00 / 0.00 | 4·0 / 3·0 | 37.8 / 30.5 | 4·0 / 3·0 | 0.5 / 0.4 |
+| 1.2M | 4·0 / 3·0 | 0.059 / 0.046 | 15.4 / 16.2 | 0.00 / 0.00 | 4·0 / 3·0 | 36.3 / 29.4 | 4·0 / 3·0 | 0.5 / 0.4 |
+
+### 1x execution
+
+| Input | Finished chunks | Execution spans¹ | Markers | XYZ at rest (in) |
+| --- | ---: | ---: | ---: | ---: |
+| 30k F3600 | 11 / 11 | 1402 / 1403 | 2437 / 2437 | -0.105328 2.936719 -0.647997 / -0.105300 2.936382 -0.647590 |
+| 30k F1828.8 | 11 / 11 | 1402 / 1403 | 2437 / 2437 | -0.105328 2.936719 -0.647997 / -0.105300 2.936382 -0.647590 |
+| Adaptive | 10 / 10 | 143 / 143 | 20 / 20 | 0.948224 10.898846 -1.373413 / 0.938872 10.897341 -1.375077 |
+| Pockets | 10 / 10 | 239 / 239 | 76 / 76 | -0.910428 4.193309 -2.191252 / -0.909968 4.193725 -2.191252 |
+| Dense | 48 / 48 | 8424 / 8424 | 2100 / 2100 | 0.210000 0.000000 0.000000 / 0.210000 0.000000 0.000000 |
+| Gentle | 33 / 0 | 8401 / 0 | 2100 / 0 | 0.208460 0.021969 0.000000 / 0.000000 0.000000 0.000000 |
+| 100k | 11 / 11 | 1402 / 1403 | 2437 / 2437 | -0.105328 2.936719 -0.647997 / -0.105300 2.936382 -0.647590 |
+| 1.2M | 11 / 11 | 1402 / 1403 | 2437 / 2437 | -0.105328 2.936719 -0.647997 / -0.105300 2.936382 -0.647590 |
+
+### Shared window selection and recovery
+
+| Rate | Input | Committed · admitted · activated | Successor · alternative | Supply rests · restarts | Mean · max restart ms | Obsolete count · ms | Executed alternative s |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 50x | 30k F3600 | 23 · 23 · 23 | 22 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 50x | 30k F1828.8 | 23 · 23 · 23 | 22 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 50x | Adaptive | 14 · 14 · 14 | 13 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 50x | Pockets | 22 · 22 · 22 | 21 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 50x | Dense | 11 · 11 · 11 | 0 · 11 | 11 · 10 | 25.93 · 29.88 | 1 · 8.70 | 0.868815 |
+| 50x | Gentle | 0 · 0 · 0 | 0 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 50x | 100k | 75 · 75 · 75 | 62 · 12 | 12 · 12 | 35.00 · 56.14 | 0 · 0.00 | 2.102592 |
+| 50x | 1.2M | 602 · 602 · 602 | 53 · 548 | 548 · 548 | 540.49 · 1022.51 | 3 · 43.47 | 108.131993 |
+| 1x | 30k F3600 | 3 · 3 · 2 | 1 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | 30k F1828.8 | 3 · 3 · 2 | 1 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | Adaptive | 2 · 2 · 1 | 0 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | Pockets | 2 · 2 · 1 | 0 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | Dense | 24 · 24 · 24 | 23 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | Gentle | 0 · 0 · 0 | 0 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | 100k | 3 · 3 · 2 | 1 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+| 1x | 1.2M | 3 · 3 · 2 | 1 · 0 | 0 · 0 | — | 0 · 0.00 | 0.000000 |
+
+## What changed during playback
+
+### Comparable uninterrupted plans
+
+At 50x both 30k feeds, Adaptive and Pockets matched on ordered normal fingerprint, number of verified plans, prefix and suffix calls, failed compilations, polynomial duration, marker count and final position. Both Adaptive programs resumed one program pause and spent 3.851743 s in triggered motion. Their program clock was about 1.105 ms short of the accumulated duration in each mode. [advanceTriggered](../src/ProductionExecutorCore.cpp) sets the current observation's programSeconds to that move's consumption, while advancePlan adds to prior consumption. A tick can contain more than one advance. Comparing the direct sums avoids relying on the last observation. Differences of one microsecond in the paired elapsed motion totals track one extra or missing independent stationary padding execution span. Shared continuous windows finish at their certified rest, while an individual item can use its stop tail even for ordinary rest. The rest of the path still includes individual packets in Shared mode.
+
+On 30k F3600 the 1.745 s reduction in wall time came with 2.159 s of Legacy mid-batch refill coordination versus 0.148 s Shared. Planner time decreased by only 0.034 s. [The scheduler](../src/InProcessSimulationRuntime.cpp) waits at accelerated batch start and at mid-batch chunk crossings. [The session](../src/include/machine/MachineSessionManager.h) can hold the accelerated clock while Legacy has a moving continuation awaiting publication. [The driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h) deliberately excludes Shared from that extra wait because ownership and activation may need another tick. Shared still coordinates ordinary refill. A faster wall result can coexist with more supply stops.
+
+### Dense line and gentle curve
+
+On the dense line Shared 50x had 11 moving decisions. All took the alternative. The first 10 rests restarted and the final one closed an exhausted chain with no empty restart. One verified candidate taking 8.70 ms became obsolete. Only 11 windows committed. The executor ran 0.722918 s of normal motion and 0.868815 s of selected alternatives, adding 0.547461 s over Legacy while crossing all 2,100 markers. Average activation-to-decision wall time was 1.96 ms, minimum 0.31 ms, compared with 13.58 ms per successful solve. The 500-tick batch can cover several such windows. At 1x the same 24 normal fingerprints matched, with all 23 moving decisions taking the successor. The shortest activation-to-decision interval was 39.32 ms and the longest Shared solve 16.49 ms. This is spontaneous accelerated starvation. There is no evidence of a one-tick traversal problem here.
+
+The gentle curve reproduced the [Phase 1.5 search pattern](rolling_proof_search.md). Legacy at 50x made 1,480 candidate attempts, reused 732 prefix failures, failed 12 prefix and 736 suffix compilations and waited for the chain end. Its only verified result was the terminal 33-chunk plan. Shared reached 64 retained slices, 8,193 timing pieces, 2,112 command records and 29,012,392 charged bytes without a verified result. [WindowPlanningCoordinator::append](../src/WindowPlanningCoordinator.cpp) checks the next slice before storing it. With no earlier moving plan, no promotion could release that history. Slice 65 failed the message check at both rates. Each error latched one failure at rest with zero commits, activations, crossings and live tickets. **This is a prepared-history capacity rejection.** The intrinsic executable-window capacity counter stays zero because no candidate reached pool measurement. No smaller-cut retry ran. A 33-chunk plan fitting a slot in isolation says nothing about reaching chain end. The shorter time to error conveys no playback speedup.
+
+### Large Rosette programs
+
+At 100k, Shared used 12 alternatives and all 12 restarted. It ran 2.102592 s on alternatives and 0.513873 s less on normals than Legacy, net +1.588719 s. Both crossed 100,004 markers including individual motions. The 6.458 s decrease in wall time accompanied 8.809 versus 0.723 s of mid-batch coordination. On Shared the shortest wall interval to a moving decision was 119.17 ms, well above the maximum 18.38 ms solve. An available decision interval is not all available to the solver. The session must first observe activation, collect and reconstruct the prepared horizon, solve, return to service, stage, commit and obtain admission.
+
+On 1.2M the direction reversed. Shared took 69.568 s longer (+16.9%) while using 2.828 s less planner time. The 605 verified plans included three discarded moving candidates costing 43.47 ms together. **602 committed, 602 were admitted and 602 activated.** Of 601 moving decisions, 548 selected the alternative (91.2%). All 548 restarted automatically, with 296.188 s cumulative stationary wait. No operator Resume was needed. The 108.132 s of selected alternative motion replaced part of the Legacy normal motion. The net increase was 73.006 s (+1.54%). Both completed all 1,200,001 continuous markers including the plunge and three other markers. The altered boundaries explain why ordered normal fingerprints and normal-only marker counts cannot serve as equality checks here.
+
+Legacy spent 349.957 s in mid-batch coordination. Shared spent 98.835 s there and 157.090 s acquiring batches. Shared also issued 15,361,000 ticks versus 4,747,500, including ticks while stationary. The 296.188 s rest timer overlaps scheduler waits. Adding these timers would double-count wall time. Most of the rest time cannot be the measured 10.605 s of private planning even if every solve took place at rest.
+
+### Interpreting 1x
+
+No spontaneous supply rest occurred in the 1x observations. Six pairs are deliberately truncated. Each Shared Stop revoked an admitted but unentered window. The Rosette observations illustrate the difference between planning and delivery. Legacy prepared four continuous plans plus individual motion for 42.392 s but published only 31.731 s. Shared prepared and committed three windows and published the same 31.731 s including individual motion. Only two windows activated. Both modes crossed 2,437 markers. Wall time to first motion on 1.2M was about 5.51 s in both modes, compared with 0.14–0.16 s on the two 30k programs with the same opening moves. The first verified continuous plans arrived later. Shared waits for stationary handoff after the opening individual motion, while Legacy can prepare further ahead.
+
+The stopped positions are observations after independently timed Stop requests. The Rosette program clocks ended at 20.000000 and 20.001033 s, followed by 47.44 and 47.91 ms of braking. Adaptive had a 7.4 ms difference in the sampled program clock. Different cutoff and braking states preclude an endpoint equality claim for stopped rows. All seven pairs that completed at 50x agreed within 1e-8 on every final axis and had equal marker counts. No Legacy underrun, unexpected pause, unresolved restart, live ticket after join or process timeout occurred.
+
+## Separate diagnostic runs
+
+[Follow-up data](atomic_planning_phase7_trace.csv) includes a second Release build with the [observation patch](../tools/atomic_planning_phase7_trace.patch). This patch records the NRT moving cursor and later slices when the coordinator observes alternative selection. The trace executable SHA-256 was `112196d771911d52651b127b15c735b8f7e73a3c36354490e0988d1f169e38f3`. It also times the two completion-history copies under the session mutex and growth of the Simulation jerk-sample vector. It adds no command or producer delays. The sparse variant changes only the diagnostic observer's sleep from 1 to 250 ms on the two long Rosette cases. That sleep is outside the session and executor. It can defer observation of completion by a poll interval. These are separate sensitivity checks. None of their values enter the primary tables.
+
+```sh
+python3 tools/atomic_planning_source.py --trace
+cmake -S build/phase7-trace/source -B build/phase7-trace/bin -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build build/phase7-trace/bin --target ngc_simulation_diagnostic -j8
+python3 tools/atomic_planning_phase7.py build/phase7-trace/results --trace --fixtures linear gentle 100k --rates 50
+python3 tools/atomic_planning_phase7.py build/phase7-trace/short --trace --fixtures linear gentle --rates 1
+NGC_BENCH_SPARSE=1 python3 tools/atomic_planning_phase7.py build/phase7-trace/sparse --trace --fixtures 100k full --rates 50
+python3 tools/atomic_planning_phase7_report.py build/phase7-trace/results \
+    build/phase7-trace/short build/phase7-trace/sparse > build/phase7-trace/summary.csv
+```
+
+### Where the successor was missing
+
+For an open chain [shouldPlanRollingPrefix](../src/include/machine/TrajectoryPlanner.h) requires at least twice the rolling target. belowTarget counts observed open moving cursors with fewer than 700 timing pieces, withCandidate counts an outstanding candidate and noLaterSlice counts cases with no later slices retained. These are NRT observations at classification. They cannot pinpoint the exact earlier servo tick or distinguish all upstream delays.
+
+The dense and gentle results repeated at both rates. On the dense 50x repeat, 10 of 11 alternatives had fewer than 700 pieces. On Shared 100k at 50x, the repeat took 16 alternatives (12 in the primary run). At 15 of those 16 observations only 613–693 pieces were available and no candidate existed. The other observation had 722 pieces and a result still awaiting classification. None had an upload in progress. No pool capacity retry or rejected submission accounts for these stops.
+
+### Observer cost
+
+[MachineSessionManager](../src/include/machine/MachineSessionManager.h) copies completedBlocks and completedLineFlags on each snapshot while holding the host mutex. The session needs that mutex to service execution and publish presentation changes. Time spent copying is measured on the observer thread and overlaps other work. The timer excludes mutex acquisition, destruction of the snapshot and all other fields.
+
+On the same trace binary, reducing observer frequency on Shared 100k cut time inside the two copies from 4.258 s to 0.095 s. Supply stops went from 16 to zero. The sparse run matched Legacy's normal fingerprint and motion duration. Legacy's copy time fell from 5.662 s to 0.126 s. The scheduling sensitivity and the coordinator evidence implicate the rate of supplying prepared work. Solve time alone is insufficient to predict successor readiness.
+
+On sparse 1.2M, Legacy completed in 180.890 s with 99.071 s mid-batch coordination. Compare 411.904 s and 349.957 s in the primary build. The sparse observer alone still spent 18.679 s in 634 completion-history copies (maximum 72.69 ms). These comparisons show substantial sensitivity to observation and scheduling. The primary build did not separately time copies. There is no basis for assigning a fixed fraction of its waits to a single cause.
+
+**The sparse Shared 1.2M run hit a second resource limit.** After 2,611.978 program seconds it required 16,432 retained command records against 16,384 allowed. This was 62.500 s wall to error, excluded from successful throughput comparisons. The coordinator charges the active and candidate input records, cursor geometry, alternative geometry, remainders and later slices. Of 380 verified plans, 346 committed and activated, 33 became obsolete and one remained uncommitted at failure. The final moving cursor had 725 timing pieces and 14 later slices. This is consistent with the post-solve retention check before reservation, distinct from an oversized executable packet. The largest *accepted* charge was 16,267 records. All 2,690 entered window chunks completed, 622,478 continuous markers crossed and no tickets remained. Of 69 alternative selections, 35 observations were below the open-chain target and 33 had a candidate. The last stop protected a latched failure. Only 68 rests restarted. It would be incorrect to label all 69 ordinary starvation. No capacity was changed to obtain a successful run.
+
+The primary reached a different sequence of boundaries, with a peak of 15,450 command records and no such failure. The secondary failure establishes sensitivity to the selected history on the same input. It does not establish a deterministic failure at a particular source line or prove that a different polling period is a fix.
+
+### Long Simulation ticks
+
+The two 100k trace maxima were 50.571 and 51.320 ms. Growing the vector at sample 524,289 alone took 50.570 and 51.319 ms. Sparse Legacy 1.2M spent 352.960 ms growing it at sample 4,194,305 within a 352.961 ms tick. Each retained sample is 272 bytes. [SimulationExecutor::recordObservation](../src/InProcessSimulationRuntime.cpp) appends to this diagnostic vector after the core tick and the benchmark does not drain it. These observations explain the scale of the elapsed tick maxima in this diagnostic. They provide no estimate of worst-case bounded core execution or physical servo timing.
+
+## Evidence for later stages
+
+**Phase 7.2 resource validation.** Preserve both failing histories as cases. The gentle fixture runs out of messages, while the sparse Rosette reaches the command limit. The primary Shared peaks of 64 messages, 15,450 records, 8,193 timing pieces, 29,012,392 charged bytes and two tickets are independent maxima. A peak records accepted states only. No intrinsic executable-window rejection, capacity retry, obsolete failure or rejected submission was reported. Both history failures bypass that retry logic. In the primary measurements, combined verified payload peaked at 33 chunks and 3,141 markers on Legacy, 12 chunks and 2,888 markers on Shared. The lower Shared chunk peak excludes the gentle terminal plan it could never reach.
+
+Shared route occupancy sampled up to 510 entries with normal draining. Shared saw up to ten execution span completions, three markers and six ordinary plus route event emissions per tick. Live occupancy and completion counts cannot establish event reserves or conservative traversal bounds. On full Rosette the smallest sampled positive Legacy continuation buffer was 1.655 s and the Shared matched normal buffer reached 3.05 ms. The sampling rules differ and both miss unsampled gaps. Process RSS includes program history, allocator behavior and mock diagnostics. Deep retained, transient and locked bytes, IPC staging, blocked delivery and simultaneous worst-case tick work remain separate verification tasks.
+
+**Phase 7.3 control latency.** The longest measured Legacy solve was 250.6 ms on the gentle terminal plan before motion. Shared saw 37.2 ms on Adaptive at 50x. Keep stationary search, moving solves, obsolete work, recovery, snapshot contention and Stop during supply rest distinct. The observed 1.023 s maximum spontaneous recovery delay includes work and scheduling at rest. It cannot establish command response time. The truncated runs measure neither demand publication nor consumption latency. Queueing, publication, executor response and braking require separate evidence.
+
+This is Simulation performance only. No injected starvation runs are mixed into the data. Prior [Phase 5 deterministic starvation tests](atomic_planning_phase5.md#acceptance-coverage) and [Phase 6 configured hardware-free RT successes and deadline faults on CPUs 15 and 3](atomic_planning_phase6.md#stage-68d2-configured-rt-deadline-fault) retain their own scopes. This work changes no production path, ABI 13 endpoint, capacity, default or architectural invariant. No feed-override work, horizon investigation, Machine performance qualification, physical Mesa execution, hardware operation or host reconfiguration was undertaken.
+
+## Linux Release verification
+
+With all diagnostic runs finished, the ordinary Release build was up to date. Run both commands even when the first returns the baseline nonzero status. The exclusion prevents invoking the physical executable.
+
+```sh
+cmake --build build -j8
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc71-release1.log
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc71-release2.log
+```
+
+Both consecutive runs passed **18/21** in 146.63 s each. All three IPC suites passed both times. The first run used host permission for IPC. The second also succeeded on all three IPC suites inside the workspace sandbox. Replacing only trailing elapsed times with a common token gave byte-for-byte matches with the corresponding `/tmp/ngc68d2-release1.log` and `/tmp/ngc68d2-release2.log`. No suite regression appeared.
+
+| Test | First s | Second s |
+| --- | ---: | ---: |
+| ngc_ipc_window_manager_tests | 50.26 | 50.25 |
+| ngc_ipc_window_tests | 45.86 | 45.85 |
+| ngc_ipc_tests | 42.71 | 42.70 |
+
+The existing first failures remain moving Simulation snapshot timing in ngc_tests, following-error fault latching in ngc_mesa_tests and rejection of the Huanyang startup Stop response in ngc_physical_backend_tests. Later cases in those three executables remain unverified. The benchmark source copies and generated inputs were reproduced byte for byte, and both retained CSVs were regenerated from logs and compared. The original Rosette, operator tool tables and real_parameters.var retained their pre-run hashes.

@@ -1,0 +1,126 @@
+--- a/src/WindowPlanningCoordinator.cpp
++++ b/src/WindowPlanningCoordinator.cpp
+@@ -430,6 +430,17 @@
+     }
+ 
+     void WindowPlanningCoordinator::selectAlternative() {
++        // NRT, before dropping the obsolete geometry. Count the pieces
++        // available to a moving solve, excluding the recovery cursor.
++        auto pieces = TrajectoryPlanner::preparedTimingPieceCount(*m_active->moving->geometry);
++        for (const auto &slice : m_later) {
++            for (const auto &piece : slice.pieces) {
++                pieces += piece.timingPieceCount();
++            }
++        }
++        std::println(stderr, "BRANCH id={} pieces={} target={} later={} ended={} dirty={} solving={} candidate={} upload={}",
++            m_active->plan->window->id, pieces, m_planner.m_rollingTarget, m_later.size(), m_ended, m_dirty,
++            m_solving, m_next.has_value(), m_upload.has_value());
+         m_alternative = true;
+         m_obsolete = m_solving;
+         m_excess.reset();
+--- a/src/InProcessSimulationRuntime.cpp
++++ b/src/InProcessSimulationRuntime.cpp
+@@ -15,6 +15,10 @@
+ #include "machine/SimulationExecutor.h"
+ 
+ namespace ngc {
++    namespace {
++        double maximumGrowth = 0;
++        std::size_t growthAt = 0;
++    }
+     namespace {
+         constexpr std::size_t SYNTHETIC_INPUT_CAPACITY = 16;
+ 
+@@ -431,6 +435,8 @@
+             m_physicalTime += observation.programSeconds;
+             m_referenceTime += observation.programSeconds
+                 * observation.executionRate;
++            const auto growing = m_jerkSamples.size() == m_jerkSamples.capacity();
++            const auto started = growing ? benchmark::Clock::now() : benchmark::Clock::time_point{};
+             m_jerkSamples.push_back({
+                 .epoch = observation.epoch,
+                 .chunk = observation.chunk,
+@@ -449,6 +455,13 @@
+                 .feedHolding = observation.feedHolding,
+                 .stopTail = observation.stopTail,
+             });
++            if (growing) {
++                const auto duration = benchmark::elapsed(started);
++                if (duration > maximumGrowth) {
++                    maximumGrowth = duration;
++                    growthAt = m_jerkSamples.size();
++                }
++            }
+         }
+ 
+         ProductionExecutorCore m_core;
+@@ -616,6 +629,7 @@
+ 
+     InProcessSimulationRuntime::~InProcessSimulationRuntime() {
+         static_cast<void>(stop());
++        std::println(stderr, "GROWTH sample={} bytes_per_sample={} seconds={}", growthAt, sizeof(ExecutedJerkSample), maximumGrowth);
+     }
+ 
+     MotionBackend &InProcessSimulationRuntime::endpoint() noexcept {
+--- a/src/include/SimulationBenchmark.h
++++ b/src/include/SimulationBenchmark.h
+@@ -11,6 +11,9 @@
+ namespace ngc::benchmark {
+     using Clock = std::chrono::steady_clock;
+     inline Clock::time_point start;
++    inline thread_local double copySeconds = 0;
++    inline thread_local double maxCopy = 0;
++    inline thread_local std::uint64_t copies = 0;
+ 
+     inline double elapsed(Clock::time_point from = start) {
+         return std::chrono::duration<double>(Clock::now() - from).count();
+--- a/src/include/machine/MachineSessionManager.h
++++ b/src/include/machine/MachineSessionManager.h
+@@ -1060,8 +1060,13 @@
+         result.spindleSpeed = presentation.spindleSpeed;
+         result.spindleDirection = presentation.spindleDirection;
+         result.usedWorkCoordinateSystems = presentation.usedWorkCoordinateSystems;
++        const auto copying = ngc::benchmark::Clock::now();
+         result.completedBlocks = presentation.completedBlocks;
+         result.completedLineFlags = presentation.completedLineFlags;
++        const auto seconds = ngc::benchmark::elapsed(copying);
++        ++ngc::benchmark::copies;
++        ngc::benchmark::copySeconds += seconds;
++        ngc::benchmark::maxCopy = std::max(ngc::benchmark::maxCopy, seconds);
+ 
+         return result;
+     }
+--- a/tools/ngc_simulation_diagnostic.cpp
++++ b/tools/ngc_simulation_diagnostic.cpp
+@@ -1,5 +1,6 @@
+ #include <array>
+ #include <chrono>
++#include <cstdlib>
+ #include <filesystem>
+ #include <print>
+ #include <string>
+@@ -53,6 +54,7 @@
+         return 1;
+     }
+ 
++    const auto poll = std::getenv("NGC_BENCH_SPARSE") ? 250 : 1;
+     std::size_t automaticResumes = 0;
+     benchmark::start = benchmark::Clock::now();
+     if (!worker.start(authority, programs, tools, true)) {
+@@ -72,7 +74,7 @@
+             }
+             ++automaticResumes;
+         }
+-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
++        std::this_thread::sleep_for(std::chrono::milliseconds(poll));
+     }
+     const auto observed = benchmark::elapsed();
+     worker.stop(authority);
+@@ -143,6 +145,7 @@
+     std::println("METRIC trigger={} braking={} tail={} polynomial={} tailSpans={}",
+         servo.trigger, servo.braking, servo.tail, servo.polynomial, servo.tailSpans);
+     std::println("METRIC forks={} forkSum={} forkMin={} forkMax={}", servo.forks, servo.forkSum, servo.forkMin, servo.forkMax);
++    std::println("METRIC pollMs={} copies={} copySeconds={} maxCopy={}", poll, copies, copySeconds, maxCopy);
+     if (!finalSnapshot.error.empty()) {
+         std::println(stderr, "{}", finalSnapshot.error);
+     }
