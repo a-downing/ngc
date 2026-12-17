@@ -140,6 +140,10 @@ namespace ngc {
                 fail("prepared trajectory planner produced an empty execution packet batch");
                 return false;
             }
+            if (planned->window && planned->completesThrough.size() != planned->items.size()) {
+                fail("continuous packet batch has incomplete command coverage");
+                return false;
+            }
             m_pending = std::move(planned);
             m_pendingItem = 0;
             return true;
@@ -487,11 +491,11 @@ namespace ngc {
                     if(std::holds_alternative<ProbeMove>(
                             m_pending->inputs[activation->input].command))
                         m_probePending = true;
-                if (m_windows) {
-                    const auto id = std::visit([](const auto &item) { return item.id; }, m_pending->items[m_pendingItem]);
-                    const bool last = m_pendingItem + 1 == m_pending->items.size();
-                    m_legacyCommands.emplace_back(id, last ? m_pending->inputs.front().commandId : 0);
-                }
+                // Legacy continuous motion can finish a command several packets
+                // after its activation. Only the selected normal route is published.
+                const auto id = std::visit([](const auto &item) { return item.id; }, m_pending->items[m_pendingItem]);
+                const auto through = m_pending->window ? m_pending->completesThrough[m_pendingItem] : m_pending->inputs.front().commandId;
+                m_legacyCommands.emplace_back(id, through);
                 ++m_outstandingChunks;
                 ++m_pendingItem;
                 if(m_pendingItem == m_pending->items.size()) {
@@ -585,12 +589,13 @@ namespace ngc {
                     }
                 } else if(const auto *retired = std::get_if<ChunkRetired>(&event)) {
                     if(retired->epoch == m_epoch && m_outstandingChunks > 0) --m_outstandingChunks;
-                    if (m_windows && retired->epoch == m_epoch && !m_legacyCommands.empty()) {
+                    if (retired->epoch == m_epoch && !m_legacyCommands.empty()) {
                         const auto [chunk, command] = m_legacyCommands.front();
                         m_legacyCommands.pop_front();
                         if (chunk != retired->chunk) {
                             fail("unexpected legacy command retirement");
-                        } else if (selected && command) {
+                        } else if (selected && command && (m_windows || !abandon)) {
+                            // Legacy Stop also retires discarded items without executing them.
                             selected({.completed = command});
                         }
                     }

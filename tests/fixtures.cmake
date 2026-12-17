@@ -4,6 +4,12 @@ set(NGC_TEST_DIR "${CMAKE_CURRENT_BINARY_DIR}/test-fixtures")
 add_library(ngc_test_fixtures INTERFACE)
 target_compile_definitions(ngc_test_fixtures INTERFACE NGC_TEST_DIR="${NGC_TEST_DIR}")
 
+# The CAM regression only needs the final operation from this tracked program.
+# Historical standalone diagnostic source trees omit the CAM inputs.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/1002_3d.ngc")
+    configure_file(1002_3d.ngc "${NGC_TEST_DIR}/1002_3d.ngc" COPYONLY)
+endif()
+
 set(machine_fixture [=[
 [machine]
 units = "inch"

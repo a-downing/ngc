@@ -16,6 +16,8 @@
 #include "machine/IpcExecutorBridge.h"
 #endif
 
+#include "utils.h"
+
 #include <chrono>
 #include <format>
 #include <iostream>
@@ -85,6 +87,8 @@ namespace {
         PresentationTracker tracker;
         std::vector<PreparedCommandId> markers;
         std::vector<ChunkId> entered;
+        std::vector<position_t> stations;
+        std::vector<position_t> selectedStations;
         PreparedCommandId completed = 0;
         GeometrySequence sequence = 0;
 
@@ -125,8 +129,20 @@ namespace {
                 if (effect.entered) {
                     check(entered.empty() || entered.back() < effect.entered->id, "monotonic selected chunks");
                     entered.push_back(effect.entered->id);
+                    if (!stations.empty()) {
+                        for (const auto &marker : effect.entered->markers) {
+                            const auto &span = effect.entered->normalMotion[marker.span];
+                            selectedStations.push_back(evaluateExecutionPolynomial(span, marker.parameter).state.position);
+                        }
+                    }
                 }
                 if (effect.activated) {
+                    if (!stations.empty()) {
+                        const auto error = (stations.at(markers.size()) - selectedStations.at(markers.size())).length();
+                        if (!(error <= 1e-6)) {
+                            throw std::runtime_error(std::format("activation {} station error {}", effect.activated, error));
+                        }
+                    }
                     markers.push_back(effect.activated);
                     check(effect.activated == markers.size() + 1 && tracker.snapshot().activePresentation.modalGCodes.front()
                         == std::to_string(effect.activated), "ordered selected logical activation");
@@ -402,6 +418,152 @@ namespace {
         throw std::runtime_error(session.driver().activity());
     }
 
+    std::vector<std::uint64_t> camRecovery(SimulationWindowMode mode, bool starve) {
+        MachineConfiguration configuration;
+        auto &limits = configuration.trajectory;
+        limits.rapidSpeed = 3.33 * 60;
+        limits.pathJerk = 500;
+        limits.lookaheadDuration = 5;
+        constexpr auto inf = std::numeric_limits<double>::infinity();
+        limits.axisVelocity = {3.33333333333, 3.33333333333, 3.33333333333, inf, inf, inf};
+        limits.axisAcceleration = {10, 10, 10, inf, inf, inf};
+        limits.axisJerk = {500, 500, 500, inf, inf, inf};
+        limits.axisPosition.minimum = {-14, 0, -8.5, -inf, -inf, -inf};
+        limits.axisPosition.maximum = {13.75, 33.25, 0.001, inf, inf, inf};
+        GeometryStreamPolicy policy;
+        policy.splineVelocityLimits = {
+            .pathAcceleration = limits.pathAcceleration, .pathJerk = limits.pathJerk,
+            .axisVelocity = limits.axisVelocity, .axisAcceleration = limits.axisAcceleration, .axisJerk = limits.axisJerk,
+        };
+        InProcessSimulationRuntime runtime(configuration, mode);
+        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, limits, policy);
+        ToolTable tools;
+        tools.set(7, {7, 0, 0, 2, 0, 0, 0, 0.25, {}});
+        check(session.setToolTable(tools) && session.powerOn(), "power CAM session");
+        session.driver().setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
+
+        // Keep the tool-change logic independent of operator autoload files.
+        constexpr auto toolChange = R"NGC(
+sub _tool_change[#tool_number] {
+    print["probing tool ", #tool_number]
+    G90
+    G49
+    G20
+    G53 G0 Z#5163
+    alert["Install tool ", #tool_number]
+    M0
+    G10 L2 P9 X-13.940 Y2.895 Z-6.560
+    G59.3
+    G0 X0 Y0
+    G0 Z4
+    G38.3 F50 Z0
+    if #5070 == 0 { return 0 }
+    G91 G0 Z0.25
+    G90 G38.3 F10 Z0
+    if #5070 == 0 { return 0 }
+    print["tool probe Z: ", #5063]
+    G10 L11 P#tool_number Z0
+    G53 G0 Z#5163
+    return 1
+}
+)NGC";
+        auto source = readFile(std::filesystem::path(NGC_TEST_DIR) / "1002_3d.ngc");
+        check(source.has_value(), "read CAM input");
+        const auto first = source->find("N55 ");
+        const auto last = source->find("N77140 ");
+        check(first < last && last != std::string::npos, "CAM section bounds");
+        source->erase(first, last - first);
+        source->insert(source->find("N88265 "), "G49\n");
+        source->insert(source->find('\n', source->find("N15 G20")) + 1, "G10 L2 P1 Z-5\n");
+
+        StartProgram start{.programs = {
+            {"let #hello = 12345\nprint[\"hello.ngc\"]\n", "hello.ngc"},
+            {"let #world = 12345\n", "world.ngc"},
+            {toolChange, "tool_change.ngc"},
+            {std::move(*source), "1002_3d.ngc"},
+        }};
+        check(session.beginExecutionEpoch(std::move(start), {}).has_value(), "start CAM epoch");
+
+        ExecutionSnapshot snapshot{};
+        unsigned pauses = 0;
+        unsigned probes = 0;
+        bool withheld = false;
+        bool observed = false;
+        bool continued = false;
+        const auto &stats = session.driver().planningDiagnostics().windows;
+        for (unsigned pass = 0; pass < 200000; ++pass) {
+            // Leave the fifteenth normal route resident without a successor.
+            // No scheduler delay or race with a worker is needed to reach S.
+            const bool delay = starve && !withheld && stats.commits == 15;
+            const bool refill = stats.activations > 0 && stats.activations <= 15
+                && stats.activations == stats.commits && !stats.supplyRests && !delay;
+            withheld |= delay;
+            // As in accelerated Legacy, let the NRT producer refill the
+            // rolling horizon while it can progress without a tick.
+            const bool legacyRefill = snapshot.queuedExecutionItems <= 1 && session.driver().hasUnpublishedRollingContinuation()
+                && !session.driver().hasPendingPublication();
+            if (!refill && !legacyRefill) {
+                runtime.advanceImmediate(delay ? 10.0 : 0.005);
+            } else {
+                std::this_thread::sleep_for(std::chrono::microseconds(100));
+            }
+            runtime.endpoint().tryTakeSnapshot(snapshot);
+            const auto result = session.serviceProgramOperation(snapshot, false, delay ? 0 : 64, [] { return true; },
+                [](auto update) { update(); }, [&](const auto &, const ExecutionItem &item, const auto &captured, auto) {
+                    if (const auto *move = std::get_if<TriggeredMove>(&item)) {
+                        ++probes;
+                        check(pauses == 1 && runtime.configureSyntheticInput(move->moveId,
+                            move->target + captured.tool.offset - captured.activeToolOffset), "CAM tool probe");
+                    }
+                });
+            if (result.update.error) {
+                throw std::runtime_error(*result.update.error);
+            }
+            const auto &view = session.presentationTracker().snapshot();
+            if (result.update.state == ProgramOperationState::Paused) {
+                ++pauses;
+                check(probes == 0 && session.coordinator().commands().tryPush(Resume{}), "resume CAM M0");
+            }
+            if (stats.successors == 15 && !stats.supplyRests) {
+                continued = true;
+            }
+            if (delay) {
+                const auto &active = view.activePresentation.activeBlocks;
+                check(stats.successors == 14 && stats.supplyRests == 1 && !active.empty()
+                    && active.back().text.contains("N84270") && snapshot.commanded.velocity.length() == 0
+                    && snapshot.commanded.acceleration.length() == 0, "N84270 activated on junction blend before S");
+                check(std::ranges::none_of(view.completedBlocks, [](const auto &block) {
+                    return block.text.contains("N84270");
+                }), "retained section still owns N84270 completion");
+                observed = true;
+            }
+            if (result.update.state == ProgramOperationState::Completed) {
+                check(pauses == 1 && probes == 2 && !view.spindleRunning, "CAM ordered tool change and spindle stop");
+                if (mode == SimulationWindowMode::Shared) {
+                    check(observed == starve && continued != starve && stats.markers == 2221
+                        && stats.restartActivations == stats.supplyRests && stats.enteredChunks == stats.completedChunks
+                        && !stats.liveTickets && stats.fence == EpochResult::Completed, "CAM route and settlement");
+                }
+                check(std::ranges::count_if(view.completedBlocks, [](const auto &block) {
+                    return block.text.contains("N84270");
+                }) == 1 && view.completedBlocks.size() == 2253, "CAM selected completions");
+                check(snapshot.demandedMode == ExecutorDemandMode::Idle && snapshot.commanded.velocity.length() == 0
+                    && snapshot.commanded.acceleration.length() == 0
+                    && (snapshot.commanded.position - position_t{2.3116, 9.1742, 0, 0, 0, 0}).length() < 1e-8, "CAM final stationary pose");
+                (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+                check(session.powerOff(), "power off CAM session");
+
+                std::vector<std::uint64_t> order;
+                for (const auto &block : view.completedBlocks) {
+                    order.push_back(block.id);
+                }
+
+                return order;
+            }
+        }
+        throw std::runtime_error(std::format("CAM recovery did not finish, mode {} starve {} commits {} active {} queued {} {}", int(mode), starve, stats.commits, snapshot.activeChunk, snapshot.queuedExecutionItems, session.driver().activity()));
+    }
+
     void sessionRecovery(bool stopDuringSolve) {
         MachineConfiguration configuration;
         InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
@@ -669,6 +831,17 @@ namespace {
             TrajectoryLimits limits;
             limits.lookaheadDuration = 0.05;
             DriverFixture f(limits);
+            // Compute the first owning station on the original unsplit geometry.
+            // Later pieces can reference the same command without activating it.
+            for (const auto &piece : geometry->pieces) {
+                CurveEvaluationWorkspace workspace;
+                for (const auto &station : piece.activationStations) {
+                    if (station.command == f.stations.size() + 2) {
+                        f.stations.push_back(positionAtDistance(*piece.curve, station.curveDistance, workspace));
+                    }
+                }
+            }
+            check(f.stations.size() == records.size(), "mixed source activation stations");
             check(f.driver.begin(), "mixed epoch");
             f.send(PreparedGeometrySlice{.chain = 1, .commands = records, .pieces = geometry->pieces});
             f.send(PreparedContinuousEnd{.chain = 1});
@@ -5550,6 +5723,9 @@ int main(int argc, char **argv) {
         overrideSealedIdle(false);
         overrideSealedIdle(true);
         sessionWindows();
+        const auto cam = camRecovery(SimulationWindowMode::Shared, false);
+        check(cam == camRecovery(SimulationWindowMode::Shared, true), "CAM restart preserves nested block order");
+        check(cam == camRecovery(SimulationWindowMode::Legacy, false), "CAM Legacy preserves nested block order");
         sessionRecovery(false);
         sessionRecovery(true);
         for (const auto target : {WindowFailureScope::Initial, WindowFailureScope::Moving, WindowFailureScope::Restart}) {

@@ -2477,3 +2477,345 @@ opportunities that already had complete input several milliseconds
 before B. Preserve the proof gates and command service, and measure
 the route before interpreting elapsed time. A cancelled search's
 observed exit cannot predict how long a successful one would need.
+
+## Phase 7.8 · Representative G-code and recovery correctness
+
+**All 48 instrumented Simulation trials completed with the expected logical
+command and block sequences.** The [30 baseline trials](atomic_planning_validation_baseline.csv)
+exposed a Legacy block-order discrepancy on all ten inputs. The
+[48 validation trials](atomic_planning_validation.csv) include the correction
+described below. Both sets include the full 1.2M Rosette in all three modes.
+These are complete runs, including the deliberately shortened 1002 fixture.
+Only the controls and that fixture ran at 1x and 3x.
+
+### What changed
+
+At 632edf0 the endpoints and block counts agreed but the Legacy completion
+order differed from both Shared paths. For example, on the 1002 section,
+all three completed 2,253 blocks. The rolling hash of the completed execution
+IDs was 17779926407321122520 for Legacy and 13789848111332574114 for both
+Shared paths. Those hashes located a discrepancy. The independent comparison
+below checks each record.
+
+The [reduction trials](atomic_planning_validation_reductions.csv) isolate
+this without G64, recovery or a tool change. In fresh private directories
+use the same configuration and starting tool table, put only `(unused)`
+in each private autoload file, and run `probe test.nc 50 legacy` with
+the following five lines. Repeat with the corrected build and with
+`probe test.nc 50 shared`.
+
+~~~text
+G20 G90
+G1 F60 X0.01
+G91
+G1 X0.01
+M30
+~~~
+
+Both moves finished at the expected final X of 0.02 inches. Enumerating
+the five IDs' permutations against the recorded 64-bit order hash gave
+2, 4, 1, 3, 5 before the fix. Motion blocks overtook modal blocks.
+Both corrected paths gave 1, 2, 3, 4, 5 and passed the direct sequence
+comparison. The CAM regression also compares the actual ID vectors.
+
+[PresentationTracker](../src/PresentationTracker.cpp) previously associated
+Legacy block returns with the packet carrying the activation. An unassociated
+closure could wait until final cleanup while a later motion block completed.
+Conversely, retiring the activation packet can precede the last geometry of a
+command. A nested return and a packet retirement are different events.
+
+[MachineSession](../src/include/machine/MachineSession.h) now uses the same
+ordered lifecycle queue for both paths. [The prepared driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h)
+records the logical completion watermark for each published Legacy item.
+An individual item carries its command ID. A continuous packet carries
+the compiler's existing normal-route coverage, including zero where no
+command finishes. Check the count before publication and match retirement
+by epoch and chunk. During Legacy abandonment even unexecuted items can
+retire, so those retirements earn no new completion credit. Clear ordered
+tracking at epoch exit while preserving earned flags. Window selection,
+verification, the execution core and IPC are unchanged.
+
+The earlier 632edf0 fix is still needed. A junction blend can activate the
+outgoing source while the next retained primitive section still needs its
+command record. Passing the stop geometry's records to geometryForPieces
+prevents a second activation in the stationary remainder. Interior splits
+transfer endpoint completion to the right side. A whole incoming piece
+keeps its endpoint effects. Keep activation, logical completion and storage
+return separate.
+
+### Evidence and limits of the comparison
+
+The [private copier](../tools/atomic_planning_oracle.py) adds
+[bounded NRT observations](../tools/ValidationProbe.h) to current sources.
+Each log fails on overflow at 1,500,000 records. The producer independently
+tracks interpreter entry and return by execution ID, checks stack nesting,
+and counts the nonempty logical commands before geometry partition or timing.
+For each command it expects the innermost active block. For each return
+it records the number of commands issued so far. A separate session log
+observes presentation at actual Legacy acceptance or marker crossing and
+selected Shared activation, including Legacy items during Shared epochs.
+Publication supplies the ID association only. Neither private solves nor
+unentered alternatives contribute hits.
+
+After join, compare every activation ID and owning block in order. Require
+strictly increasing completion watermarks bounded by actual activations,
+every return in interpreter order at or after its required watermark,
+and final coverage equal to the issued count. Compare end positions across
+modes within 1e-8, block counts and order hashes, expected M0 responses,
+zero final velocity, acceleration and queue, entered versus completed
+window packets, zero live tickets and Completed fences where applicable.
+Legacy has no window fence. The all-program oracle checks logical timing
+against selected coverage. It does not independently recompute a continuous
+time law or the physical location of every CAM marker.
+
+[Window pool tests](../src/PlanningWindowPoolTests.cpp) add two stronger
+checks at specific boundaries.
+
+* camRecovery takes the tracked 1002 final operation through a private
+  tool-change fixture, one visible M0, explicit Resume, two synthetic
+  probes, calibration, motion and final Idle. Give the synchronous producer
+  time to finish the first successors without advancing the simulated
+  clock. In one run continue through decision 15. In the other, after
+  commit 15 withhold service for ten simulated seconds, then drain without
+  pumping. Exactly 14 successors preceded the first supply rest. N84270
+  must already be active at stationary S and absent from completed blocks.
+  Recovery must finish it exactly once. Require 2,221 window markers,
+  settled tickets and fence, and compare all 2,253 block IDs with the
+  continuation and Legacy runs. The Legacy control must let an unpublished
+  rolling continuation refill. Advancing it blindly in the manual harness
+  reproduced PLAN_UNDERRUN_FAULT. The harness now waits only while the
+  producer can progress and allows ticks for pending publication.
+* mixedRecovery derives first owning stations from the unsplit prepared
+  path. For each selected hit it evaluates the emitted polynomial at the
+  indexed marker and checks the position within 1e-6 machine units on this
+  fixture. The path includes a repeated position, arc, junction blends,
+  mixed feeds and a cluster spline. Both uninterrupted and withheld
+  delivery runs must match the ordered source IDs. The geometric check
+  supplements the existing exact marker identity, execution span and
+  parameter comparison. No production tolerance changed.
+
+### Simulation inputs and results
+
+Linux x86-64 Release used Clang 22.1.8, Ninja, CMake 4.4.1, NGC 632edf0
+plus the working changes and PathTempo 4bc4b55. The
+[manifest](atomic_planning_validation.sha256) covers the private inputs,
+autoload files, starting tool table and machine configuration. Every
+trial used a separate process and directory, fresh copies of tool_table.txt
+and machine.toml, no imported parameter store and no Machine executor.
+The [probe](../tools/atomic_planning_validation.cpp) selects velocity-targeted
+banded fairness and spatial boundary acceleration. Servo and scheduler
+periods were 1 and 10 ms, lookahead 5 s, rapid speed 3.33 in/s, path
+acceleration 10 in/s² and path jerk 500 in/s³. XYZ soft limits remained
+[-14, 13.75], [0, 33.25] and [-8.5, 0.001] inches.
+
+* 1001 is the T13 contour with G64 P0.005 and G43 Z2.2. 1002_3d is the
+  T7 flow program with G64 P0.001 and G43 Z2.6. Use G10 L2 P1 Z-5 after
+  N15 G20 and G49 before the final G53 G0 Z0 at N1270 and N88265
+  respectively. These changes are confined to the private copies. Keep
+  feeds, cuts, tool changes and probing. For section retain N45, N50 and
+  N77140, dropping N55 up to but excluding N77140. No separate 1001_3d
+  input was available.
+* Two separate 50x Legacy controls used the normal autoload copies.
+  The original 1001 failed Z proof at execution span 54 with upper
+  bound 0.42181167. With only the offset it failed at execution span
+  2337 with upper bound 1.40910283. The upper limit is 0.001. Both
+  rejections are retained in the reduction CSV, outside the successful
+  matrix. The completion oracle is false on these deliberately unfinished
+  runs. Cancelling tool length compensation with G49 before N1270 in
+  the translated fixture allowed completion.
+* [The existing generator](../tools/atomic_planning_inputs.py) inserts
+  the same G54 Z offset for Adaptive and G49 before N8265 for Adaptive
+  and N25880 for Pockets. Rosette input SHA-256 was
+  d78be3345fc64e5572c47eda929904b012bbbe26e3ea59b459b45920e0f54464.
+  Insert G64 P0.127 and translate Y by +75 mm and Z by -10 mm. Use
+  F3600, with G0 Z-5 and M30 appended to the 30k and 100k prefixes.
+  The straight and gentle controls have 2,100 moves apiece.
+* Each CAM run, including section, issued one Resume after observing
+  Paused. The other fixtures issued none. No manual Hold or Stop, injected
+  delay or forced selection is included in either CSV. The 21 automatic
+  M0 acknowledgements in the validation set are separate from 1,038
+  automatic restart activations under acknowledged Run.
+
+At 50x the triplets below give moving successors / supply rests / restart
+activations. Counts are observations. Hits include standalone commands.
+XYZ is in inches, rounded here. ABC ended at zero.
+
+| Input | Hits | Blocks | Final XYZ | Shared | Worker |
+| --- | ---: | ---: | --- | --- | --- |
+| 1001 | 256 | 270 | 1.1129, 9.0345, 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 1002_3d | 17,647 | 17,670 | 2.3116, 9.1742, 0 | 180 / 2 / 2 | 180 / 2 / 2 |
+| Section | 2,236 | 2,253 | 2.3116, 9.1742, 0 | 16 / 2 / 2 | 16 / 2 / 2 |
+| Adaptive | 1,655 | 1,669 | 1.2522, 9.1614, 0 | 13 / 0 / 0 | 13 / 0 / 0 |
+| Pockets | 5,178 | 5,192 | 0.599, 4.2152, 0 | 21 / 0 / 0 | 21 / 0 / 0 |
+| Rosette 30k | 30,004 | 30,008 | 0.349846, 3.083551, -0.196850 | 22 / 0 / 0 | 22 / 0 / 0 |
+| Rosette 100k | 100,004 | 100,008 | -0.356543, 3.534028, -0.196850 | 53 / 20 / 20 | 63 / 11 / 11 |
+| Rosette 1.2M | 1,200,004 | 1,200,008 | 2.362205, 2.952756, -0.196850 | 137 / 467 / 467 | 107 / 496 / 496 |
+| Linear | 2,100 | 2,103 | 0.21, 0, 0 | 0 / 11 / 10 | 0 / 11 / 10 |
+| Gentle | 2,100 | 2,103 | 0.208460, 0.021969, 0 | 0 / 0 / 0 | 0 / 0 / 0 |
+
+At both 1x and 3x the section had 18 moving successors and no rests in
+either Shared mode. Gentle remained terminal. Linear had 23 successors
+and no rests at 1x. At 3x it recorded 10 / 6 / 6 synchronously and
+1 / 10 / 10 with the worker. At 50x its last supply rest exhausted the
+chain, so each mode needed only ten restarts. Across all 48 validation
+trials there were 1,040 supply rests, 54 obsolete candidates and no
+rejections or revocations. The baseline full Rosette chose 430 and 463
+alternatives, respectively. The two runs per mode demonstrate why route
+counts are unsuitable acceptance thresholds.
+
+CSV wall and observed both measure seconds to observed terminal status,
+excluding join. Executed is the Simulation program clock in seconds.
+For full Rosette the validation wall times in Legacy, Shared and worker
+order were 182.03, 136.90 and 136.90 s. The corresponding simulated times
+were 4735.70, 4797.67 and 4801.38 s. Status polling was every 10 ms,
+or 5 s on full Rosette to limit copying. Several independent processes
+ran concurrently. These times include contention and observation delay
+and are useful only for diagnosis.
+
+### Reproduction on Linux
+
+Start from the repository root with the Rosette input present. Use a fresh
+directory. The oracle copier checks each insertion point for exactly one
+match, uses current sources and builds the probe as a disposable diagnostic.
+No historical checkout, latency patch, physical executable or RT host setup
+is needed. The old latency patch passed git apply --check but its short
+deadline and linear trace assumptions do not apply here.
+
+~~~bash
+d=$(mktemp -d build/validation78-XXXXXX)
+python3 tools/atomic_planning_oracle.py --root "$d"
+cmake -S "$d/source" -B "$d/bin" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$d/bin" -j8 --target ngc_simulation_diagnostic
+cp "$d/bin/ngc_simulation_diagnostic" "$d/probe"
+python3 tools/atomic_planning_validation.py --root "$d" prepare >"$d/hashes"
+diff docs/atomic_planning_validation.sha256 "$d/hashes"
+python3 tools/atomic_planning_validation.py --root "$d" run
+python3 tools/atomic_planning_validation.py --root "$d" run --fixtures full
+python3 tools/atomic_planning_validation.py --root "$d" run --fixtures section linear gentle --rates 3 1
+python3 tools/atomic_planning_validation.py --root "$d" collect >"$d/results.csv"
+~~~
+
+Serial execution is sufficient for coverage. The Simulation deadline is
+1,500 s per trial with Stop and join on expiry. A 1,550 s subprocess guard
+bounds a stuck teardown. The [runner](../tools/atomic_planning_validation.py)
+rejects reuse of trial directories. Collect validates the records and
+compares equivalent endpoints and, for the instrumented run, block order
+and hit counts. Each trial retains its own raw log and exit status.
+
+For the uninstrumented 50x comparison use the same prepare, run and
+collect commands on another fresh directory, omitting the slower controls.
+Link the probe against an ordinary Release tree from the revision under
+test. The recorded baseline used 632edf0 before the Legacy change.
+
+~~~bash
+d=$(mktemp -d build/baseline78-XXXXXX)
+b="$d/build"
+cmake -S . -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$b" -j8
+clang++ -std=c++23 -O3 -DNDEBUG -Isrc -Isrc/include \
+    -Ipath_tempo/third_party/ruckig/include -isystem tomlplusplus/include \
+    tools/atomic_planning_validation.cpp "$b/libngc_core.a" "$b/libngc_configuration.a" \
+    "$b/path_tempo/libPathTempo.a" "$b/path_tempo/third_party/ruckig/libruckig.a" -o "$d/probe"
+~~~
+
+### Controls and failure coverage
+
+The control evidence comes from deterministic gates, manual ticks and
+hardware-free IPC tests, separate from the natural runs. The following
+are the asserted outcomes in [PlanningWindowPoolTests](../src/PlanningWindowPoolTests.cpp)
+and [IpcTests](../src/IpcTests.cpp).
+
+* Initial, moving and restart worker gates accept Hold, reach Held and
+  acknowledge explicit Resume while work remains blocked. Stop precedes
+  gate release, cancellation quiesces and the Stopped fence drains with no
+  live ticket. The timing checkpoint separately covers Stop inside a solve.
+  The worker result tests discard a late moving success or candidate failure
+  after Alternative and retain current failures. A stream failure remains
+  fatal. The deliberate bad feed in failure.ngc exercises protection.
+* Before submission, Hold cancels the private restart. After admission
+  it revokes the restart. Both leave S stationary, with no activation or
+  feedback release until explicit Resume and fresh Run acknowledgement.
+  A repeated Run without a matched restart does not move. Stop queued
+  during recovery prevents departure. The bridge covers Stop before
+  and after activation, observed Hold and coalesced Hold/Run. The expired
+  generation cannot consume S. Current proof failures reach protected
+  rest and suppress restart.
+* Existing planner tests cover equality at interior B and S, whole-piece
+  ownership, cluster knot splits and slice continuity. The driver tests
+  repeatedly withhold delivery and distinguish an empty open remainder,
+  another slice and matching chain end, including held closure. Batch
+  boundary tests exercise both early and delayed supply. Ticket reuse,
+  cancellation, a fresh epoch after Stop and both orders of fence and
+  acknowledgement remain covered.
+* The ordinary Linux test peer exercises blocked delivery, partial upload,
+  submitted Finish, recovery, failure and peer loss, including loss with a
+  worker outstanding. The terminal session stays Unavailable. There was
+  no configured RT, deliberate deadline fault or hardware trial this phase.
+
+The code still processes ordered effects before result classification and
+keeps the 64-step pump with command checks. One private solve pins its
+inputs until quiescence. Only the session publishes. Independent resident
+and peer proofs, physical ID allocation, delivery dependencies, exact Finish
+counts, traversal rounding, E-stop, checked shutdown and ABI 13 are unchanged.
+Preview still uses the same producer. The existing geometry, slice and
+probe Preview regressions are the Preview checks here. No claim of matching
+a canonical Preview probe endpoint to an executed probe stop is intended.
+
+### Release verification
+
+With benchmarks idle, use a new uninstrumented Release tree as above.
+Run both complete commands even if the first reports failures.
+
+~~~bash
+cmake --build "$b" -j8
+ctest --test-dir "$b" -R '^ngc_(tests|window_pool_tests|window_transport_tests|production_executor_tests|ipc_window_tests|ipc_window_manager_tests|ipc_tests)$' --output-on-failure --output-log /tmp/ngc78-focus.log
+ctest --test-dir "$b" -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc78-release1.log
+ctest --test-dir "$b" -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log /tmp/ngc78-release2.log
+~~~
+
+
+All seven focused tests passed in 165.05 s. The two consecutive full
+runs passed 19/21 in 166.62 and 166.56 s. After normalizing only the
+private test-project directory and elapsed seconds, each complete log
+matched its corresponding ngc77 log exactly. All IPC, PathTempo and
+core tests passed twice. Both existing first failures remain. The
+Mesa adapter fixture expected a latched following-error fault at
+[MesaHostMot2Tests.cpp](../src/MesaHostMot2Tests.cpp#L2013). The
+fake serial fixture accepted a rejected Huanyang startup Stop at
+[PhysicalBackendTests.cpp](../src/PhysicalBackendTests.cpp#L822).
+Neither failure exercises the changed presentation path. Later cases
+in those executables remain unverified. The physical executable test
+was excluded throughout.
+
+### Assessment and Phase 7.9 candidates
+
+**Phase 7.8 is complete for the tested Linux Simulation and ordinary
+hardware-free IPC scope.** Retain Legacy as default, synchronous Shared
+as a comparison path and the worker as an opt-in. The representative
+runs show matching logical outcomes on materially different selected
+routes. They do not prove all CAM geometries, Windows behavior, a deadline,
+a throughput advantage or physical readiness. The full CAM runs were in
+Simulation. The IPC tests used their own controlled fixtures. Stop on
+unregistered Legacy can report storage retirement without a selected
+cursor, so the new path conservatively withholds completion credit during
+abandonment. Exact partial progress on that path remains a limitation.
+
+For 7.9 review these separately against the retained tests.
+
+1. Audit remaining direct users of PresentationTracker's older
+   observeLifecycle and completeDeferredBlocks path. Remove redundant
+   block-to-chunk maps and deferred order bookkeeping if those users can
+   migrate. Keep physical marker lookup and per-packet diagnostics.
+2. Consider emitting uniform completion coverage for planOne and continuous
+   plans. The driver could then consume one record shape without deriving
+   a single-command fallback. Keep strict count and identity checks.
+3. Centralize the repeated test setup for private Simulation, stationary
+   observations and selected-effect comparisons. Preserve independent
+   expectations from the interpreter and unsplit geometry. Do not combine
+   the frontend, resident and peer verification steps or use readiness as
+   permission to restart.
+
+No PathTempo, scheduler, servo period, limits, feed override, physical
+selection or persistent host changes were made.

@@ -187,7 +187,7 @@ target_link_libraries(imgui_main
 ngc_target_defaults(imgui_main)
 
 add_executable(ngc_window_pool_tests src/PlanningWindowPoolTests.cpp)
-target_link_libraries(ngc_window_pool_tests PRIVATE ngc_core PathTempo::PathTempo)
+target_link_libraries(ngc_window_pool_tests PRIVATE ngc_test_fixtures ngc_core PathTempo::PathTempo)
 ngc_target_defaults(ngc_window_pool_tests)
 add_test(NAME ngc_window_pool_tests COMMAND ngc_window_pool_tests)
 

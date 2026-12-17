@@ -292,6 +292,7 @@ namespace ngc {
             const bool terminating = update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Error;
             if (!m_driver.windowEnabled() && (terminating || update.state == ProgramOperationState::Completed)) {
+                withPresentationLock([&] { m_presentationTracker.finishOrderedProgram(); });
                 return result;
             }
             if (!backendWorkAllowed()) {
@@ -380,11 +381,7 @@ namespace ngc {
                     },
                     [&](const InterpreterBlockLifecycle &lifecycle, PreparedCommandId through) {
                         withPresentationLock([&] {
-                            if (m_driver.windowEnabled()) {
-                                m_presentationTracker.observeOrderedLifecycle(lifecycle, through);
-                            } else {
-                                m_presentationTracker.observeLifecycle(lifecycle);
-                            }
+                            m_presentationTracker.observeOrderedLifecycle(lifecycle, through);
                         });
                     },
                     [&](const InterpreterStatusMessage &status) {

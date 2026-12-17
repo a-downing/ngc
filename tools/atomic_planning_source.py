@@ -28,6 +28,7 @@ dest = Path("build") / (args.directory or base) / "source"
 dest.mkdir(parents=True, exist_ok=False)
 for name in ("src", "tools", "tests"):
     shutil.copytree(name, dest / name, ignore=shutil.ignore_patterns("SimulationBenchmark.h"))
+shutil.copyfile("1002_3d.ngc", dest / "1002_3d.ngc")
 
 if phase7:
     shutil.copyfile("tools/SimulationBenchmark.h", dest / "src/include/SimulationBenchmark.h")
