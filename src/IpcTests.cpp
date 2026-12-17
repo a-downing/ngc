@@ -1,3 +1,4 @@
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <cmath>
@@ -665,6 +666,212 @@ namespace {
         static_cast<void>(runtime.stop());
     }
 
+    void homeAndJog(ngc::MachineSessionManager &manager, const ngc::MachineControlAuthority authority, const ngc::MachineConfiguration &configuration) {
+        require(manager.home(authority),
+                "configured IPC Machine session should accept homing");
+        auto homed = manager.snapshot();
+        for (auto attempt = 0; attempt < 60'000
+             && homed.status != ngc::SimulationStatus::Completed
+             && homed.status != ngc::SimulationStatus::Error; ++attempt) {
+            std::this_thread::sleep_for(1ms);
+            homed = manager.snapshot();
+        }
+        require(homed.status == ngc::SimulationStatus::Completed,
+                homed.error.empty()
+                    ? "configured IPC Machine homing should complete"
+                    : homed.error);
+        require(static_cast<std::size_t>(std::popcount(homed.homedJoints))
+                    == configuration.joints.size(),
+                "configured IPC Machine homing should mark every joint homed");
+
+        const auto xAxis = std::ranges::find(
+            configuration.axes, ngc::Machine::Axis::X,
+            &ngc::AxisConfiguration::axis);
+        require(xAxis != configuration.axes.end(),
+                "configured IPC Machine jog should find X");
+        const auto xJoint = std::ranges::find(
+            configuration.joints, xAxis->joints.front(),
+            &ngc::JointConfiguration::id);
+        require(xJoint != configuration.joints.end(),
+                "configured IPC Machine jog should find the X joint");
+        const auto jogLeaseTicks = static_cast<std::uint32_t>(std::ceil(
+            configuration.pendant.velocity.leaseDuration
+            / configuration.machineExecutor->servoPeriod));
+        constexpr ngc::JogId jog = 700;
+        const ngc::StartContinuousJogRequest jogRequest {
+            .id = 701,
+            .jog = jog,
+            .target = {
+                ngc::JogTargetType::JointGroup,
+                ngc::AxisId::X,
+                static_cast<ngc::JointMask>(
+                    ngc::JointMask {1} << xJoint->id),
+            },
+            .signedVelocity = -0.5,
+            .limits = {
+                xAxis->maxVelocity,
+                std::min(xAxis->maxAcceleration,
+                         configuration.jogging.acceleration),
+                std::min(xJoint->maxJerk, configuration.jogging.jerk),
+            },
+            .stopLimits = {
+                xAxis->maxVelocity,
+                xAxis->maxAcceleration,
+                xJoint->maxJerk,
+            },
+            .travel = {
+                xAxis->minimum,
+                xAxis->maximum,
+                true,
+            },
+            .leaseTicks = jogLeaseTicks,
+        };
+        require(manager.startJog(
+                    authority, ngc::ControlRequest {jogRequest}),
+                "configured IPC Machine session should accept a post-home jog");
+        for (ngc::RequestId request = 702; request < 722; ++request) {
+            std::this_thread::sleep_for(5ms);
+            if (!manager.renewJog(authority, request, jog)) {
+                const auto failed = manager.snapshot();
+                require(false, std::format(
+                    "configured IPC Machine session should queue post-home jog "
+                    "renewal {}, status={}, jogging={}, reason={}, error={}",
+                    request, static_cast<int>(failed.status), failed.jogging,
+                    failed.lastJogStopReason.has_value()
+                        ? static_cast<int>(*failed.lastJogStopReason) : -1,
+                    failed.error));
+            }
+        }
+        require(manager.stopJog(authority, 722, jog),
+                "configured IPC Machine session should accept the post-home jog stop");
+        auto jogged = manager.snapshot();
+        for (auto attempt = 0; attempt < 10'000
+             && jogged.jogging
+             && jogged.status != ngc::SimulationStatus::Error; ++attempt) {
+            std::this_thread::sleep_for(1ms);
+            jogged = manager.snapshot();
+        }
+        require(jogged.status != ngc::SimulationStatus::Error,
+                jogged.error.empty()
+                    ? "configured IPC Machine post-home jog should not fail"
+                    : jogged.error);
+        require(jogged.lastJogStopReason
+                    == ngc::JogStopReason::RequestedStop,
+                "configured IPC Machine post-home jog should remain leased until stopped");
+        require(jogged.machinePosition.x < homed.machinePosition.x,
+                "configured IPC Machine post-home jog should move X");
+    }
+
+    auto waitForMachine(ngc::MachineSessionManager &manager, auto ready, const std::string_view operation) {
+        const auto deadline = std::chrono::steady_clock::now() + 12s;
+        for (;;) {
+            auto snapshot = manager.snapshot();
+            if (ready(snapshot)) {
+                return snapshot;
+            }
+            if (snapshot.status == ngc::SimulationStatus::Error || std::chrono::steady_clock::now() >= deadline) {
+                const auto &stats = snapshot.trajectoryPlanning.windows;
+                throw std::runtime_error(std::format("{} failed, status {}, X {}, commits {}, supply rests {}, restarts {}, {} {}",
+                    operation, static_cast<int>(snapshot.status), snapshot.machinePosition.x, stats.commits,
+                    stats.supplyRests, stats.restartActivations, snapshot.trajectoryDriverActivity, snapshot.error));
+            }
+            std::this_thread::sleep_for(1ms);
+        }
+    }
+
+    void testSharedMachineManager(const std::filesystem::path &peer) {
+        using namespace ngc;
+        const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
+        std::atomic<bool> starve{true};
+        MachineSessionManager manager(SharedMachinePeerForTesting{
+            .executable = peer,
+            .deferPlanningAfterCommit = [&] { return starve.load(); },
+        }, machine);
+        const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
+        require(manager.powerOn(authority), "shared Machine power on");
+
+        std::string program = "G20 G90 G64 P0.0001\nF60\n";
+        for (int i = 1; i <= 1000; ++i) {
+            program += std::format("G1 X{:.3f}\n", i * 0.002);
+        }
+        require(manager.start(authority, {{program, "supply.ngc"}}, {}), "start shared Machine program");
+        const auto rest = waitForMachine(manager, [](const auto &s) {
+            return s.supplyHeld && s.trajectoryBackendState == BackendState::Held;
+        }, "Machine supply rest");
+        require(rest.machineActivity == MachineActivity::Program && !rest.simulationDiagnostics && rest.machinePosition.x > 0
+            && rest.machinePosition.x < 2 && rest.trajectoryPlanning.windows.supplyRests == 1, "expected partial Machine execution");
+        require(manager.feedHold(authority), "queue Feed Hold at supply rest");
+        starve = false;
+        const auto held = waitForMachine(manager, [](const auto &s) {
+            return s.status == SimulationStatus::Paused && s.trajectoryPlanning.windows.operatorHold;
+        }, "Machine operator hold");
+        require(held.supplyHeld && held.machinePosition.x == rest.machinePosition.x && !held.trajectoryPlanning.windows.restartCommits,
+            "operator hold must inhibit restart");
+        require(manager.resume(authority), "queue Resume at supply rest");
+
+        const auto completed = [](const auto &s) { return s.status == SimulationStatus::Completed; };
+        const auto done = waitForMachine(manager, completed, "Machine recovery");
+        const auto &stats = done.trajectoryPlanning.windows;
+        require(stats.restartActivations && stats.fence == EpochResult::Completed && !stats.liveTickets && !done.supplyHeld
+            && std::abs(done.machinePosition.x - 2) < 1e-8 && done.realtimeTiming && done.realtimeTiming->sampleCount,
+            "Machine restart must drain at the programmed endpoint");
+
+        require(manager.start(authority, {{"G90 G64 P0.001\nG1 X2.2 F60\nG38.3 X3.2 F60\n", "<MDI>"}}, {}, true), "shared Machine MDI");
+        waitForMachine(manager, [&](const auto &s) {
+            return s.machineActivity == MachineActivity::Mdi && s.trajectoryBackendVelocity > 0.01
+                && s.trajectoryBackendEpoch > stats.epoch && s.trajectoryBackendEpoch == s.trajectoryPlanning.windows.epoch;
+        }, "MDI live snapshot");
+        const auto probe = waitForMachine(manager, completed, "MDI probe");
+        require(probe.machinePosition.x >= 2.7 && probe.machinePosition.x < 3.2 && probe.trajectoryPlanning.windows.activations
+            && probe.trajectoryPlanning.windows.epoch > stats.epoch && probe.trajectoryPlanning.windows.fence == EpochResult::Completed,
+            "MDI must hand off to the peer probe and drain its own epoch");
+        require(manager.start(authority, {{"G90 G64 P0.001\nG1 X6 F60\n", "stop.ngc"}}, {}), "Machine program after probe");
+        waitForMachine(manager, [&](const auto &s) {
+            return s.trajectoryPlanning.windows.epoch > probe.trajectoryPlanning.windows.epoch && s.trajectoryBackendVelocity > 0.1;
+        }, "shared motion after probe");
+        require(manager.stop(authority), "queue Stop during shared motion");
+        const auto stopped = waitForMachine(manager, [](const auto &s) { return s.status == SimulationStatus::Stopped; }, "shared Stop");
+        require(stopped.trajectoryPlanning.windows.fence == EpochResult::Stopped && !stopped.trajectoryPlanning.windows.liveTickets
+            && stopped.machinePosition.x > probe.machinePosition.x && stopped.machinePosition.x < 6 && !stopped.hasActiveMotion,
+            "Stop must settle the partial window before power off");
+
+        require(manager.powerOff(authority) && manager.snapshot().powerState == MachinePowerState::Off && manager.powerOn(authority),
+            "cycle shared Machine power");
+        homeAndJog(manager, authority, machine);
+        require(manager.start(authority, {{"G90 G64 P0.001\nG1 X12 F60\n", "after-jog.ngc"}}, {}), "program after service motion");
+        const auto after = waitForMachine(manager, completed, "Machine after power cycle");
+        require(after.trajectoryPlanning.windows.activations && after.trajectoryPlanning.windows.fence == EpochResult::Completed
+            && std::abs(after.machinePosition.x - 12) < 1e-8, "fresh shared connection after service motion");
+        require(manager.powerOff(authority), "shared Machine shutdown");
+    }
+
+    void testSharedManagerLoss(const std::filesystem::path &peer, const bool pause) {
+        using namespace ngc;
+        const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
+        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
+        const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
+        require(manager.powerOn(authority) && manager.start(authority, {{"G90 G64 P0.001\nG1 X5 F60\n", "loss.ngc"}}, {}),
+            "start Machine before peer loss");
+        waitForMachine(manager, [](const auto &s) {
+            return s.trajectoryPlanning.windows.activations && s.trajectoryBackendVelocity > 0.01;
+        }, "live Machine window");
+        if (pause) {
+            require(manager.feedHold(authority), "queue Feed Hold before loss");
+            waitForMachine(manager, [](const auto &s) { return s.status == SimulationStatus::Paused; }, "paused Machine");
+        }
+        const auto lost = waitForMachine(manager, [](const auto &s) {
+            return s.powerState == MachinePowerState::Unavailable && s.status == SimulationStatus::Error;
+        }, "Machine peer loss");
+        require(lost.machineActivity == MachineActivity::Unavailable && !lost.trajectoryPlanning.windows.fence
+            && !manager.resume(authority) && !manager.resetBackendFault(authority) && !manager.powerOff(authority)
+            && !manager.powerOn(authority) && manager.snapshot().powerState == MachinePowerState::Unavailable,
+            "peer loss must be terminal without a successful fence");
+        manager.join();
+        const auto terminal = manager.snapshot();
+        require(terminal.powerState == MachinePowerState::Unavailable && !terminal.hasActiveMotion
+            && terminal.programOperation == ProgramOperationPresentation::Failed, "final snapshot must preserve peer loss after join");
+    }
+
     void testConfiguredMachineSessionRunsThroughIpcExecutor(
         const std::filesystem::path &peer,
         const bool realtime) {
@@ -728,99 +935,7 @@ namespace {
                     && !powered.simulationDiagnostics.has_value(),
                 "IPC Machine session should be powered without mock diagnostics");
 
-        require(manager.home(*machineAuthority),
-                "configured IPC Machine session should accept homing");
-        auto homed = manager.snapshot();
-        for (auto attempt = 0; attempt < 60'000
-             && homed.status != ngc::SimulationStatus::Completed
-             && homed.status != ngc::SimulationStatus::Error; ++attempt) {
-            std::this_thread::sleep_for(1ms);
-            homed = manager.snapshot();
-        }
-        require(homed.status == ngc::SimulationStatus::Completed,
-                homed.error.empty()
-                    ? "configured IPC Machine homing should complete"
-                    : homed.error);
-        require(static_cast<std::size_t>(std::popcount(homed.homedJoints))
-                    == configuration->joints.size(),
-                "configured IPC Machine homing should mark every joint homed");
-
-        const auto xAxis = std::ranges::find(
-            configuration->axes, ngc::Machine::Axis::X,
-            &ngc::AxisConfiguration::axis);
-        require(xAxis != configuration->axes.end(),
-                "configured IPC Machine jog should find X");
-        const auto xJoint = std::ranges::find(
-            configuration->joints, xAxis->joints.front(),
-            &ngc::JointConfiguration::id);
-        require(xJoint != configuration->joints.end(),
-                "configured IPC Machine jog should find the X joint");
-        const auto jogLeaseTicks = static_cast<std::uint32_t>(std::ceil(
-            configuration->pendant.velocity.leaseDuration
-            / configuration->simulation.servoPeriod));
-        constexpr ngc::JogId jog = 700;
-        const ngc::StartContinuousJogRequest jogRequest {
-            .id = 701,
-            .jog = jog,
-            .target = {
-                ngc::JogTargetType::JointGroup,
-                ngc::AxisId::X,
-                static_cast<ngc::JointMask>(
-                    ngc::JointMask {1} << xJoint->id),
-            },
-            .signedVelocity = -0.5,
-            .limits = {
-                xAxis->maxVelocity,
-                std::min(xAxis->maxAcceleration,
-                         configuration->jogging.acceleration),
-                std::min(xJoint->maxJerk, configuration->jogging.jerk),
-            },
-            .stopLimits = {
-                xAxis->maxVelocity,
-                xAxis->maxAcceleration,
-                xJoint->maxJerk,
-            },
-            .travel = {
-                xAxis->minimum,
-                xAxis->maximum,
-                true,
-            },
-            .leaseTicks = jogLeaseTicks,
-        };
-        require(manager.startJog(
-                    *machineAuthority, ngc::ControlRequest {jogRequest}),
-                "configured IPC Machine session should accept a post-home jog");
-        for (ngc::RequestId request = 702; request < 722; ++request) {
-            std::this_thread::sleep_for(5ms);
-            if (!manager.renewJog(*machineAuthority, request, jog)) {
-                const auto failed = manager.snapshot();
-                require(false, std::format(
-                    "configured IPC Machine session should queue post-home jog "
-                    "renewal {}, status={}, jogging={}, reason={}, error={}",
-                    request, static_cast<int>(failed.status), failed.jogging,
-                    failed.lastJogStopReason.has_value()
-                        ? static_cast<int>(*failed.lastJogStopReason) : -1,
-                    failed.error));
-            }
-        }
-        require(manager.stopJog(*machineAuthority, 722, jog),
-                "configured IPC Machine session should accept the post-home jog stop");
-        auto jogged = manager.snapshot();
-        for (auto attempt = 0; attempt < 10'000
-             && jogged.jogging
-             && jogged.status != ngc::SimulationStatus::Error; ++attempt) {
-            std::this_thread::sleep_for(1ms);
-            jogged = manager.snapshot();
-        }
-        require(jogged.status != ngc::SimulationStatus::Error,
-                jogged.error.empty()
-                    ? "configured IPC Machine post-home jog should not fail"
-                    : jogged.error);
-        require(jogged.lastJogStopReason
-                    == ngc::JogStopReason::RequestedStop,
-                "configured IPC Machine post-home jog should remain leased until stopped");
-        require(jogged.machinePosition.x < homed.machinePosition.x,
-                "configured IPC Machine post-home jog should move X");
+        homeAndJog(manager, *machineAuthority, *configuration);
 
         auto simulationAuthority =
             manager.simulateFromMachine(*machineAuthority);
@@ -1538,6 +1653,14 @@ sub _tool_change[#tool_number] {
 
 int main(const int argc, char **argv) {
     try {
+        if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
+            testSharedManagerLoss(argv[1], false);
+            testSharedManagerLoss(argv[1], true);
+            testSharedMachineManager(argv[1]);
+            std::cout << "Machine IPC window manager passed\n";
+
+            return 0;
+        }
         if (argc == 3 && std::string_view(argv[2]) == "--windows-only") {
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesLegacy(argv[1]);
@@ -1555,7 +1678,7 @@ int main(const int argc, char **argv) {
                     && (std::string_view(argv[2]) == "--realtime"
                         || std::string_view(argv[2])
                             == "--simulated-udp-only")),
-            "ngc_ipc_tests requires the peer executable path and optional --realtime, --windows-only or --simulated-udp-only");
+            "ngc_ipc_tests requires the peer executable path and optional --realtime, --window-manager, --windows-only or --simulated-udp-only");
         const std::filesystem::path peer = argv[1];
         if (argc == 3
             && std::string_view(argv[2])

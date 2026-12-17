@@ -570,14 +570,18 @@ in addition to the epoch fence.
 Linux Machine IPC uses ABI 13 for both modes. A fresh connection binds the
 mapping, session, mode and independently resolved servo period before Running.
 Legacy remains the default. Only the hardware-free test peer accepts explicit
-shared connections. The session keeps one stable motion endpoint across power
+shared connections. The Linux manager's explicit `SharedMachinePeerForTesting`
+constructor selects that peer independently of Simulation and omits the
+physical backend configuration. The session keeps one stable motion endpoint across power
 cycles and acquires the connection-specific window backend at epoch start.
 The peer's sole NRT publisher services legacy ingress, independent demand and
 window traffic against one hosted core. Keep ordinary and window snapshot
 consumers separate. Count only core events toward delivery dependencies.
 An item overtaken by epoch closure can settle its wire index without earning
 execution credit. Invalidate unresolved ownership on peer loss and retain
-terminal Unavailable.
+terminal Unavailable. The last sample can retain the pre-loss position and
+velocity for diagnostics. An Unavailable snapshot must never advertise active
+motion, including after the timed observation thread drains and joins.
 
 One chain owns the planner through acknowledged handoff. Keep logical command completion
 separate from marker activation, ticket return and interpreter closure.

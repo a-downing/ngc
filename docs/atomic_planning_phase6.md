@@ -2,7 +2,7 @@
 
 [Architecture](atomic_planning_windows.md) / [Protocol](atomic_planning_protocol.md) / [Phase 5](atomic_planning_phase5.md)
 
-[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. Earlier sections describe the boundaries at their respective stages.
+[Stage 6.8a](#stage-68a-live-linux-machine-connection) introduces live ABI 13. [Stage 6.8b](#stage-68b-hardware-free-machine-manager) exercises it through the Linux session manager. Earlier sections describe the boundaries at their respective stages.
 
 ## Stage 6.1 portable transport contract
 
@@ -225,7 +225,7 @@ Run `ctest --test-dir build -R '^ngc_ipc_window_tests$' --output-on-failure`. Th
 
 The portable pool and transport tests still supply deterministic interleavings, including blocked individual channels and both terminal observation orders. These in-process tests and Simulation provide no Linux process or scheduling evidence.
 
-### Remaining Stage 6.8 boundaries
+### Remaining Stage 6.8 boundaries after 6.8a
 
 - Exercise the manager's asynchronous snapshot owner and complete service lifecycle with explicit shared selection in a hardware-free host. Include homing, jogging, probes, queued Hold and Resume at restart, and terminal Unavailable during a paused operation.
 - Add deterministic cross-process interruption points around Finish, failure latch and fence forwarding. Cover frontend disappearance during private upload, backend loss with blocked delivery and shutdown during active protection. Verify independent return observations and both terminal observation orders under forced pressure.
@@ -248,3 +248,43 @@ The same three failures occurred before and after the change. The suites stop at
 - `ngc_physical_backend_tests` expects a fake startup Stop reply with control status 1 to fail. The current Huanyang write-control path checks transaction success and payload length without testing that status byte. Device semantics were not validated.
 
 These failures remain open. No existing assertion, physical behavior or Simulation timing was changed to obtain the IPC results.
+
+## Stage 6.8b hardware-free Machine manager
+
+The manager lifecycle forms one independently testable boundary. The same [MachineSessionManager](../src/include/machine/MachineSessionManager.h) owns command admission, asynchronous observations and operation release across service motion, timed programs and power transitions. These cases use the existing ABI 13 peer. Forced transport interleavings and configured RT scheduling need separate fixtures.
+
+### Selection and observation
+
+Construct the Linux manager with `SharedMachinePeerForTesting` and a loaded Machine configuration. Supply the explicit path to `ngc_ipc_test_peer.exe`. This constructor replaces the physical executable, omits the physical configuration and selects shared mode with ordinary scheduling. It retains the configured Machine file, fingerprint calculation and servo period. Select Machine control authority before power-on. Ordinary construction keeps Machine on legacy execution. Simulation selection remains independent.
+
+During a timed operation the manager's observation thread alone drains the execution snapshot mailbox and timing ring. The program thread services ordered window delivery and the separate stationary evidence. A live position or a stopped sample alone cannot release an epoch. After peer loss the final observation drain can still return the last moving sample. The manager preserves that historical observation and suppresses the active-motion flag whenever power is Unavailable. This does not certify stationary motion or successful shutdown.
+
+### Cross-process regression coverage
+
+Run `ctest --test-dir build -R '^ngc_ipc_window_manager_tests$' --output-on-failure`. The [tests](../src/IpcTests.cpp) launch independent hardware-free processes.
+
+- A Program with 1,000 source lines uses G64 P0.0001 so the planner receives enough retained primitive sections for a moving cut. After the first commit a test callback sets the prepared pump budget to zero. Demand, commands, ordered observations, timing and the peer servo continue. The test requires a partial supply rest, queues Feed Hold, restores the planning budget and checks that the acknowledged hold prevents restart. Queued Resume must produce restart activation, the final endpoint, a completed fence and no live tickets.
+- During MDI the asynchronous motion snapshot must match the new planning epoch. Continuous execution then hands off to the peer's triggered probe. A subsequent Program receives queued Stop during motion. Its partial endpoint and stopped fence must settle before power-off. After power-on the new peer homes all joints, runs a leased jog through renewal and requested stop, then completes another shared Program. The jog fixture derives its lease ticks from the Machine servo period.
+- Two peers exit on a timer. Each test first observes active shared motion. One also requires acknowledged Feed Hold before loss. Both reject Resume, reset and power transitions, retain Unavailable through join and receive no successful fence. The active case reproduced a stale active-motion flag after the final drain before the snapshot fix.
+
+### Remaining Stage 6.8 boundaries
+
+1. Add deterministic cross-process interruption points around Finish, the failure latch and fence forwarding. Exercise frontend disappearance during private upload, backend loss with blocked delivery and shutdown during active protection. Force independent return progress and both terminal observation orders under pressure. The manager's planning pause and timed peer exits do not control those transport interleavings.
+2. Validate shared execution separately on a configured Linux RT host, including locked memory and deadline faults. The optional legacy `--realtime` run cannot establish shared acceptance. Keep physical selection disabled.
+
+### Linux Release verification
+
+Two consecutive final Clang/Ninja Release runs passed 18 of 21 permitted entries each. Run the following command twice with loopback access for the simulated UDP responder.
+
+```bash
+ctest --test-dir build -E '^ngc_mesa_backend_configuration$' --output-on-failure
+```
+
+| Test | First run | Second run |
+| --- | ---: | ---: |
+| `ngc_ipc_window_manager_tests` | 50.26 s | 50.27 s |
+| `ngc_ipc_window_tests` | 9.66 s | 9.65 s |
+| `ngc_ipc_tests` | 42.70 s | 42.70 s |
+| Complete permitted suite | 110.36 s | 110.40 s |
+
+All three IPC suites passed both times. The failures matched the Stage 6.8a assertions in `ngc_tests` (Simulation snapshot timing), `ngc_mesa_tests` (following-error fixture) and `ngc_physical_backend_tests` (Huanyang startup Stop response). Those executables still stop at their first failure. No new failures appeared. These runs used ordinary Linux scheduling. No configured RT run, physical Mesa execution, hardware operation or commissioning was performed.
