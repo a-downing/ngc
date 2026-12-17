@@ -12,6 +12,7 @@
 #include "machine/ProductionExecutorCore.h"
 #include "machine/TrajectoryPlanner.h"
 
+#include <chrono>
 #include <format>
 #include <iostream>
 #include <stdexcept>
@@ -1723,6 +1724,79 @@ namespace {
         plan->activations.resize(2 * normal);
 
         return plan;
+    }
+
+    void setDuration(AxisPolynomialSpan &span, double duration) {
+        span.duration = duration;
+        span.inverseDuration = 1 / duration;
+        span.inverseDurationSquared = span.inverseDuration * span.inverseDuration;
+        span.inverseDurationCubed = span.inverseDurationSquared * span.inverseDuration;
+    }
+
+    // Replace the first normal packet. Keep the other packets and their
+    // associations, including the independent alternative, intact.
+    void constantMotion(const Plan &plan, const std::vector<double> &durations, unsigned markers, double parameter) {
+        auto &chunk = std::get<PlanChunk>(plan->items.front());
+        auto polynomial = chunk.normalMotion[0];
+        chunk.normalMotion.size = 0;
+        const auto base = plan->window->id * 1000;
+        for (const double duration : durations) {
+            polynomial.id = base + chunk.normalMotion.size;
+            setDuration(polynomial, duration);
+            check(chunk.normalMotion.push(polynomial), "constant motion size");
+        }
+
+        const auto index = chunk.normalMotion.size - 1;
+        chunk.markers.size = 0;
+        const auto input = plan->inputs.front();
+        plan->inputs.erase(plan->inputs.begin(), plan->inputs.begin() + 2);
+        plan->inputs.insert(plan->inputs.begin(), markers, input);
+        plan->activations.erase(plan->activations.begin(), plan->activations.begin() + 2);
+        for (auto &activation : plan->activations) {
+            activation.input = activation.input - 2 + markers;
+        }
+        plan->activations.insert(plan->activations.begin(), markers, TimedCommandActivation{});
+        for (unsigned i = 0; i < markers; ++i) {
+            check(chunk.markers.push({base + i, index, parameter}), "coincident markers");
+            plan->activations[i] = {i, polynomial.id, 0, base + i, parameter};
+        }
+    }
+
+    void roundedSeam(const Fixture &f, bool over) {
+        constexpr double tick = 0.001;
+        constexpr double tiny = 0x1p-64;
+        check(tick - tiny == tick && tick + 16 * tiny > tick, "lost residual decrements");
+        auto first = timed(f, 1, 1, tick);
+        constantMotion(first, {tick, tiny}, 1, 1);
+        auto next = timed(f, 1, 0, tick, 2);
+        auto &chunk = std::get<PlanChunk>(next->items.front());
+        chunk.stopTail[0].id = 3000;
+        std::vector<double> durations(16, tiny);
+        durations.insert(durations.end(), {tick, tick});
+        constantMotion(next, durations, over ? 256 : 255, 0);
+
+        auto core = executor(tick);
+        auto &pool = *core->windowPool();
+        const auto a = submit(pool, first, f.planner);
+        core->servoTick();
+        reply(pool, a, Status::Ok, first);
+        reply(pool, a, Status::Activated, first);
+        const auto n = submit(pool, next, f.planner);
+        core->servoTick();
+        const auto events = effects(*core);
+        const auto count = std::ranges::count_if(events, [](const auto &e) {
+            return std::holds_alternative<ExecutionMarkerReached>(e.effect);
+        });
+        check(count <= 256, "rounded moving seam emitted 257 markers");
+        reply(pool, n, over ? Status::WorkCapacity : Status::Ok, next);
+        reply(pool, a, Status::Retired, first);
+        check(pool.returned(a) && pool.returned(n) == over && !core->currentSnapshot().faultCode, "rounded seam returns");
+        if (over) {
+            check(count == 3 && observe(*core).phase == WindowPhase::SupplyHeld, "trusted alternative after excess");
+        } else {
+            reply(pool, n, Status::Activated, next);
+            check(count == 256 && core->currentSnapshot().activeSpan == 2017, "zero residual still owns next entry");
+        }
     }
 
     void epochFences(const Fixture &f) {
@@ -3886,6 +3960,387 @@ namespace {
         }
     };
 
+    // All durations in these routes are integer multiples of 2^-17 s.
+    // A millisecond covers 131 whole units. For any nonempty intersection
+    // slide the left edge to the first touched polynomial's right endpoint.
+    constexpr double unit = 0x1p-17;
+    using Route = std::vector<const PlanChunk *>;
+
+    Pool::Work referenceWork(const Route &route, bool prefix = false, bool suffix = false) {
+        struct Interval {
+            unsigned start;
+            unsigned end;
+            unsigned markers;
+            bool transition;
+        };
+        std::vector<Interval> path;
+        Pool::Work peak;
+        unsigned time = 0;
+        const auto add = [&](const AxisPolynomialSpan &span, unsigned markers, bool transition) {
+            const auto length = static_cast<unsigned>(span.duration / unit);
+            check(length && length * unit == span.duration, "exact reference time grid");
+            path.push_back({time, time + length, markers, transition});
+            time += length;
+        };
+        const auto evaluate = [&] {
+            for (const auto &edge : path) {
+                const unsigned start = prefix ? 0 : suffix ? time - std::min(time, 131u) : edge.end;
+                Pool::Work work;
+                for (const auto &interval : path) {
+                    if (interval.start <= start + 131 && start <= interval.end) {
+                        ++work.intervals;
+                        work.transitions += interval.transition;
+                        work.markers += interval.markers;
+                    }
+                }
+                peak.intervals = std::max(peak.intervals, work.intervals);
+                peak.transitions = std::max(peak.transitions, work.transitions);
+                peak.markers = std::max(peak.markers, work.markers);
+                if (prefix || suffix) {
+                    break;
+                }
+            }
+        };
+
+        for (const auto *chunk : route) {
+            for (unsigned i = 0; i < chunk->normalMotion.size; ++i) {
+                add(chunk->normalMotion[i], std::ranges::count(chunk->markers, i, &ExecutionMarker::span),
+                    i + 1 == chunk->normalMotion.size);
+            }
+            if (!suffix) {
+                const auto branch = time;
+                const auto count = path.size();
+                for (const auto &span : chunk->stopTail) {
+                    add(span, 0, false);
+                }
+                evaluate();
+                time = branch;
+                path.resize(count);
+            }
+        }
+        evaluate();
+
+        return peak;
+    }
+
+    Route route(const Plan &plan, bool alternative = true) {
+        Route chunks;
+        for (const auto &item : plan->items) {
+            chunks.push_back(&std::get<PlanChunk>(item));
+        }
+        if (alternative && plan->window->alternative) {
+            for (const auto &chunk : plan->window->alternative->chunks) {
+                chunks.push_back(&chunk);
+            }
+        }
+
+        return chunks;
+    }
+
+    void covers(Pool::Work bound, Pool::Work actual) {
+        check(bound.intervals >= actual.intervals && bound.transitions >= actual.transitions
+            && bound.markers >= actual.markers && !actual.outputs, "descriptor undercounts exact closed interval");
+    }
+
+    void traversalLimits(const Fixture &f) {
+        check(Pool::Work{64, 8, 256, 32}.fits(), "abstract exact work");
+        const auto verify = [&](const Plan &plan, bool fits) {
+            check(referenceWork(route(plan)).fits() == fits, "reference traversal boundary");
+            Pool pool(17, 0.001);
+            PeerFixture peer;
+            const auto expected = fits ? Status::Ok : Status::WorkCapacity;
+            const auto h = submit(pool, plan, f.planner, expected);
+            const auto remote = peer.stage(plan);
+            check(peer.finish(remote) == expected, "peer traversal boundary");
+            if (!fits) {
+                check(pool.cancel(h) == Status::Ok && peer.finish(remote, true) == Status::Ok, "cancel excess");
+                return;
+            }
+            for (auto *writer : {&pool, &peer.pool}) {
+                check(writer->admit(boundary(plan)) == Status::Ok, "reference admission");
+                const auto &d = *writer->readyDescriptor();
+                covers(d.prefix, referenceWork(route(plan), true));
+                covers(d.normalSuffix, referenceWork(route(plan, false), false, true));
+                check(writer->revoke(d.handle), "reference release");
+            }
+        };
+        for (unsigned extra : {0u, 1u}) {
+            verify(timed(f, 4, 4 + extra, unit), !extra);
+            auto markers = timed(f, 1, 1, unit);
+            constantMotion(markers, {unit}, 254 + extra, 1);
+            verify(markers, !extra);
+            auto tail = timed(f, 1, 0, unit);
+            constantMotion(tail, std::vector<double>(48 + extra, unit), 0, 0);
+            auto &stop = std::get<PlanChunk>(tail->items.front()).stopTail;
+            setDuration(stop[0], unit);
+            for (unsigned j = 1; j < 16; ++j) {
+                auto span = stop[0];
+                span.id += j;
+                check(stop.push(span), "tail size");
+            }
+            verify(tail, !extra);
+
+            // Exercise eviction before and after an interior burst.
+            std::vector<double> durations(80, 256 * unit);
+            durations.insert(durations.end(), 62 + extra, unit);
+            durations.insert(durations.end(), 70, 256 * unit);
+            auto rolling = timed(f, 1, 0, unit);
+            constantMotion(rolling, durations, 1, 1);
+            verify(rolling, !extra);
+        }
+
+        for (const auto duration : {std::nextafter(0.001, 0.0), 0.001, std::nextafter(0.001, 1.0)}) {
+            auto core = executor();
+            const auto plan = timed(f, 2, 0, duration);
+            submit(*core->windowPool(), plan, f.planner);
+            core->servoTick();
+            const auto &s = core->currentSnapshot();
+            check(s.activeChunk == (duration > 0.001 ? 1 : 2) && (duration != 0.001 || s.spanProgress == 0)
+                && (duration >= 0.001 || s.spanProgress > 0), "endpoint or residual timing");
+        }
+    }
+
+    enum class Seam { Fit, Intervals, Transitions, Markers, Snapshot };
+
+    std::pair<Plan, Plan> denseSeam(const Fixture &f, Seam scenario) {
+        auto first = timed(f, 1, 1, 144 * unit);
+        auto &chunk = std::get<PlanChunk>(first->items.front());
+        chunk.markers[0].parameter = first->activations[0].parameter = 1;
+        setDuration(first->window->alternative->chunks[0].normalMotion[0], unit);
+        const unsigned normal = scenario == Seam::Transitions || scenario == Seam::Snapshot ? 7 : 6;
+        auto next = timed(f, normal, 1, unit, 2);
+        constantMotion(next, std::vector<double>(62 - normal + (scenario == Seam::Intervals || scenario == Seam::Snapshot), unit),
+            254 - 2 * normal + (scenario == Seam::Markers), 0);
+
+        return {first, next};
+    }
+
+    void checkSeam(const Plan &first, const Plan &next, const std::vector<WindowEvent> &events, const WindowSnapshot &snapshot, bool accepted) {
+        auto selected = route(first, !accepted);
+        if (accepted) {
+            const auto successor = route(next);
+            selected.insert(selected.end(), successor.begin(), successor.end());
+        }
+        unsigned index = 0;
+        for (const auto *chunk : selected) {
+            check(std::get<ChunkAccepted>(events.at(index++).effect).chunk == chunk->id, "ordered chunk entry");
+            for (const auto &marker : chunk->markers) {
+                const auto &actual = std::get<ExecutionMarkerReached>(events.at(index++).effect);
+                check(actual.marker == marker.id && actual.chunk == chunk->id && actual.parameter == marker.parameter
+                    && actual.span == chunk->normalMotion[marker.span].id, "ordered coincident marker");
+            }
+            const auto &decision = std::get<WindowDecision>(events.at(index++).effect);
+            const auto choice = chunk == selected.back() ? WindowChoice::Complete
+                : chunk == selected.front() && accepted ? WindowChoice::Successor
+                : chunk == selected[selected.size() - 2] ? WindowChoice::Alternative : WindowChoice::Internal;
+            check(decision.branch == chunk->branch && decision.choice == choice && decision.successor == (choice == WindowChoice::Successor ? 2 : 0)
+                && std::get<ChunkRetired>(events.at(index++).effect).chunk == chunk->id, "ordered choice and retirement");
+        }
+        const auto &rest = std::get<WindowRest>(events.at(index++).effect);
+        const auto zero = [](const MotionState &state) {
+            return !state.position.length() && !state.velocity.length() && !state.acceleration.length();
+        };
+        check(index == events.size() && index == (accepted ? 281 : 11) && rest.supply && zero(rest.commanded)
+            && snapshot.phase == WindowPhase::SupplyHeld && snapshot.window == (accepted ? 2 : 1)
+            && snapshot.execution.state == BackendState::Held && !snapshot.execution.faultCode
+            && snapshot.execution.lastBranch == selected.back()->branch && zero(snapshot.execution.commanded), "one stationary supply rest");
+    }
+
+    void traversalSeam(const Fixture &f, Seam scenario) {
+        const auto [first, next] = denseSeam(f, scenario);
+        const bool fit = scenario == Seam::Fit;
+        auto combined = route(first, false);
+        const auto successor = route(next);
+        combined.insert(combined.end(), successor.begin(), successor.end());
+        const auto peak = referenceWork(combined);
+        check(referenceWork(route(first)).fits() && referenceWork(successor).fits()
+            && peak.intervals == 64 + (scenario == Seam::Intervals) && peak.transitions == 8 + (scenario == Seam::Transitions)
+            && peak.markers == 256 + (scenario == Seam::Markers), "individually valid seam boundary");
+
+        auto core = executor();
+        auto &pool = *core->windowPool();
+        const auto a = submit(pool, first, f.planner);
+        core->servoTick();
+        const auto n = submit(pool, next, f.planner);
+        core->servoTick();
+        check(pool.returned(a) && pool.returned(n), "local seam returns");
+        checkSeam(first, next, effects(*core), observe(*core), fit);
+        reply(pool, a, Status::Ok, first);
+        reply(pool, a, Status::Activated, first);
+        reply(pool, n, fit ? Status::Ok : Status::WorkCapacity, next);
+        reply(pool, a, Status::Retired, first);
+        if (fit) {
+            reply(pool, n, Status::Activated, next);
+            reply(pool, n, Status::Retired, next);
+        }
+
+        ProxyFixture peer;
+        const auto initial = peer.upload(first);
+        peer.reply();
+        peer.core->servoTick();
+        peer.pump(3);
+        check(peer.take<Proxy::Disposition>().value.status == Status::Ok
+            && peer.take<Proxy::Disposition>().value.status == Status::Activated, "peer initial activation");
+        std::vector<WindowEvent> events{peer.take<WindowEvent>()};
+        const auto moving = peer.upload(next);
+        peer.reply();
+        peer.core->servoTick();
+        peer.pump(300);
+        check(peer.take<Proxy::Disposition>().value.status == (fit ? Status::Ok : Status::WorkCapacity), "peer seam admission");
+        for (unsigned i = 0; i < 4; ++i) {
+            events.push_back(peer.take<WindowEvent>());
+        }
+        if (fit) {
+            check(peer.take<Proxy::Disposition>().value.status == Status::Retired, "peer predecessor retirement");
+            check(peer.take<Proxy::Disposition>().value.status == Status::Activated, "peer moving activation");
+        }
+        while (!std::holds_alternative<WindowRest>(events.back().effect)) {
+            peer.pump();
+            events.push_back(peer.take<WindowEvent>());
+        }
+        check(peer.take<Proxy::Disposition>().value.status == Status::Retired, "peer final retirement");
+        WindowSnapshot snapshot;
+        check(peer.proxy.returned(initial) && peer.proxy.returned(moving) && peer.proxy.snapshot(snapshot), "peer returns and snapshot");
+        checkSeam(first, next, events, snapshot, fit);
+    }
+
+    void traversalPreflight(bool whole) {
+        TrajectoryLimits limits;
+        if (whole) {
+            limits.lookaheadDuration = std::numeric_limits<double>::infinity();
+        }
+        TrajectoryPlanner planner(limits, 8);
+        Coordinator owner(planner, {.referencePeriod = 100});
+        PreparedCommandId id = 0;
+        for (unsigned i = 1; i <= 8; ++i) {
+            check(owner.append(stationLine(i, id, 40)).value(), "marker traversal input");
+        }
+        check(owner.end({1, 9, 1}).has_value() && owner.solve() == Outcome::Pending, "private traversal solve");
+        auto result = owner.finish();
+        const auto &stats = planner.diagnostics().windows;
+        check(!owner.candidate() && stats.capacityRejections == 1, "traversal excess withheld");
+        if (whole) {
+            check(!result && result.error().message.contains("per-tick marker capacity exceeded")
+                && result.error().message.contains("allowed=256") && !stats.capacityRetries, "whole traversal diagnostic");
+            return;
+        }
+
+        for (unsigned retry = 0; retry < 5 && result == Outcome::Waiting; ++retry) {
+            check(owner.solve() == Outcome::Pending, "earlier traversal solve");
+            result = owner.finish();
+        }
+        check(result == Outcome::Candidate && stats.capacityRetries > 0 && stats.capacityRetries <= 5, "bounded traversal repartition");
+        const auto plan = owner.candidate();
+        const auto &packet = std::get<PlanChunk>(plan->items.front());
+        check(plan->window->alternative && plan->window->id > 1 && packet.id > 1 && packet.normalMotion[0].id > 1
+            && packet.markers[0].id > id && plan->window->normalExit.velocity.length() > 0, "fresh moving traversal retry");
+    }
+
+    // Eight completions with one more chunk entered. The last touch
+    // leaves both fixed arrays to scan during snapshot publication.
+    std::pair<Plan, Plan> snapshotSeam(const Fixture &f) {
+        auto [first, next] = denseSeam(f, Seam::Snapshot);
+        auto &stop = *next->window->alternative;
+        auto &chunk = stop.chunks.front();
+        chunk.markers[1].parameter = stop.activations[1].parameter = 0;
+        setDuration(chunk.normalMotion[0], 256 * unit);
+        for (unsigned i = 1; i < MAX_NORMAL_SPANS_PER_CHUNK; ++i) {
+            auto span = chunk.normalMotion[0];
+            span.id = 3000 + i;
+            check(chunk.normalMotion.push(span), "full normal array");
+        }
+        for (unsigned i = 1; i < MAX_STOP_SPANS_PER_CHUNK; ++i) {
+            auto span = chunk.stopTail[0];
+            span.id = 4000 + i;
+            check(chunk.stopTail.push(span), "full tail array");
+        }
+
+        return {first, next};
+    }
+
+    // Time only the core call. Keep publication, verification and draining
+    // outside the sample and all clocks outside production code.
+    void traversalTiming(const Fixture &f, unsigned repetitions) {
+        if (repetitions > 1) {
+            std::cout << "case,samples,median_ns,max_ns\n";
+        }
+        for (std::string_view name : {"seam", "snapshot", "resume", "stop", "moving-stop", "emergency"}) {
+            const auto [first, next] = name == "snapshot" ? snapshotSeam(f)
+                : name == "moving-stop" ? std::pair{f.first, f.second} : denseSeam(f, Seam::Fit);
+            std::vector<long long> samples;
+            for (unsigned iteration = 0; iteration < repetitions; ++iteration) {
+                auto core = executor();
+                auto &pool = *core->windowPool();
+                const auto a = submit(pool, first, f.planner);
+                core->servoTick();
+                const auto n = submit(pool, next, f.planner);
+                if (name == "resume") {
+                    demand(*core, 2, ExecutorDemandMode::FeedHold);
+                    core->servoTick();
+                    check(core->currentSnapshot().state == BackendState::Held, "held before dense seam");
+                    demand(*core, 3, ExecutorDemandMode::Run);
+                } else if (name == "moving-stop") {
+                    for (unsigned i = 0; i < 500; ++i) {
+                        core->servoTick();
+                    }
+                    check(pool.ready() == n && core->currentSnapshot().commanded.velocity.length() > 0, "moving before Stop");
+                    demand(*core, 2, ExecutorDemandMode::Stop);
+                } else if (name == "stop" || name == "emergency") {
+                    core->serviceImmediate();
+                    check(pool.ready() == n, "ready before cancellation");
+                    demand(*core, 2, ExecutorDemandMode::Stop);
+                }
+                for (unsigned i = 1; i <= Core::CONTROL_CAPACITY; ++i) {
+                    check(core->trySubmit(FaultResetRequest{i}) == SubmitResult::Submitted, "timed ingress batch");
+                }
+
+                const auto start = std::chrono::steady_clock::now();
+                if (name == "emergency") {
+                    core->latchEmergencyStop();
+                } else {
+                    core->servoTick();
+                }
+                const auto elapsed = std::chrono::steady_clock::now() - start;
+                samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+
+                if (name == "snapshot") {
+                    const auto s = observe(*core);
+                    const auto events = effects(*core);
+                    check(pool.returned(a) && !pool.returned(n) && s.phase == WindowPhase::Alternative
+                        && s.execution.activeChunk == 10 && s.execution.spanProgress > 0 && s.execution.spanProgress < 1
+                        && s.execution.stopBranchRemainingSeconds == 16 && events.size() == 281
+                        && std::ranges::count_if(events, [](const auto &e) {
+                            return std::holds_alternative<ExecutionMarkerReached>(e.effect);
+                        }) == 256, "64 touches through active alternative");
+                    core->latchEmergencyStop();
+                } else if (name == "moving-stop") {
+                    check(core->currentSnapshot().state == BackendState::Holding && pool.returned(n), "moving Stop convergence");
+                    for (unsigned i = 0; i < 500 && !pool.returned(a); ++i) {
+                        core->servoTick();
+                    }
+                } else if (name == "seam" || name == "resume") {
+                    checkSeam(first, next, effects(*core), observe(*core), true);
+                } else {
+                    check(effects(*core).size() == 1 && core->outputState().safeOutputsRequired, "timed cancellation");
+                }
+                check(pool.returned(a) && pool.returned(n), "timed returns");
+                ExecutionEvent event;
+                unsigned replies = 0;
+                while (core->tryTakeEvent(event)) {
+                    if (const auto *reply = std::get_if<RequestCompleted>(&event)) {
+                        check(reply->request == ++replies && !reply->succeeded, "timed control reply");
+                    }
+                }
+                check(replies == Core::CONTROL_CAPACITY, "timed control count");
+            }
+            if (repetitions == 1) {
+                continue;
+            }
+            std::ranges::sort(samples);
+            std::cout << std::format("{},{},{},{}\n", name, samples.size(), samples[samples.size() / 2], samples.back());
+        }
+    }
+
     void peerEquivalent(const Fixture &f, const Plan &plan) {
         PeerFixture peer;
         Pool local(17, 0.001);
@@ -4462,8 +4917,14 @@ namespace {
     }
 }
 
-int main() {
+int main(int argc, char **argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--traversal-timing") {
+            traversalTiming(Fixture{}, 100);
+            return 0;
+        }
+        traversalPreflight(true);
+        traversalPreflight(false);
         sessionFenceOrder();
         overrideSealedIdle(false);
         overrideSealedIdle(true);
@@ -4521,6 +4982,13 @@ int main() {
         cursorStarvation(true);
         cursorStarvation(false);
         const Fixture fixture;
+        traversalTiming(fixture, 1);
+        traversalLimits(fixture);
+        for (auto scenario : {Seam::Fit, Seam::Intervals, Seam::Transitions, Seam::Markers}) {
+            traversalSeam(fixture, scenario);
+        }
+        roundedSeam(fixture, false);
+        roundedSeam(fixture, true);
         ownership(fixture);
         rejection(fixture);
         capacity(fixture);

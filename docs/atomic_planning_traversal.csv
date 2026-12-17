@@ -1,0 +1,7 @@
+case,samples,median_ns,max_ns
+seam,100,9578,32823
+snapshot,100,9858,14708
+resume,100,9678,12423
+stop,100,771,1804
+moving-stop,100,852,2414
+emergency,100,511,871

@@ -49,8 +49,19 @@ namespace ngc {
             Pool::Work prefix;
             Pool::Work suffix;
             double elapsed = 0;
+            double tick;
 
-            bool append(const double tick, const double duration, const Pool::Work work) {
+            explicit Traversal(double period) : tick(period) {
+                // A residual subtraction can round up even when a tiny
+                // duration leaves the residual unchanged. Before the first
+                // excess touch there are at most this many subtractions,
+                // each losing at most one spacing at the original period.
+                for (unsigned i = 0; i < Pool::Work::limits().intervals; ++i) {
+                    tick = std::nextafter(tick, std::numeric_limits<double>::infinity());
+                }
+            }
+
+            bool append(const double duration, const Pool::Work work) {
                 if (elapsed <= tick) {
                     prefix = prefix + work;
                 }
@@ -77,7 +88,7 @@ namespace ngc {
 
             // Both preflight and final admission include every independent
             // tail without extending the ordinary route through its padding.
-            std::optional<Pool::Work> packet(const PlanChunk &chunk, double tick) {
+            std::optional<Pool::Work> packet(const PlanChunk &chunk) {
                 std::array<Pool::Work, MAX_NORMAL_SPANS_PER_CHUNK> work{};
                 for (const auto &marker : chunk.markers) {
                     ++work[marker.span].markers;
@@ -85,13 +96,13 @@ namespace ngc {
                 for (unsigned i = 0; i < chunk.normalMotion.size; ++i) {
                     work[i].intervals = 1;
                     work[i].transitions = i + 1 == chunk.normalMotion.size;
-                    if (!append(tick, chunk.normalMotion[i].duration, work[i])) {
+                    if (!append(chunk.normalMotion[i].duration, work[i])) {
                         return suffix;
                     }
                 }
                 auto fault = *this;
                 for (const auto &span : chunk.stopTail) {
-                    if (!fault.append(tick, span.duration, {1})) {
+                    if (!fault.append(span.duration, {1})) {
                         return fault.suffix;
                     }
                 }
@@ -151,7 +162,7 @@ namespace ngc {
             auto branch = d.predecessor;
             std::unordered_set<SpanId> spans;
             std::unordered_set<ExecutionMarkerId> markers;
-            Traversal path;
+            Traversal path(tick);
             const auto count = d.normal.chunks + d.alternative.chunks;
             for (unsigned i = 0; i < count; ++i) {
                 const auto &chunk = chunks[i];
@@ -190,7 +201,7 @@ namespace ngc {
                     return Status::Invalid;
                 }
 
-                if (path.packet(chunk, tick)) {
+                if (path.packet(chunk)) {
                     return Status::WorkCapacity;
                 }
                 auto tailState = previous;
@@ -290,11 +301,11 @@ namespace ngc {
 
             return excess("scheduled output", work.outputs, maximum.outputs);
         };
-        Traversal path;
+        Traversal path(tick);
         Work suffix;
         for (std::size_t i = 0; i < count; ++i) {
             const auto &chunk = i < plan.items.size() ? std::get<PlanChunk>(plan.items[i]) : stop->chunks[i - plan.items.size()];
-            if (auto overflow = path.packet(chunk, tick)) {
+            if (auto overflow = path.packet(chunk)) {
                 return std::unexpected(workError(*overflow));
             }
             if (i + 1 == plan.items.size()) {
