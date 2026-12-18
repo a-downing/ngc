@@ -294,9 +294,9 @@ namespace ngc {
         return true;
     }
 
-    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand, WindowWorkerOptions worker)
+    WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand, WindowPlanningCoordinator::WorkerSlot &slot)
         : m_backend(backend), m_planner(planner), m_demand(demand), m_stats(planner.m_diagnostics.windows),
-          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}, std::move(worker)), m_accounting(m_stats), m_epoch(epoch), m_ended(planner.windowSize() != 0) { }
+          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}, {}, &slot), m_accounting(m_stats), m_epoch(epoch), m_ended(planner.windowSize() != 0) { }
 
     WindowExecution::~WindowExecution() {
         cancel();
@@ -575,7 +575,7 @@ namespace ngc {
         return true;
     }
 
-    WindowExecution::Result WindowExecution::pump() {
+    WindowExecution::Result WindowExecution::pump(bool inputReady) {
         if (m_protection || m_abandoning || m_pending || m_leaving || m_restartSubmitted || m_error) {
             return false;
         }
@@ -591,7 +591,7 @@ namespace ngc {
         }
         // Classification belongs to the next service pass, after commands
         // and ordered observations have had an opportunity to supersede it.
-        const auto outcome = m_coordinator.solve();
+        const auto outcome = m_coordinator.solve(inputReady);
         m_pending = outcome == WindowPlanningCoordinator::Outcome::Pending;
 
         return false;

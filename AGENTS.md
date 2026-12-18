@@ -562,8 +562,10 @@ the effect at selected packet entry. Continuous normal motion remains
 quintic and event-free. Local and peer writers independently verify payload,
 limits, PVA, IDs, route structure, capacity and traversal before publication.
 Retain exact inputs until activation. A revoked attempt spends physical
-IDs without advancing logical coverage. Synchronous and worker scheduling
-share these rules.
+IDs without advancing logical coverage. A single reusable session worker
+computes private candidates for all ordinary exact and continuous motion.
+The session classifies each result after ordered observations, owns promotion
+and publication, and quiesces outstanding work before releasing the planner.
 
 Drain service effects and await a servo-acknowledged stationary handoff
 before window execution. Drain all window tickets and ordered route effects

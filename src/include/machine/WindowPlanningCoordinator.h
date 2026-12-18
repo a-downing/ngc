@@ -1,5 +1,6 @@
 #pragma once
 
+#include <condition_variable>
 #include <functional>
 
 #include "machine/PlanningWindowBackend.h"
@@ -7,17 +8,28 @@
 
 namespace ngc {
     struct WindowWorkerOptions {
-        bool enabled = false;
         // Test synchronization only. Runs on the worker, outside all session locks.
         std::function<void(WindowFailureScope, bool completed, const std::atomic<bool> &cancelled)> checkpoint{};
         std::function<void()> timingCheckpoint{};
     };
 
-    // NRT owner for one continuous chain. The driver retains stream sequencing,
+    // NRT owner for one exact window or continuous chain. The driver retains stream sequencing,
     // protected messages and publication. The planner is exclusively borrowed
     // through the chain so service items share its epoch and ID allocator.
     class WindowPlanningCoordinator {
+        struct Worker;
     public:
+        // One session-owned thread survives stationary handoffs between chains.
+        class WorkerSlot {
+            friend class WindowPlanningCoordinator;
+            std::unique_ptr<Worker> worker;
+        public:
+            WindowWorkerOptions hooks;
+            std::condition_variable *completion = nullptr;
+            WorkerSlot();
+            ~WorkerSlot();
+        };
+
         using Pool = PlanningWindowPool;
         using Plan = std::shared_ptr<const PlannedExecution>;
         enum class Outcome { Waiting, Pending, Candidate, Obsolete, Exhausted, Closed };
@@ -39,7 +51,7 @@ namespace ngc {
             unsigned markers = Pool::MARKERS;
         };
 
-        explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker = {});
+        explicit WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker = {}, WorkerSlot *slot = nullptr);
         ~WindowPlanningCoordinator();
         WindowPlanningCoordinator(const WindowPlanningCoordinator &) = delete;
         WindowPlanningCoordinator &operator=(const WindowPlanningCoordinator &) = delete;
@@ -51,7 +63,7 @@ namespace ngc {
 
         // Solve or submit, then drain decisions and controls before finish.
         // No result (including an error) can be acted on before finish.
-        Outcome solve();
+        Outcome solve(bool inputReady = false);
         bool ready() const;
         void cancelSolve();
         std::expected<Outcome, Failure> finish();
@@ -102,6 +114,7 @@ namespace ngc {
         bool m_closed = false;
         bool m_alternative = false;
         bool m_dirty = false;
+        std::size_t m_nextSearch = 0;
         bool m_solving = false;
         WindowFailureTarget m_solveTarget{};
         bool m_obsolete = false;
@@ -118,9 +131,9 @@ namespace ngc {
         std::optional<std::string> m_streamFailure;
         std::optional<std::string> m_failure;
 
-        struct Worker;
-        WindowWorkerOptions m_options;
-        std::unique_ptr<Worker> m_worker;
+        WorkerSlot m_local;
+        WorkerSlot &m_slot;
+        std::unique_ptr<Worker> &m_worker;
         using Result = std::expected<std::unique_ptr<PlannedExecution>, std::string>;
         void collect(TrajectoryPlanner &planner, Result result, double seconds);
         void receive();

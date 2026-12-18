@@ -22,11 +22,11 @@ def matrix(path, count):
 
 def compare(path):
     base = matrix(Path("docs/atomic_planning_79_coverage.csv"), 48)
-    new = matrix(path, 32)
-    check(set(new) == {(f, t, "sync" if m == "shared" else m)
+    new = matrix(path, 16)
+    check(set(new) == {(f, t, "worker")
                       for f, t, m in base if m != "legacy"}, "unexpected trial set")
     for (fixture, rate, mode), row in new.items():
-        for prior in ("legacy", "shared" if mode == "sync" else "worker"):
+        for prior in ("legacy", "shared", "worker"):
             key = fixture, rate, prior
             old = base[key]
             check(row.keys() == old.keys(), (path, key, "schema"))

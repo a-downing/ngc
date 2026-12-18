@@ -12,7 +12,7 @@ parser.add_argument("--root", required=True, type=Path)
 parser.add_argument("action", choices=["prepare", "run", "collect", "controls"])
 parser.add_argument("--fixtures", nargs="+", default=["1001", "section", "1002_3d", "adaptive", "adaptive_pockets", "linear", "gentle", "3600", "100k"])
 parser.add_argument("--rates", nargs="+", default=["50"])
-parser.add_argument("--modes", nargs="+", choices=["sync", "worker"], default=["sync", "worker"])
+parser.add_argument("--modes", nargs="+", choices=["worker"], default=["worker"])
 args = parser.parse_args()
 root = args.root.resolve()
 fixtures = root / "fixtures"
@@ -49,7 +49,7 @@ if args.action == "controls":
         shutil.copytree(fixtures / "autoload", trial / "autoload")
         for file in ("machine.toml", "tool_table.txt"):
             shutil.copyfile(fixtures / file, trial / file)
-        result = subprocess.run([root / "probe", "test.nc", "50", "sync"], cwd=trial,
+        result = subprocess.run([root / "probe", "test.nc", "50", "worker"], cwd=trial,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, text=True)
         (trial / "log").write_text(result.stdout)
         print(name, digest, result.returncode, result.stdout)

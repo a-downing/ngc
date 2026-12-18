@@ -26,16 +26,11 @@ def edit(name, *pairs):
 
 
 edit("WindowPlanningCoordinator.cpp",
-     ("try {\n                    if (options.checkpoint)", """bench::begin(int(work.target.scope), work.planner.m_preparedChainEnded, work.planner.m_windowTimingPieces);
+     ("try {\n                    if (options.checkpoint)", """bench::begin(work.planner.m_preparedChain ? int(work.target.scope) : -1, !work.planner.m_preparedChain || work.planner.m_preparedChainEnded, work.planner.m_preparedChain ? work.planner.m_windowTimingPieces : 1);
                 try {
                     if (options.checkpoint)"""),
+     ("worker.wake.release();", 'bench::mark("posted");\n            worker.wake.release();'),
      ("work.seconds =", "bench::finish();\n                work.seconds ="),
-     ("auto result = m_planner.compileOne(true);", """bench::begin(-1, true, 1);
-            auto result = m_planner.compileOne(true);
-            bench::finish();"""),
-     ("auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);", """bench::begin(int(m_solveTarget.scope), m_ended, m_planner.m_windowTimingPieces);
-        auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
-        bench::finish();"""),
      ("++m_stats.obsoleteCandidates;", 'bench::mark("discard");\n            ++m_stats.obsoleteCandidates;'),
      ("++m_stats.solves;", """bench::mark("solve", long(seconds * 1e9), result && *result, m_obsolete);
         ++m_stats.solves;"""),
@@ -109,7 +104,6 @@ program = program[:i] + """
     if (mdi) {
         std::get<1>(programs.back()) = "<MDI>";
     }
-    WindowWorkerOptions options{.enabled = argv[3] == "worker"sv};
     std::unique_ptr<MachineSessionManager> owner;
     if (ipc) {
         const std::filesystem::path peer = std::getenv("PEER");
@@ -117,9 +111,9 @@ program = program[:i] + """
             return 2;
         }
         owner = std::make_unique<MachineSessionManager>(MachinePeerForTesting{
-            .executable = peer, .deferPlanningAfterCommit = [&] { return starve.load(); }, .worker = options}, *configuration);
+            .executable = peer, .deferPlanningAfterCommit = [&] { return starve.load(); }}, *configuration);
     } else {
-        owner = std::make_unique<MachineSessionManager>(*configuration, options);
+        owner = std::make_unique<MachineSessionManager>(*configuration);
     }
     auto &worker = *owner;
     const auto authority = ipc ? worker.selectControlTarget(MachineControlTarget::Machine).value() : worker.state().authority;
@@ -130,6 +124,13 @@ program = program[:i] + """
     bool resumed = false;
     bool released = false;
 """ + program[j:]
+program = program.replace("    bool sent = false;", """    long polls = 0, snapshotTime = 0, longestSnapshot = 0;
+    bool sent = false;""").replace("        const auto snapshot = worker.snapshot();", """        const auto beforeSnapshot = bench::now();
+        const auto snapshot = worker.snapshot();
+        const auto elapsed = bench::now() - beforeSnapshot;
+        snapshotTime += elapsed;
+        longestSnapshot = std::max(longestSnapshot, elapsed);
+        ++polls;""")
 program = program.replace("        if (snapshot.status == SimulationStatus::Paused) {", """
         if (starve && snapshot.supplyHeld) {
             bench::mark("release");
@@ -155,6 +156,7 @@ program = program.replace("        if (snapshot.status == SimulationStatus::Paus
             resumed = true;""")
 program = program.replace("std::chrono::milliseconds(sparse ? 5000 : 10)", """std::chrono::microseconds(control || starve ? 250 : sparse ? 500000 : 10000)""")
 program = program.replace("    worker.join();\n    const auto finalSnapshot", """    bench::mark("visible");
+    bench::mark("snapshots", polls, snapshotTime, longestSnapshot);
     const bool resumedStopped = stop && worker.resume(authority);
     worker.join();
     const auto finalSnapshot""")

@@ -76,7 +76,16 @@ namespace {
         return {.epoch = 1, .sequence = i, .chain = 1, .commands = {line}, .pieces = geometry->pieces, .nominalDuration = 8};
     }
 
+    void awaitPlanning(const PreparedTrajectoryExecutionDriver &driver) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (driver.planning()) {
+            check(std::chrono::steady_clock::now() < deadline, "driver planning timeout");
+            std::this_thread::yield();
+        }
+    }
+
     struct DriverFixture {
+        bool asynchronous = false;
         explicit DriverFixture(TrajectoryLimits limits = {}) : driver(sim, demand, forward, feedback, cancelled, limits, 2) { }
 
         SimulationExecutor sim{0.001, MachineConfiguration{}};
@@ -125,6 +134,9 @@ namespace {
         }
 
         void service(bool pump = true, bool expectFailure = false) {
+            if (!asynchronous) {
+                awaitPlanning(driver);
+            }
             driver.serviceBackend([](const ExecutionEvent &) {}, [&](const SelectedExecutionEffect &effect) {
                 tracker.observeSelected(effect);
                 if (!driver.planningDiagnostics().windows.chain) {
@@ -192,7 +204,7 @@ namespace {
         std::atomic<bool> escaped{false};
 
         WindowWorkerOptions block(WindowFailureScope target, bool after) {
-            return {true, [this, target, after](WindowFailureScope scope, bool completed, const std::atomic<bool> &) {
+            return {[this, target, after](WindowFailureScope scope, bool completed, const std::atomic<bool> &) {
                 if (scope == target && completed == after) {
                     reached.release();
                     if (!release.try_acquire_for(std::chrono::seconds(5))) {
@@ -203,7 +215,7 @@ namespace {
         }
     };
 
-    void workerControl(WindowFailureScope target, bool hold, bool duringTiming = false) {
+    void workerControl(WindowFailureScope target, bool hold, bool duringTiming = false, bool exact = false) {
         WorkerGate gate;
         DriverFixture f;
         auto options = gate.block(target, hold);
@@ -218,6 +230,16 @@ namespace {
                 }
             };
         }
+        if (!exact && options.checkpoint) {
+            options.checkpoint = [block = std::move(options.checkpoint), initial = true](auto scope, bool completed, const auto &cancel) mutable {
+                if (initial) {
+                    initial = !completed;
+                    return;
+                }
+                block(scope, completed, cancel);
+            };
+        }
+        f.asynchronous = true;
         f.driver.configureWindowWorker(std::move(options));
         f.start();
         SessionCommandQueue commands;
@@ -304,9 +326,8 @@ namespace {
         return state.position.length() == 0 && stationary(state);
     }
 
-    void modalCompletionOrder(bool worker) {
+    void modalCompletionOrder() {
         SimulationSession simulation;
-        simulation.session.driver().configureWindowWorker({.enabled = worker});
         auto &session = simulation.session;
         ExecutionSnapshot snapshot{};
         for (bool mdi : {false, true}) {
@@ -478,7 +499,16 @@ namespace {
         throw std::runtime_error(session.driver().activity());
     }
 
-    std::vector<std::uint64_t> camRecovery(bool starve) {
+    struct CamHistory {
+        std::vector<std::uint64_t> activations;
+        std::vector<std::uint64_t> completions;
+
+        bool operator==(const CamHistory &) const = default;
+    };
+
+    CamHistory camRecovery(bool starve) {
+        CamHistory history;
+        unsigned n87830 = 0;
         MachineConfiguration configuration;
         auto &limits = configuration.trajectory;
         limits.rapidSpeed = 3.33 * 60;
@@ -555,8 +585,10 @@ sub _tool_change[#tool_number] {
             // Leave the fifteenth normal route resident without a successor.
             // No scheduler delay or race with a worker is needed to reach S.
             const bool delay = starve && !withheld && stats.chain && stats.commits == 15 + stats.terminalRests;
-            const bool refill = stats.chain && stats.activations > stats.terminalRests && stats.activations <= 15 + stats.terminalRests
-                && stats.activations == stats.commits && !stats.supplyRests && !delay;
+            // Give every moving exit except the chosen one a committed
+            // successor. Terminal routes need clock progress to retire.
+            const bool refill = !delay && stats.remainingAlternative > 0 && !session.driver().supplyHeld()
+                && stats.activations == stats.commits;
             withheld |= delay;
             if (!refill) {
                 runtime.advanceImmediate(delay ? 10.0 : 0.005);
@@ -565,7 +597,16 @@ sub _tool_change[#tool_number] {
             }
             runtime.endpoint().tryTakeSnapshot(snapshot);
             const auto result = session.serviceProgramOperation(snapshot, false, delay ? 0 : 64, [] { return true; },
-                [](auto update) { update(); }, [&](const auto &, const ExecutionItem &item, const auto &captured, auto) {
+                [&](auto update) {
+                    update();
+                    if (stats.markers > history.activations.size()) {
+                        const auto &active = session.presentationTracker().snapshot().activePresentation.activeBlocks;
+                        history.activations.push_back(active.empty() ? 0 : active.back().id);
+                        if (!active.empty() && active.back().text.contains("N87830")) {
+                            check(++n87830 == 1, "duplicate N87830 activation");
+                        }
+                    }
+                }, [&](const auto &, const ExecutionItem &item, const auto &captured, auto) {
                     if (const auto *move = std::get_if<TriggeredMove>(&item)) {
                         ++probes;
                         check(pauses == 1 && runtime.configureSyntheticInput(move->moveId,
@@ -595,7 +636,7 @@ sub _tool_change[#tool_number] {
             if (result.update.state == ProgramOperationState::Completed) {
                 check(pauses == 1 && probes == 2 && !view.spindleRunning, "CAM ordered tool change and spindle stop");
                 {
-                    check(observed == starve && continued != starve && stats.markers == 2234
+                    check(stats.supplyRests == unsigned(starve) && observed == starve && continued != starve && stats.markers == 2234
                         && stats.restartActivations == stats.supplyRests && stats.enteredChunks == stats.completedChunks
                         && !stats.liveTickets && stats.fence == EpochResult::Completed, "CAM route and settlement");
                 }
@@ -607,18 +648,19 @@ sub _tool_change[#tool_number] {
                 (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
                 check(session.powerOff(), "power off CAM session");
 
-                std::vector<std::uint64_t> order;
+                check(n87830 == 1 && history.activations.size() == stats.markers, "CAM selected activation history");
                 for (const auto &block : view.completedBlocks) {
-                    order.push_back(block.id);
+                    history.completions.push_back(block.id);
                 }
 
-                return order;
+                return history;
             }
         }
         throw std::runtime_error(std::format("CAM recovery did not finish, starve {} commits {} active {} queued {} {}", starve, stats.commits, snapshot.activeChunk, snapshot.queuedExecutionItems, session.driver().activity()));
     }
 
     void sessionRecovery(bool stopDuringSolve) {
+        WorkerGate gate;
         SimulationSession simulation;
         auto &session = simulation.session;
         std::string program = "G20 G91 G64 P0.0001\nM3 S500\nG1 F60\n";
@@ -632,13 +674,16 @@ sub _tool_change[#tool_number] {
         bool paused = false;
         bool supplied = false;
         double rest = 0;
-        session.driver().setPlanningProgressCallback([&] {
-            if (stopDuringSolve && !queued && session.driver().supplyHeld()) {
-                queued = session.coordinator().commands().tryPush(Stop{});
-            }
-        });
+        if (stopDuringSolve) {
+            session.driver().configureWindowWorker(gate.block(WindowFailureScope::Restart, false));
+        }
         ExecutionSnapshot snapshot{};
         for (unsigned i = 0; i < 20000; ++i) {
+            if (stopDuringSolve && !queued && gate.reached.try_acquire()) {
+                queued = session.coordinator().commands().tryPush(Stop{});
+                gate.release.release();
+                check(queued && !gate.escaped, "Stop queued during restart");
+            }
             // Withhold NRT service for the entire resident route.
             simulation.advance(snapshot, session.driver().windowOutstanding() ? 12.0 : 0.01);
             const auto result = simulation.service(snapshot);
@@ -1105,6 +1150,7 @@ sub _tool_change[#tool_number] {
         DriverFixture f;
         f.untilMoving();
         if (partial) {
+            awaitPlanning(f.driver);
             f.driver.serviceBackend();
             for (unsigned i = 0; i < 10 && !f.driver.hasPendingPublication(); ++i) {
                 f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {});
@@ -1170,13 +1216,27 @@ sub _tool_change[#tool_number] {
     }
 
     using Coordinator = WindowPlanningCoordinator;
+
+    void awaitResult(Coordinator &owner) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!owner.ready()) {
+            check(std::chrono::steady_clock::now() < deadline, "planning worker timeout");
+            std::this_thread::yield();
+        }
+    }
+
+    auto collectResult(Coordinator &owner) {
+        awaitResult(owner);
+
+        return owner.finish();
+    }
     using Outcome = Coordinator::Outcome;
 
     Coordinator::Plan initial(Coordinator &owner) {
         for (unsigned i = 1; i <= 4; ++i) {
             check(owner.append(lineSlice(i)).value(), "retain input");
         }
-        check(owner.solve() == Outcome::Pending && !owner.candidate() && owner.finish().value() == Outcome::Candidate,
+        check(owner.solve() == Outcome::Pending && !owner.candidate() && collectResult(owner).value() == Outcome::Candidate,
             "private initial solve");
         check(owner.solve() == Outcome::Waiting, "no descendant before activation");
 
@@ -1198,7 +1258,7 @@ sub _tool_change[#tool_number] {
 
     void workerException() {
         TrajectoryPlanner planner{{}, 2};
-        Coordinator owner(planner, {}, {true, [](WindowFailureScope, bool, const std::atomic<bool> &) {
+        Coordinator owner(planner, {}, {[](WindowFailureScope, bool, const std::atomic<bool> &) {
             throw std::runtime_error("injected worker failure");
         }});
         for (unsigned i = 1; i <= 4; ++i) {
@@ -1210,7 +1270,7 @@ sub _tool_change[#tool_number] {
             check(std::chrono::steady_clock::now() < deadline, "worker exception timeout");
             std::this_thread::sleep_for(std::chrono::microseconds(50));
         }
-        const auto result = owner.finish();
+        const auto result = collectResult(owner);
         check(!result && result.error().target.scope == WindowFailureScope::Epoch && !owner.candidate(),
             "worker exception surfaces through epoch protection");
     }
@@ -1230,7 +1290,7 @@ sub _tool_change[#tool_number] {
                 std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
 
-            return owner.finish();
+            return collectResult(owner);
         };
         for (unsigned i = 1; i <= 4; ++i) {
             check(owner.append(lineSlice(i)).value(), "worker initial geometry");
@@ -1275,7 +1335,7 @@ sub _tool_change[#tool_number] {
         }
         check(owner.solve() == Outcome::Pending, "post initial worker input");
         wait();
-        check(owner.finish() == Outcome::Candidate, "collect first window");
+        check(collectResult(owner) == Outcome::Candidate, "collect first window");
         const auto first = owner.candidate();
         check(owner.bindUpload(activated(first).handle) && owner.observe(activated(first)), "first activation");
         for (unsigned i = 5; i <= 8; ++i) {
@@ -1287,10 +1347,10 @@ sub _tool_change[#tool_number] {
         gate.release.release();
         wait();
         if (alternative) {
-            check(owner.observe(fork(first)) && owner.finish() == Outcome::Obsolete && !owner.candidate(),
+            check(owner.observe(fork(first)) && collectResult(owner) == Outcome::Obsolete && !owner.candidate(),
                 "ordered Alternative supersedes a ready result");
         } else {
-            check(owner.finish() == Outcome::Candidate, "collect successor before B");
+            check(collectResult(owner) == Outcome::Candidate, "collect successor before B");
             const auto next = owner.candidate();
             auto activation = activated(next);
             activation.handle = {1, 1, 2};
@@ -1299,7 +1359,7 @@ sub _tool_change[#tool_number] {
         }
         check(!gate.escaped && owner.solve() == Outcome::Pending, "post from selected stopped cursor");
         wait();
-        check(owner.finish() == Outcome::Candidate && owner.recovery()->window->id == 3
+        check(collectResult(owner) == Outcome::Candidate && owner.recovery()->window->id == 3
             && !owner.bindUpload({1, 0, 3}, 1), "ready recovery cannot consume unverified rest");
         owner.close();
         check(owner.solve() == Outcome::Closed && !owner.recovery(), "teardown releases private recovery");
@@ -1314,7 +1374,7 @@ sub _tool_change[#tool_number] {
             check(owner.append(lineSlice(i)).value(), "later input");
         }
         check(owner.end({1, 9, 1}).has_value(), "end after later input");
-        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "successor");
+        check(owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Candidate, "successor");
         const auto n = owner.candidate();
         check(n->window->predecessor == a->window->id && n->window->alternative, "moving predecessor");
         check(owner.bindUpload(activated(n).handle) && !owner.candidate(), "bind successor once");
@@ -1330,7 +1390,7 @@ sub _tool_change[#tool_number] {
             check(owner.solve() == Outcome::Waiting && owner.observe(activated(n)), "decision awaiting activation");
         }
         check(owner.selectedAlternative() && !owner.observe(fork(n)), "irreversible selection");
-        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "private solve from second stop");
+        check(owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Candidate, "private solve from second stop");
         const auto recovery = owner.recovery();
         check(recovery && !owner.candidate() && recovery->window->chainEnded && !recovery->window->predecessor
             && std::get<PlanChunk>(recovery->items.front()).predecessorBranch == n->window->alternative->chunks.back().branch,
@@ -1363,9 +1423,10 @@ sub _tool_change[#tool_number] {
         check(owner.append(lineSlice(5)).value() && owner.append(lineSlice(6)).value()
             && owner.end({1, 7, 1}).has_value(), "later slices and end retained");
         check(owner.solve() == Outcome::Pending, "speculate from B");
+        awaitResult(owner);
         std::optional<Pool::Handle> late;
         if (!pending) {
-            check(owner.finish().value() == Outcome::Candidate && owner.candidate()->window->id == 2,
+            check(collectResult(owner).value() == Outcome::Candidate && owner.candidate()->window->id == 2,
                 "unpublished successor");
             late = writer.reserve(owner.candidate(), activated(owner.candidate()).id).value();
             check(owner.bindUpload(*late) && writer.stage(*late, 0) == Status::Ok, "private successor upload");
@@ -1378,14 +1439,14 @@ sub _tool_change[#tool_number] {
             }
         }
         check(owner.selectedAlternative() && !owner.candidate(), "executor selected alternative");
-        check(planner.diagnostics().windows.obsoleteCandidates == 1, "discarded speculation counted once");
         if (pending) {
-            check(owner.finish().value() == Outcome::Obsolete, "discard late solve");
+            check(collectResult(owner).value() == Outcome::Obsolete, "discard late solve");
         } else {
             check(owner.solve() == Outcome::Waiting && writer.cancel(*late) == Status::Ok && owner.cancelled(*late),
                 "obsolete writer must quiesce before recovery");
         }
-        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "solve from predicted rest");
+        check(planner.diagnostics().windows.obsoleteCandidates == 1, "discarded speculation counted once");
+        check(owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Candidate, "solve from predicted rest");
         const auto recovery = owner.recovery();
         check(recovery && !owner.candidate() && recovery->window->id == 3 && recovery->window->throughSlice == 6
             && recovery->window->chainEnded && (recovery->window->entry.position - stop.rest.position).length() < 1e-8
@@ -1438,7 +1499,7 @@ sub _tool_change[#tool_number] {
         }
         check(owner.end({1, 6, 1}).has_value() && !owner.end({1, 7, 1}), "end owned once");
         if (more) {
-            check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate
+            check(owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Candidate
                 && owner.recovery()->window->normalExit.position.x == 40, "later slice extends selected route");
         } else {
             check(owner.solve() == Outcome::Exhausted && !owner.recovery(), "no empty restart");
@@ -1458,15 +1519,16 @@ sub _tool_change[#tool_number] {
             check(owner.append(std::move(slice)).value(), "failure fixture append");
         }
         check(owner.solve() == Outcome::Pending, "pending failure");
+        awaitResult(owner);
         if (obsolete) {
             check(owner.observe(fork(a)), "alternative while result pending");
         }
-        const auto result = owner.finish();
+        const auto result = collectResult(owner);
         if (invalidInput) {
             check(!result && result.error().target.scope == WindowFailureScope::Epoch && result.error().message.contains("no curve"), "invalid input survives moving entry closure");
         } else if (obsolete) {
-            check(result && *result == Outcome::Obsolete && planner.diagnostics().windows.obsoleteFailures == 1,
-                "discard obsolete capacity failure");
+            check(result && *result == Outcome::Obsolete && planner.diagnostics().windows.obsoleteCandidates == 1,
+                "discard obsolete result before capacity checks");
         } else {
             check(!result && result.error().target.scope == WindowFailureScope::Moving
                 && result.error().target.predecessor == a->window->id && result.error().message.contains("command capacity"), "current capacity failure");
@@ -1474,7 +1536,7 @@ sub _tool_change[#tool_number] {
         check(!owner.candidate(), "failed candidate stays private");
         if (!obsolete && !invalidInput) {
             check(owner.observe(fork(a)) && owner.solve() == Outcome::Pending, "late selection permits recovery after moving failure");
-            const auto recovered = owner.finish();
+            const auto recovered = collectResult(owner);
             check(recovered || recovered.error().target.scope == WindowFailureScope::Restart,
                 "recovery uses S after a stale moving failure");
         }
@@ -1494,7 +1556,7 @@ sub _tool_change[#tool_number] {
         check(owner.end({.epoch = 1, .sequence = 9, .chain = 1}).has_value(), "bounded chain end");
         for (unsigned i = 0; i < 7; ++i) {
             check(owner.solve() == Outcome::Pending, "capacity retry solves privately");
-            const auto result = owner.finish();
+            const auto result = collectResult(owner);
             const auto &stats = planner.diagnostics().windows;
             if (!result) {
                 check((wholeChain || impossible) && result.error().target.scope == WindowFailureScope::Initial
@@ -1537,10 +1599,10 @@ sub _tool_change[#tool_number] {
 
     void gentleWorker() {
         const auto geometry = gentleGeometry(2100);
-        const auto solve = [&](bool worker, bool cancel) -> Coordinator::Plan {
+        const auto solve = [&](bool cancel) -> Coordinator::Plan {
             WorkerGate gate;
             unsigned checks = 0;
-            WindowWorkerOptions options{.enabled = worker};
+            WindowWorkerOptions options;
             if (cancel) {
                 options.timingCheckpoint = [&] {
                     if (++checks == 256) {
@@ -1579,14 +1641,14 @@ sub _tool_change[#tool_number] {
                     "cancel at first check without publishing or advancing to the next batch");
                 return {};
             }
-            check(owner.finish() == Outcome::Candidate && owner.candidate(), "dense worker verified result");
+            check(collectResult(owner) == Outcome::Candidate && owner.candidate(), "dense worker verified result");
 
             return owner.candidate();
         };
 
-        solve(true, true);
-        const auto reference = solve(false, false);
-        const auto result = solve(true, false);
+        solve(true);
+        const auto reference = solve(false);
+        const auto result = solve(false);
         check(!result->window->alternative && result->items.size() == reference->items.size()
             && result->completesThrough == reference->completesThrough && result->activations.size() == 2100
             && result->activations.size() == reference->activations.size(), "identical dense route coverage");
@@ -1628,7 +1690,7 @@ sub _tool_change[#tool_number] {
             .pieces = std::move(geometry.pieces)}).value() && owner.end({1, 2, 1}).has_value(), "retain gentle chain");
         for (unsigned attempt = 0; attempt <= 5; ++attempt) {
             check(owner.solve() == Outcome::Pending, "bounded gentle search");
-            const auto result = owner.finish();
+            const auto result = collectResult(owner);
             const auto &stats = planner.diagnostics().windows;
             if (!over) {
                 const auto plan = owner.candidate();
@@ -1673,7 +1735,7 @@ sub _tool_change[#tool_number] {
             }
             if (sequence <= 65) {
                 if (sequence == 65) {
-                    check(old.solve() == Outcome::Pending && old.finish().value() == Outcome::Waiting,
+                    check(old.solve() == Outcome::Pending && collectResult(old).value() == Outcome::Waiting,
                         "old history cannot advance before the next slice");
                 }
                 auto copy = slice;
@@ -1686,16 +1748,17 @@ sub _tool_change[#tool_number] {
                 }
             }
             check(owner.append(std::move(slice)).value(), "retain dense slice");
-            const auto outcome = owner.solve();
-            check(outcome == Outcome::Waiting || (outcome == Outcome::Pending && owner.finish().value() == Outcome::Waiting),
+            const auto outcome = owner.solve(true);
+            check(outcome == Outcome::Waiting || (outcome == Outcome::Pending && collectResult(owner).value() == Outcome::Waiting),
                 "gentle open chain must wait for a verified cut");
         }
         check(owner.end({1, sequence + 1, 1}).has_value() && owner.solve() == Outcome::Pending
-            && owner.finish().value() == Outcome::Candidate, "gentle terminal solve");
+            && collectResult(owner).value() == Outcome::Candidate, "gentle terminal solve");
         const auto plan = owner.candidate();
         const auto &stats = planner.diagnostics().windows;
         check(plan && plan->items.size() == 33 && !plan->window->alternative && plan->activations.size() == commands.size()
             && (plan->window->normalExit.position - std::get<MoveLine>(commands.back().command).to()).length() < 1e-8 && stats.peakMessages == 66
+            && stats.unsuccessfulSearches > 0 && stats.unsuccessfulSearches <= 16
             && stats.peakTimingPieces == 8397 && stats.peakCommands == 4265 && !stats.capacityRetries,
             "terminal result covers the full dense chain once");
     }
@@ -1711,13 +1774,16 @@ sub _tool_change[#tool_number] {
             check(owner.append(lineSlice(i)).value(), "retain later records");
         }
         check(stats.peakCommands == initialRecords, "promotion releases four original slices");
-        check(owner.solve() == Outcome::Pending && owner.finish().value() == Outcome::Candidate, "overlapping candidate");
+        check(owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Candidate, "overlapping candidate");
         check(stats.peakCommands == 28 && !stats.capacityRejections, "post-solve command pressure before pool reservation");
         auto later = lineSlice(9);
         check(!owner.append(std::move(later)).value() && !later.commands.empty(), "candidate backpressure preserves inspection");
         std::weak_ptr<const PlannedExecution> abandoned = owner.candidate();
-        check(owner.observe(fork(a)) && abandoned.expired() && owner.append(std::move(later)).value(),
-            "alternative drops private candidate and admits inspected slice");
+        const auto handle = activated(owner.candidate()).handle;
+        check(owner.bindUpload(handle) && owner.observe(fork(a)) && abandoned.expired(), "alternative drops moving candidate");
+        check(!owner.append(std::move(later)).value() && !later.commands.empty() && owner.solve() == Outcome::Waiting,
+            "obsolete upload blocks read-ahead until disposition");
+        check(owner.cancelled(handle) && owner.append(std::move(later)).value(), "settlement releases inspected slice");
 
         TrajectoryPlanner limited{{}, 2};
         Coordinator bounded(limited, {.entryCommands = 4});
@@ -1725,7 +1791,7 @@ sub _tool_change[#tool_number] {
             check(bounded.append(lineSlice(i)).value(), "exact entry command budget");
         }
         check(bounded.solve() == Outcome::Pending, "candidate budget checked after solve");
-        const auto failed = bounded.finish();
+        const auto failed = collectResult(bounded);
         check(!failed && failed.error().target.scope == WindowFailureScope::Initial
             && failed.error().message.contains("candidate command capacity") && !bounded.candidate(),
             "candidate must fit as future active history");
@@ -1771,7 +1837,7 @@ sub _tool_change[#tool_number] {
         check(owner.solve() == Outcome::Waiting && owner.end({1, 65, 1}).has_value(), "below two targets");
         const auto &stats = planner.diagnostics().windows;
         check(owner.solve() == Outcome::Pending, "terminal marker solve");
-        const auto result = owner.finish();
+        const auto result = collectResult(owner);
         if (!over) {
             const auto plan = owner.candidate();
             check(result == Outcome::Candidate && plan && !plan->window->alternative && plan->activations.size() == Pool::MARKERS
@@ -1785,7 +1851,7 @@ sub _tool_change[#tool_number] {
             return;
         }
 
-        check(result == Outcome::Waiting && owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate,
+        check(result == Outcome::Waiting && owner.solve() == Outcome::Pending && collectResult(owner) == Outcome::Candidate,
             "earlier proved moving cut after terminal excess");
         const auto plan = owner.candidate();
         const auto &window = *plan->window;
@@ -1798,7 +1864,7 @@ sub _tool_change[#tool_number] {
         check(plan->activations.size() + stop.activations.size() + std::ranges::count(stop.remainder.commands, true,
             &PreparedCommandRecord::presentationActivation) == id, "both ranges and exact S remainder preserve activation ownership");
         check(owner.bindUpload(activated(plan).handle) && owner.observe(activated(plan)) && owner.observe(fork(plan))
-            && owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate, "solve from selected S");
+            && owner.solve() == Outcome::Pending && collectResult(owner) == Outcome::Candidate, "solve from selected S");
         const auto restart = owner.recovery();
         check(restart && !restart->window->alternative && (restart->window->entry.position - stop.rest.position).length() < 1e-8
             && std::abs(restart->window->normalExit.position.x - 512) < 1e-8
@@ -1812,24 +1878,25 @@ sub _tool_change[#tool_number] {
         for (unsigned i = 1; i <= 4; ++i) {
             check(owner.append(stationLine(i, id, i == 3 ? 64 : 1)).value(), "append dense successor");
         }
-        check(owner.solve() == Outcome::Pending && owner.finish() == Outcome::Candidate, "first moving plan fits");
+        check(owner.solve() == Outcome::Pending && collectResult(owner) == Outcome::Candidate, "first moving plan fits");
         const auto a = owner.candidate();
         check(owner.bindUpload(activated(a).handle) && owner.observe(activated(a)) && owner.end({1, 5, 1}).has_value()
             && owner.solve() == Outcome::Pending, "private moving solve");
         const auto &stats = planner.diagnostics().windows;
-        check(stats.capacityRejections == 1 && !owner.candidate(), "moving excess withheld");
+        awaitResult(owner);
+        check(!owner.candidate(), "moving excess withheld");
         if (obsolete) {
-            check(owner.observe(fork(a)) && owner.finish() == Outcome::Obsolete && stats.obsoleteCandidates == 1,
+            check(owner.observe(fork(a)) && collectResult(owner) == Outcome::Obsolete && stats.obsoleteCandidates == 1,
                 "alternative selection discards obsolete excess");
         } else {
-            const auto result = owner.finish();
+            const auto result = collectResult(owner);
             check(!result && result.error().target.scope == WindowFailureScope::Moving
                 && result.error().target.predecessor == a->window->id && result.error().message.contains("allowed=3")
                 && owner.observe(fork(a)), "current moving excess names predecessor until late selection");
         }
         check(owner.solve() == Outcome::Pending, "recovery from S has its own budget");
-        const auto result = owner.finish();
-        check(!result && result.error().target.scope == WindowFailureScope::Restart && stats.capacityRejections == 2
+        const auto result = collectResult(owner);
+        check(!result && result.error().target.scope == WindowFailureScope::Restart && stats.capacityRejections == (obsolete ? 1u : 2u)
             && !owner.recovery(), "fresh recovery excess inhibits restart");
     }
 
@@ -1860,7 +1927,7 @@ sub _tool_change[#tool_number] {
         PreparedCommandId id = 0;
         check(owner.append(stationLine(1, id, 257, true)).value() && owner.end({1, 2, 1}).has_value()
             && owner.solve() == Outcome::Pending, "coincident activation solve");
-        const auto result = owner.finish();
+        const auto result = collectResult(owner);
         const auto &stats = planner.diagnostics().windows;
         check(!result && result.error().message.contains("within emitted span")
             && result.error().message.contains("required=257 allowed=256") && !stats.capacityRetries
@@ -1888,7 +1955,7 @@ sub _tool_change[#tool_number] {
 
         const auto &stats = planner.diagnostics().windows;
         check(stats.peakCommands == 5481 && owner.solve() == Outcome::Pending, "nine active records plus four later groups");
-        const auto result = owner.finish();
+        const auto result = collectResult(owner);
         if (originalBudget) {
             check(!result && result.error().target.scope == WindowFailureScope::Moving
                 && result.error().message.contains("command capacity exceeded: required=16432 allowed=16384")
@@ -3444,11 +3511,10 @@ sub _tool_change[#tool_number] {
     enum class ProbeControl { Stop, HoldAfterContact, ContactDuringHold };
 
     template<typename Runtime>
-    void probeHandoff(bool worker, ProbeControl action) {
+    void probeHandoff(ProbeControl action) {
         Runtime runtime;
         auto &core = *runtime.core;
         MachineSession session(MachineConfiguration{}.unit, InterpretationMode::MachineRun, runtime, {});
-        session.driver().configureWindowWorker({.enabled = worker});
         check(session.powerOn(), "probe handoff power");
         const auto program = "G20 G90\nM3 S500\nG38.3 X1 F60\nG64 P0.001\nG1 X2\nM5\nM2\n";
         check(session.beginExecutionEpoch(StartProgram{.programs = {{program, "probe-handoff.ngc"}}}, {}).has_value(), "probe handoff epoch");
@@ -5047,7 +5113,7 @@ sub _tool_change[#tool_number] {
             check(owner.append(stationLine(i, id, 40)).value(), "marker traversal input");
         }
         check(owner.end({1, 9, 1}).has_value() && owner.solve() == Outcome::Pending, "private traversal solve");
-        auto result = owner.finish();
+        auto result = collectResult(owner);
         const auto &stats = planner.diagnostics().windows;
         check(!owner.candidate() && stats.capacityRejections == 1, "traversal excess withheld");
         if (whole) {
@@ -5058,7 +5124,7 @@ sub _tool_change[#tool_number] {
 
         for (unsigned retry = 0; retry < 5 && result == Outcome::Waiting; ++retry) {
             check(owner.solve() == Outcome::Pending, "earlier traversal solve");
-            result = owner.finish();
+            result = collectResult(owner);
         }
         check(result == Outcome::Candidate && stats.capacityRetries > 0 && stats.capacityRetries <= 5, "bounded traversal repartition");
         const auto plan = owner.candidate();
@@ -5967,16 +6033,17 @@ int main(int argc, char **argv) {
             streamedWindows(Fixture{}, 31);
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--decision15") {
+            check(camRecovery(false) == camRecovery(true), "CAM ordered activations and completions");
+            return 0;
+        }
         traversalPreflight(true);
         traversalPreflight(false);
-        modalCompletionOrder(false);
-        modalCompletionOrder(true);
+        modalCompletionOrder();
         sessionFenceOrder();
-        for (bool worker : {false, true}) {
-            for (auto action : {ProbeControl::Stop, ProbeControl::HoldAfterContact, ProbeControl::ContactDuringHold}) {
-                probeHandoff<CoreRuntime>(worker, action);
-                probeHandoff<RemoteRuntime>(worker, action);
-            }
+        for (auto action : {ProbeControl::Stop, ProbeControl::HoldAfterContact, ProbeControl::ContactDuringHold}) {
+            probeHandoff<CoreRuntime>(action);
+            probeHandoff<RemoteRuntime>(action);
         }
         overrideSealedIdle(false);
         overrideSealedIdle(true);
@@ -5991,6 +6058,8 @@ int main(int argc, char **argv) {
             workerControl(target, true);
         }
         workerControl(WindowFailureScope::Initial, false, true);
+        workerControl(WindowFailureScope::Initial, false, false, true);
+        workerControl(WindowFailureScope::Initial, true, false, true);
         workerException();
         readyWorkerAtDecision(false);
         readyWorkerAtDecision(true);

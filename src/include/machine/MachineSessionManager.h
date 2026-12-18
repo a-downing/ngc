@@ -387,7 +387,7 @@ public:
             const ngc::MachineConfiguration &configuration,
             const MachineControlTarget target = MachineControlTarget::Simulation,
             const bool useConfiguredMachineExecutor = false,
-            const MachinePeerForTesting *peer = nullptr, WindowWorkerOptions worker = {})
+            const MachinePeerForTesting *peer = nullptr)
         : m_deferPlanningAfterCommit(peer ? peer->deferPlanningAfterCommit : nullptr),
           m_runtime(configuration, useConfiguredMachineExecutor,
               peer),
@@ -402,8 +402,9 @@ public:
         m_controlAuthority.target = target;
         copyRuntimeTimingSnapshot();
         m_machineSession.presentationTracker().reset(sessionPresentation());
-        if (peer || target == MachineControlTarget::Simulation) {
-            m_machineSession.driver().configureWindowWorker(peer ? peer->worker : std::move(worker));
+        m_machineSession.driver().notifyPlanningCompletion(m_cv);
+        if (peer) {
+            m_machineSession.driver().configureWindowWorker(peer->worker);
         }
         m_machineSession.configureJogging(configuration.axes, configuration.joints);
         m_machineSession.configureHoming(
@@ -1695,7 +1696,6 @@ private:
     }
 
     void work() {
-        using clock = std::chrono::steady_clock;
         for(;;) {
             std::unique_lock lock(m_mutex);
             static_cast<void>(m_cv.wait_for(lock, std::chrono::milliseconds(16), [&] {
@@ -1872,21 +1872,6 @@ private:
                 m_snapshot.trajectoryContinuousCorrectionHistory=
                     m_machineSession.driver().lastContinuousCorrectionHistory();
             };
-            auto nextPlanningRefresh=clock::now();
-            m_machineSession.driver().setPlanningProgressCallback([&] {
-                const auto now=clock::now();
-                if(now<nextPlanningRefresh) return;
-                nextPlanningRefresh=now+std::chrono::milliseconds(16);
-                std::unique_lock snapshotLock(m_mutex,std::try_to_lock);
-                if(!snapshotLock.owns_lock()) return;
-                applyLatestTimedBackendSnapshot();
-                copyTimingSnapshot();
-            });
-            struct PlanningProgressReset {
-                ngc::PreparedTrajectoryExecutionDriver &driver;
-                ~PlanningProgressReset() { driver.setPlanningProgressCallback({}); }
-            } planningProgressReset{m_machineSession.driver()};
-
             // A fault event can precede the final drain and ownership handoff.
             bool backendFaulted = false;
             for(;;) {
@@ -2120,6 +2105,7 @@ private:
                                std::chrono::duration<double>(m_runtime.servoPeriod()),
                                [&] {
                                    return m_join
+                                       || m_machineSession.driver().resultReady()
                                        || m_machineSession.programExecution().paused()
                                        || !m_machineSession.coordinator().commands().empty();
                                });
@@ -2238,9 +2224,8 @@ public:
         : m_simulation(std::make_unique<detail::MachineSessionHost>(
               unit, limits, timing)) {}
 
-    explicit MachineSessionManager(const ngc::MachineConfiguration &configuration,
-            WindowWorkerOptions worker = {})
-        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, nullptr, std::move(worker)))
+    explicit MachineSessionManager(const ngc::MachineConfiguration &configuration)
+        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration))
 #ifdef __linux__
           , m_machine(configuration.machineExecutor
               ? std::make_unique<detail::MachineSessionHost>(

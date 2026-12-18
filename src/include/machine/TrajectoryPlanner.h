@@ -427,7 +427,8 @@ namespace ngc {
 
         static PreparedContinuousGeometry geometryForPieces(
                 const PreparedContinuousGeometry &source,
-                std::vector<PreparedPathPiece> pieces, std::span<const PreparedCommandRecord> prior = {}) {
+                std::vector<PreparedPathPiece> pieces, std::span<const PreparedPathPiece> prior = {},
+                const PreparedPathPiece *priorEnd = nullptr) {
             PreparedContinuousGeometry result;
             result.pieces=std::move(pieces);
             std::unordered_set<PreparedCommandId> referenced;
@@ -446,10 +447,19 @@ namespace ngc {
             }
             // A junction blend and the following retained section can both
             // carry a station for the same command. Only the first owns it.
-            for (const auto &record : prior) {
-                if (record.presentationActivation) {
-                    activated.erase(record.id);
+            // Only stations matter here. A disabled source record stays
+            // disabled on both sides. Keep suffix-first proofs independent
+            // of constructing and copying the entire prefix.
+            const auto exclude = [&](const PreparedPathPiece &piece) {
+                for (const auto &station : piece.activationStations) {
+                    activated.erase(station.command);
                 }
+            };
+            for (const auto &piece : prior) {
+                exclude(piece);
+            }
+            if (priorEnd) {
+                exclude(*priorEnd);
             }
 
             for(const auto &record:source.commands) {
@@ -487,7 +497,7 @@ namespace ngc {
                 pieces.push_back(right);
                 pieces.insert(pieces.end(), source.pieces.begin() + index + 1, source.pieces.end());
 
-                return geometryForPieces(source, std::move(pieces));
+                return geometryForPieces(source, std::move(pieces), std::span(source.pieces).first(index), &left);
             }
         };
 
@@ -650,7 +660,7 @@ namespace ngc {
                 }
                 pieces.insert(pieces.end(), source.pieces.begin() + geometry.pieces.size(), source.pieces.end());
 
-                return geometryForPieces(source, std::move(pieces), geometry.commands);
+                return geometryForPieces(source, std::move(pieces), geometry.pieces);
             }
         };
 

@@ -24,10 +24,11 @@ order = 0
 def pair(name, rate=1, target="sim", action="normal", n=2):
     global order
     for rep in range(n):
-        modes = ["sync", "worker"]
+        modes = ["baseline", "current"]
         if rep % 2:
             modes.reverse()
         for mode in modes:
+            build = base.parent / "base" if mode == "baseline" else base
             order += 1
             trial = runs / f"{order:03}-{name}-{target}-{rate}-{action}-{rep}-{mode}"
             trial.mkdir()
@@ -43,11 +44,11 @@ def pair(name, rate=1, target="sim", action="normal", n=2):
             env.pop("PEER", None)
             env["ACTION"] = action
             if target == "ipc":
-                env["PEER"] = str(base / "bin/ngc_ipc_test_peer.exe")
+                env["PEER"] = str(build / "bin/ngc_ipc_test_peer.exe")
             meta = dict(start=time.time(), load=os.getloadavg(), sha256=hashlib.sha256(program.read_bytes()).hexdigest())
             with (trial / "log").open("w") as log:
                 binary = {"light": "light-probe", "reject": "reject-probe", "poll": "light-probe" if action == "fast" else "sparse-probe"}.get(matrix, "bin/ngc_simulation_diagnostic")
-                cmd = [base / binary, program.name, str(rate), mode]
+                cmd = [build / binary, program.name, str(rate), "worker"]
                 with subprocess.Popen(cmd, cwd=trial, env=env, stdout=log, stderr=subprocess.STDOUT) as proc:
                     meta.update(pid=proc.pid, code=proc.wait(timeout=1550))
             meta.update(end=time.time(), after=os.getloadavg())
@@ -108,3 +109,15 @@ if matrix == "poll":
     pair("linear", 50, action="warm", n=1)
     for action in ["fast", "sparse"]:
         pair("100k", 50, action=action)
+
+if matrix == "refine":
+    pair("linear", 50, action="warm", n=1)
+    for rate in [50, 3, 1]:
+        pair("gentle", rate)
+    pair("section", 50)
+    pair("1002_3d", 50)
+    pair("supply", 1, "ipc", "warm", 1)
+    for action in ["normal", "delay"]:
+        pair("linear", 1, "ipc", action)
+    for command in ["hold", "stop"]:
+        pair("gentle", 1, "ipc", command + "late")

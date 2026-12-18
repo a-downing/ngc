@@ -95,7 +95,7 @@ namespace ngc {
         WindowWorkerOptions options;
         std::jthread thread;
 
-        explicit Worker(WindowWorkerOptions config) : options(std::move(config)), thread([this](std::stop_token stop) {
+        explicit Worker(WindowWorkerOptions config, std::condition_variable *completion) : options(std::move(config)), thread([this, completion](std::stop_token stop) {
             for (;;) {
                 wake.acquire();
                 if (stop.stop_requested()) {
@@ -108,7 +108,8 @@ namespace ngc {
                         options.checkpoint(work.target.scope, false, cancel);
                     }
                     work.planner.m_compiler.checkCancellation();
-                    work.result = work.planner.planPreparedCandidate(work.planner.m_preparedChainEnded, work.retry, work.upper);
+                    work.result = !work.planner.m_preparedChain ? work.planner.compileOne(true)
+                        : work.planner.planPreparedCandidate(work.planner.m_preparedChainEnded, work.retry, work.upper);
                     if (options.checkpoint) {
                         options.checkpoint(work.target.scope, true, cancel);
                     }
@@ -119,6 +120,9 @@ namespace ngc {
                 }
                 work.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
                 done.store(true, std::memory_order_release);
+                if (completion) {
+                    completion->notify_one();
+                }
             }
         }) { }
 
@@ -135,6 +139,9 @@ namespace ngc {
             thread.join();
         }
     };
+
+    WindowPlanningCoordinator::WorkerSlot::WorkerSlot() = default;
+    WindowPlanningCoordinator::WorkerSlot::~WorkerSlot() = default;
 
     bool WindowPlanningCoordinator::ready() const {
         return !m_worker || !m_worker->job || m_worker->done.load(std::memory_order_acquire);
@@ -172,8 +179,10 @@ namespace ngc {
         m_worker->job.reset();
     }
 
-    WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker)
-        : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch), m_options(std::move(worker)) {
+    WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker, WorkerSlot *slot)
+        : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch),
+          m_slot(slot ? *slot : m_local), m_worker(m_slot.worker) {
+        m_local.hooks = std::move(worker);
         if (planner.m_preparedChain || planner.m_preparedWindow) {
             throw std::logic_error("window planning requires an empty planner");
         }
@@ -256,7 +265,9 @@ namespace ngc {
                 })) {
             return std::unexpected("invalid continuous planning input");
         }
-        if (m_next || m_solving || (m_active && !m_active->stopped)) {
+        // A committed moving upload may still await stale disposition
+        // after the alternative wins. Solves cannot progress until it settles.
+        if (m_upload || m_next || m_solving || (m_active && !m_active->stopped)) {
             return false;
         }
         if (auto failure = capacity(&slice)) {
@@ -322,94 +333,81 @@ namespace ngc {
         m_planner.m_preparedChainEnded = m_ended;
     }
 
-    WindowPlanningCoordinator::Outcome WindowPlanningCoordinator::solve() {
+    WindowPlanningCoordinator::Outcome WindowPlanningCoordinator::solve(bool inputReady) {
         if (m_closed) {
             return Outcome::Closed;
         }
-        if (!m_solving && !m_next && !m_active && !m_chain && !m_planner.m_window.empty()) {
-            // Exact-stop slices can carry several commands. Compile one stationary
-            // transaction at a time and retain the untouched suffix in the planner.
-            m_solving = true;
-            m_solveTarget = entryTarget();
-            const auto started = std::chrono::steady_clock::now();
-            const auto origin = m_planner.m_continuousBoundary;
-            const auto predecessor = m_planner.m_compiler.nextRouteIds().predecessor;
-            // A revoked candidate spends physical IDs but leaves its input
-            // and single-command diagnostics pending until activation.
-            auto result = m_planner.compileOne(true);
-            m_planner.m_continuousBoundary = origin;
-            m_planner.m_compiler.selectBoundary(origin.position, predecessor);
-            collect(m_planner, std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
-
-            return Outcome::Pending;
-        }
-        if (m_solving || m_next || m_upload || !m_chain || !m_dirty || m_failure || m_streamFailure
-                || (m_active && !m_active->stopped)) {
+        if (m_solving || m_next || m_upload || m_failure || m_streamFailure || (m_active && !m_active->stopped)) {
             return Outcome::Waiting;
         }
-        m_dirty = false;
         m_solveTarget = entryTarget();
-        load();
-        if (m_streamFailure) {
-            clearWorkingGeometry();
-            m_solving = true;
-            return Outcome::Pending;
-        }
-        if (!m_planner.windowSize()) {
-            clearWorkingGeometry();
-            return m_ended ? Outcome::Exhausted : Outcome::Waiting;
-        }
-        if (!m_planner.shouldPlanRollingPrefix()) {
-            clearWorkingGeometry();
+        const auto upper = m_attemptedTarget;
+        if (m_chain) {
+            // After an unsuccessful initial search, combine up to four
+            // already available slices. Never wait for more input or defer
+            // an ended chain, a moving continuation or a restart.
+            if (!m_dirty || (!m_active && !m_ended && inputReady && m_later.size() < m_nextSearch)) {
+                return Outcome::Waiting;
+            }
+            m_dirty = false;
+            m_nextSearch = 0;
+            load();
+            if (m_streamFailure) {
+                clearWorkingGeometry();
+                m_solving = true;
+                return Outcome::Pending;
+            }
+            if (!m_planner.windowSize()) {
+                clearWorkingGeometry();
+                return m_ended ? Outcome::Exhausted : Outcome::Waiting;
+            }
+            if (!m_planner.shouldPlanRollingPrefix()) {
+                clearWorkingGeometry();
+                return Outcome::Waiting;
+            }
+
+            m_attemptedTarget = m_retryTarget ? m_retryTarget : std::min(m_planner.m_rollingTarget, m_planner.m_windowTimingPieces);
+            if (m_retryTarget) {
+                m_planner.m_lastRollingFailure.clear();
+            }
+        } else if (m_planner.m_window.empty()) {
             return Outcome::Waiting;
         }
 
         m_solving = true;
-        const auto entry = m_planner.m_continuousBoundary;
-        const auto position = m_planner.m_compiler.plannedPosition();
-        const auto previous = m_planner.m_compiler.nextRouteIds().predecessor;
-        const auto emitted = m_planner.m_emittedExit;
-        const auto predecessor = m_planner.m_movingPredecessor;
-        const auto fraction = m_planner.m_lastRollingVelocityFraction;
-        const auto started = std::chrono::steady_clock::now();
-        const auto upper = m_attemptedTarget;
-        m_attemptedTarget = m_retryTarget ? m_retryTarget : std::min(m_planner.m_rollingTarget, m_planner.m_windowTimingPieces);
-        if (m_retryTarget) {
-            m_planner.m_lastRollingFailure.clear();
-        }
-        if (m_options.enabled) {
-            try {
-                if (!m_worker) {
-                    m_worker = std::make_unique<Worker>(m_options);
-                }
-                auto &worker = *m_worker;
-                worker.cancel.store(false);
-                worker.done.store(false);
-                auto &job = worker.job.emplace(Worker::Job{
-                    .planner = TrajectoryPlanner(m_planner.limits(), m_planner.m_rollingTarget),
-                    .target = m_solveTarget,
-                    .sequence = m_sequence,
-                    .cursor = m_active ? (m_alternative ? m_active->stopped : m_active->moving)->geometry : nullptr,
-                    .retry = m_retryTarget,
-                    .upper = upper,
-                });
-                auto &planner = job.planner;
-                planner.m_compiler.m_ids = m_planner.m_compiler.m_ids;
-                planner.m_compiler.selectBoundary(position, previous);
-                planner.m_compiler.setContinuousPlanningEffort(m_planner.m_compiler.continuousPlanningEffort());
-                planner.m_compiler.m_cancel = &worker.cancel;
-                if (worker.options.timingCheckpoint) {
-                    planner.m_compiler.m_timingCheckpoint = &worker.options.timingCheckpoint;
-                }
-                planner.m_continuousDiagnosticCallback = m_planner.m_continuousDiagnosticCallback;
-                planner.m_nextWindow = m_planner.m_nextWindow;
-                planner.m_continuousBoundary = entry;
-                planner.m_emittedExit = emitted;
-                planner.m_movingPredecessor = predecessor;
-                planner.m_lastRollingVelocityFraction = fraction;
-                planner.m_diagnostics = m_planner.m_diagnostics;
-                planner.m_lastRollingFailure = m_planner.m_lastRollingFailure;
-                planner.m_failedPrefixes = std::move(m_planner.m_failedPrefixes);
+        try {
+            if (!m_worker) {
+                m_worker = std::make_unique<Worker>(m_slot.hooks, m_slot.completion);
+            }
+            auto &worker = *m_worker;
+            worker.cancel.store(false);
+            worker.done.store(false);
+            auto &job = worker.job.emplace(Worker::Job{
+                .planner = TrajectoryPlanner(m_planner.limits(), m_planner.m_rollingTarget),
+                .target = m_solveTarget,
+                .sequence = m_sequence,
+                .cursor = m_active ? (m_alternative ? m_active->stopped : m_active->moving)->geometry : nullptr,
+                .retry = m_retryTarget,
+                .upper = upper,
+            });
+            auto &planner = job.planner;
+            planner.m_compiler.m_ids = m_planner.m_compiler.m_ids;
+            planner.m_compiler.selectBoundary(m_planner.m_compiler.plannedPosition(), m_planner.m_compiler.nextRouteIds().predecessor);
+            planner.m_compiler.setContinuousPlanningEffort(m_planner.m_compiler.continuousPlanningEffort());
+            planner.m_compiler.m_cancel = &worker.cancel;
+            if (worker.options.timingCheckpoint) {
+                planner.m_compiler.m_timingCheckpoint = &worker.options.timingCheckpoint;
+            }
+            planner.m_continuousDiagnosticCallback = m_planner.m_continuousDiagnosticCallback;
+            planner.m_nextWindow = m_planner.m_nextWindow;
+            planner.m_continuousBoundary = m_planner.m_continuousBoundary;
+            planner.m_emittedExit = m_planner.m_emittedExit;
+            planner.m_movingPredecessor = m_planner.m_movingPredecessor;
+            planner.m_lastRollingVelocityFraction = m_planner.m_lastRollingVelocityFraction;
+            planner.m_diagnostics = m_planner.m_diagnostics;
+            planner.m_lastRollingFailure = m_planner.m_lastRollingFailure;
+            planner.m_failedPrefixes = std::move(m_planner.m_failedPrefixes);
+            if (m_chain) {
                 planner.m_window = std::move(m_planner.m_window);
                 planner.m_windowTimingPieces = m_planner.m_windowTimingPieces;
                 planner.m_preparedWindow = std::move(m_planner.m_preparedWindow);
@@ -417,26 +415,19 @@ namespace ngc {
                 planner.m_preparedChainEnded = m_ended;
                 planner.m_lastPreparedSlice = m_planner.m_lastPreparedSlice;
                 clearWorkingGeometry();
-                worker.wake.release();
-            } catch (...) {
-                m_worker.reset();
-                clearWorkingGeometry();
-                m_streamFailure = "could not start planning worker";
+            } else {
+                // The session retains the exact input until activation, including
+                // across revocation. The job sees only the front command.
+                planner.m_window.push_back(m_planner.m_window.front());
             }
-
-            return Outcome::Pending;
+            worker.wake.release();
+        } catch (...) {
+            m_worker.reset();
+            if (m_chain) {
+                clearWorkingGeometry();
+            }
+            m_streamFailure = "could not start planning worker";
         }
-        auto result = m_planner.planPreparedCandidate(m_ended, m_retryTarget, upper);
-        const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
-        collect(m_planner, std::move(result), seconds);
-        // A private solve advances only the epoch allocation. The selected
-        // entry stays in force until the matching executor observations.
-        m_planner.m_compiler.selectBoundary(position, previous);
-        m_planner.m_continuousBoundary = entry;
-        m_planner.m_emittedExit = emitted;
-        m_planner.m_movingPredecessor = predecessor;
-        m_planner.m_lastRollingVelocityFraction = fraction;
-        clearWorkingGeometry();
 
         return Outcome::Pending;
     }
@@ -460,6 +451,8 @@ namespace ngc {
         }
         if (!result) {
             m_failure = result.error();
+        } else if (!*result && !m_active && !m_ended) {
+            m_nextSearch = std::min(m_limits.messages, m_later.size() + 4);
         } else if (*result) {
             auto &next = m_next.emplace();
             next.seconds = seconds;
@@ -755,14 +748,19 @@ namespace ngc {
         }
         m_closed = true;
         cancelSolve();
-        if (m_worker) {
-            m_worker->shutdown();
-            if (m_worker->job) {
+        if (m_worker && m_worker->job) {
+            if (!ready()) {
+                m_worker->shutdown();
+            }
+            {
                 const auto &planner = m_worker->job->planner;
                 m_planner.m_compiler.m_ids = planner.m_compiler.m_ids;
                 m_planner.m_nextWindow = planner.m_nextWindow;
             }
-            m_worker.reset();
+            m_worker->job.reset();
+            if (!m_worker->thread.joinable()) {
+                m_worker.reset();
+            }
         }
         m_planner.m_failedPrefixes.clear();
         if (m_alternative) {

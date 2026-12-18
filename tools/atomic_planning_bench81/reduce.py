@@ -26,6 +26,7 @@ for series in sys.argv[2:]:
         for line in (trial / "log").read_text().splitlines():
             if line.startswith("METRIC "):
                 row.update(field.split("=", 1) for field in line.partition(" error=")[0].split()[1:])
+        row["mode"] = mode
         if meta["code"]:
             print("nonzero", trial)
             row["error"] = next((line for line in (trial / "log").read_text().splitlines() if line.startswith("ERROR")), "see log")
@@ -67,6 +68,10 @@ for series in sys.argv[2:]:
         for t, tag, a, b, c in events:
             bytag[tag].append((t, a, b, c))
             latest[tag, a] = t
+            if tag == "begin" and bytag["posted"]:
+                add("dispatchJob", (t - bytag["posted"][-1][0]) / 1e6)
+            if tag == "snapshots":
+                row.update(polls=a, snapshotMs=b / 1e6, longestSnapshotMs=c / 1e6)
             if tag == "solve":
                 _, phase, last, pieces = bytag["begin"][-1]
                 add("solve", a / 1e6)

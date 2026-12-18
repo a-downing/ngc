@@ -76,6 +76,8 @@ namespace ngc {
             Pool::Handle handle;
         };
         virtual bool serviceFrontend() { return true; }
+        // Single-delivery transports may have another ordered effect ready.
+        virtual bool consumedRoute() const { return false; }
         virtual Pool::Status registrationStatus() const { return Pool::Status::Ok; }
         virtual std::optional<PublicationReply> pollPublication() { return std::nullopt; }
         virtual bool deliveryDrained() const { return true; }

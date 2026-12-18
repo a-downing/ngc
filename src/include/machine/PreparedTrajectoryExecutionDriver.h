@@ -29,7 +29,7 @@ namespace ngc {
         std::atomic<bool> &m_cancelled;
         TrajectoryPlanner m_planner;
         PlanningWindowBackend *m_windows;
-        WindowWorkerOptions m_worker;
+        WindowPlanningCoordinator::WorkerSlot m_workerSlot;
         std::unique_ptr<WindowExecution> m_chain;
         bool m_entering = false;
         std::optional<ContinuousChainId> m_exactChain;
@@ -335,7 +335,7 @@ namespace ngc {
         }
 
         void configureWindowWorker(WindowWorkerOptions options) {
-            m_worker = std::move(options);
+            m_workerSlot.hooks = std::move(options);
         }
 
         void setLimits(const TrajectoryLimits &limits) { m_planner.setLimits(limits); }
@@ -348,9 +348,9 @@ namespace ngc {
                 SingleCommandDiagnostic single = {}) {
             m_planner.setContinuousDiagnosticCallback(std::move(callback), std::move(single));
         }
-        void setPlanningProgressCallback(std::function<void()> callback) {
-            m_planner.setProgressCallback(std::move(callback));
-        }
+        bool planning() const { return m_chain && m_chain->planning(); }
+        bool resultReady() const { return m_chain && m_chain->resultReady(); }
+        void notifyPlanningCompletion(std::condition_variable &cv) { m_workerSlot.completion = &cv; }
 
         std::optional<TrajectoryCommandPresentation> takePresentationUpdate() {
             if (m_abandoning || windowOutstanding() || m_probe || m_pendingProbe
@@ -418,7 +418,7 @@ namespace ngc {
             }
             m_stationaryClosure = false;
             if (m_chain) {
-                const auto progress = m_chain->pump();
+                const auto progress = m_chain->pump(m_forward.size() != 0);
                 if (!progress) {
                     fail(progress.error());
                     return false;
@@ -474,6 +474,18 @@ namespace ngc {
 
         template<typename Observe>
         void serviceBackend(Observe &&observe, const WindowExecutionAccounting::Observer &selected = {}, bool abandon = false) {
+            // Apply each delivery before asking for the next one. Return to
+            // command dispatch even when the peer continuously fills the ring.
+            for (unsigned pass = 0; pass < 16; ++pass) {
+                serviceDelivery(observe, selected, abandon);
+                if (m_disconnected || !m_chain || !m_windows->consumedRoute()) {
+                    break;
+                }
+            }
+        }
+
+    private:
+        void serviceDelivery(auto &observe, const WindowExecutionAccounting::Observer &selected, bool abandon) {
             // Acquire before draining. Earlier empty polls cannot prove that
             // all effects preceding this fence have reached their consumers.
             if (m_disconnected) {
@@ -600,7 +612,7 @@ namespace ngc {
             if (m_entering) {
                 const auto owner = m_windows->ownership();
                 if (owner == WindowOwnership::Windows) {
-                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand, m_worker);
+                    m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand, m_workerSlot);
                     m_entering = false;
                 } else if (owner == WindowOwnership::Service) {
                     m_entering = false;
@@ -656,6 +668,7 @@ namespace ngc {
             }
         }
 
+    public:
         const auto &epochFence() const { return m_fence; }
         bool epochDrained() const { return m_drained; }
         std::uint64_t failedRequest() const { return m_failedRequest; }

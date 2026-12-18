@@ -24,6 +24,7 @@ namespace ngc::window_transport {
         WindowOwnership m_owner = WindowOwnership::Service;
         FrontendProxy::Delivery m_delivery;
         bool m_lost = false;
+        bool m_consumedRoute = false;
         std::function<bool()> m_connected;
 
         bool acknowledge(const Reply &reply);
@@ -71,7 +72,15 @@ namespace ngc::window_transport {
         bool poll(Pool::Disposition &result, Plan &plan) noexcept override;
         bool pollFence(ExecutionEpochFence &fence) noexcept override { return take(fence); }
         bool pollFailure(WindowFailureReply &reply) noexcept override { return take(reply); }
-        bool tryTakeWindowEvent(WindowEvent &event) noexcept override { return take(event); }
+        bool consumedRoute() const override { return m_consumedRoute; }
+        bool tryTakeWindowEvent(WindowEvent &event) noexcept override {
+            if (!take(event)) {
+                return false;
+            }
+            m_consumedRoute = true;
+
+            return true;
+        }
         bool tryTakeWindowSnapshot(WindowSnapshot &snapshot) noexcept override { return m_proxy.snapshot(snapshot); }
     };
 }

@@ -4417,9 +4417,9 @@ G1 F60 X2
         worker.join();
     }
 
-    void testWindowPlayback(bool asynchronous = false) {
+    void testWindowPlayback() {
         ngc::MachineConfiguration configuration;
-        ngc::MachineSessionManager worker(configuration, {.enabled = asynchronous});
+        ngc::MachineSessionManager worker(configuration);
         const auto authority = worker.state().authority;
         require(worker.powerOn(authority), "Simulation power on");
         ngc::EpochId previous = 0;
@@ -5753,7 +5753,9 @@ G1 F60 X2
         line.command.id = 1;
         line.command.command = ngc::MoveLine{{}, {1, 0, 0, 0, 0, 0}, 60};
         require(forward.tryPush(std::make_unique<ngc::PreparedStreamMessage>(std::move(line))), "motion should publish");
-        for (unsigned pass = 0; pass < 100 && executor.currentSnapshot().commanded.position.x == 0; ++pass) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (executor.currentSnapshot().commanded.position.x == 0 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::yield();
             driver.serviceBackend();
             driver.pumpOne([](const auto &, const auto &) {});
             executor.advanceTick();
@@ -9719,7 +9721,6 @@ int main() {
         testMachineSessionManagerPersistsSimulationAcrossPowerCycle();
         testNormalProgramStartsAtRetainedBackendPosition();
         testWindowPlayback();
-        testWindowPlayback(true);
         testSimulationProgramElapsedTimeIsPlaybackSpeedIndependent();
         testInterpreterStatusMessagesPreserveOrder();
         testAlertAndM0RequireExplicitProgramResume();

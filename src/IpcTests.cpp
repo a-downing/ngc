@@ -709,7 +709,7 @@ namespace {
         MachineSessionManager manager(MachinePeerForTesting{
             .executable = peer,
             .exitAfterHandshake = 1500ms,
-            .worker = {true, [&](WindowFailureScope, bool, const std::atomic<bool> &stop) {
+            .worker = {[&](WindowFailureScope, bool, const std::atomic<bool> &stop) {
                 const auto deadline = std::chrono::steady_clock::now() + 5s;
                 while (!stop.load() && std::chrono::steady_clock::now() < deadline) {
                     std::this_thread::sleep_for(1ms);
@@ -1715,7 +1715,9 @@ sub _tool_change[#tool_number] {
         unsigned deadlineFaults = 0;
         const auto &stats = driver.planningDiagnostics().windows;
         const auto deadline = std::chrono::steady_clock::now() + 12s;
+        PreparedCommandId largestBatch = 0;
         const auto serviceOrdered = [&] {
+            const auto prior = activated;
             driver.serviceBackend([&](const ExecutionEvent &event) {
                 lost |= std::holds_alternative<BackendUnavailable>(event);
                 if (deadlinePipe && std::holds_alternative<BackendFault>(event)) {
@@ -1736,6 +1738,7 @@ sub _tool_change[#tool_number] {
                     completed = effect.completed;
                 }
             }, controller.stopRequested());
+            largestBatch = std::max(largestBatch, activated - prior);
             controller.observeDriverState();
         };
 
@@ -2111,6 +2114,9 @@ sub _tool_change[#tool_number] {
             std::this_thread::sleep_for(200us);
         }
         require(!partial && !submitted, "missed publication interruption");
+        if (scenario == WindowCase::Pressure) {
+            require(largestBatch > 1 && largestBatch <= 16, "bounded ordered delivery under route pressure");
+        }
         if (scenario == WindowCase::Loss) {
             require(lost && stats.enteredChunks && !driver.epochDrained() && !backend.planningWindows()->deliveryDrained() && !runtime.stop(),
                 "lost Machine peer cannot report drain or verified shutdown");

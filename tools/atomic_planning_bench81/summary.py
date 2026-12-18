@@ -30,7 +30,7 @@ r["secondsPerWall"] = r.executed / r.wall
 cols = "wall executed secondsPerWall residual blocksPerWall solves misses solveSeconds maxSolve commitsPerSolveSecond commits activations successors rests restarts obsolete stale recovery cancelN peakTickets pieces bytes commands messages chunksPeak MiB frontCPU peerKiB peerCPU".split()
 r.groupby(k)[cols].agg(["mean", "min", "max"]).to_csv(p / "trials.csv")
 wide = r.pivot(index=k[: - 1] + ["rep"], columns="mode", values="wall").dropna()
-wide["delta"] = wide.worker - wide.sync
+wide["delta"] = wide.current - wide.baseline
 print("complete pairs", len(wide))
 wide.to_csv(p / "paired.csv")
 print("wall with means")

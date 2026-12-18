@@ -18,8 +18,8 @@
 int main(int argc, char **argv) {
     using namespace ngc;
     using namespace std::string_view_literals;
-    if (argc != 4 || (argv[3] != "sync"sv && argv[3] != "worker"sv)) {
-        std::println(stderr, "usage: validation program multiplier sync|worker");
+    if (argc != 4 || argv[3] != "worker"sv) {
+        std::println(stderr, "usage: validation program multiplier worker");
         return 2;
     }
 
@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
         programs.emplace_back(std::move(*source), path.string());
     }
 
-    MachineSessionManager worker(*configuration, WindowWorkerOptions{.enabled = argv[3] == "worker"sv});
+    MachineSessionManager worker(*configuration);
     const auto authority = worker.state().authority;
     worker.setTickMultiplier(std::stoi(argv[2]));
     ContinuousPlanningEffort effort;
