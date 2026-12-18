@@ -15,7 +15,7 @@ namespace ngc {
 
     // NRT owner for one continuous chain. The driver retains stream sequencing,
     // protected messages and publication. The planner is exclusively borrowed
-    // through the chain so legacy items share its epoch and ID allocator.
+    // through the chain so service items share its epoch and ID allocator.
     class WindowPlanningCoordinator {
     public:
         using Pool = PlanningWindowPool;
@@ -86,6 +86,7 @@ namespace ngc {
             std::optional<Cursor> moving;
             std::optional<Cursor> stopped;
             Pool::Work normalSuffix;
+            double seconds = 0;
             bool activated = false;
             bool selected = false;
             bool alternative = false;

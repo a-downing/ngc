@@ -43,7 +43,7 @@ namespace ngc::benchmark {
         std::uint64_t peakChunks = 0, peakMarkers = 0;
         double successfulSeconds = 0, unsuccessfulSeconds = 0, maximumSolve = 0;
         double firstVerified = 0, firstPublication = 0, obsoleteSeconds = 0, lastSolve = 0;
-        double minimumShared = 0;
+        double minimumWindow = 0;
 
         template<class Result>
         void solve(const Result &result, double seconds) {
@@ -87,13 +87,13 @@ namespace ngc::benchmark {
     inline Planning planning;
 
     struct Servo {
-        double firstMotion = 0, minimumLegacy = 0, waitBatch = 0, waitRefill = 0;
+        double firstMotion = 0, waitBatch = 0, waitRefill = 0;
         double trigger = 0, braking = 0, tail = 0, polynomial = 0;
         double activation = 0, forkSum = 0, forkMin = 0, forkMax = 0;
         std::uint64_t tailSpans = 0, forks = 0;
         double supplyAt = 0, restartSum = 0, restartMax = 0;
         std::uint64_t spans = 0, markers = 0, chunks = 0, events = 0, restarts = 0;
-        std::uint64_t peakLegacy = 0, peakRoute = 0, maxSpans = 0, maxMarkers = 0, maxEvents = 0;
+        std::uint64_t peakService = 0, peakRoute = 0, maxSpans = 0, maxMarkers = 0, maxEvents = 0;
         std::uint64_t priorSpans = 0, priorMarkers = 0, priorEvents = 0;
 
         void tick() {

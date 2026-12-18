@@ -1,3 +1,4 @@
+#include "WindowTestProgram.h"
 #include "machine/PlanningWindowPool.h"
 #include "machine/WindowTransport.h"
 #include "machine/WindowPeerBridge.h"
@@ -78,7 +79,7 @@ namespace {
     struct DriverFixture {
         explicit DriverFixture(TrajectoryLimits limits = {}) : driver(sim, demand, forward, feedback, cancelled, limits, 2) { }
 
-        SimulationExecutor sim{0.001, MachineConfiguration{}, SimulationWindowMode::Shared};
+        SimulationExecutor sim{0.001, MachineConfiguration{}};
         ExecutorDemandController demand{sim};
         PreparedGeometryForwardChannel forward;
         GeometryFeedbackChannel feedback;
@@ -99,7 +100,7 @@ namespace {
         }
 
         void start(unsigned lines = 8, bool close = true) {
-            check(driver.begin() && driver.windowEnabled(), "shared driver start");
+            check(driver.begin(), "window driver start");
             PreparedCommandRecord spindle;
             spindle.id = 1;
             send(PreparedStandaloneCommand{.command = spindle, .displayGeometry = {}});
@@ -126,6 +127,15 @@ namespace {
         void service(bool pump = true, bool expectFailure = false) {
             driver.serviceBackend([](const ExecutionEvent &) {}, [&](const SelectedExecutionEffect &effect) {
                 tracker.observeSelected(effect);
+                if (!driver.planningDiagnostics().windows.chain) {
+                    if (effect.completed) {
+                        completed = effect.completed;
+                    }
+                    if (effect.entered) {
+                        check(effect.entered->events.size == 1, "standalone output entered");
+                    }
+                    return;
+                }
                 if (effect.entered) {
                     check(entered.empty() || entered.back() < effect.entered->id, "monotonic selected chunks");
                     entered.push_back(effect.entered->id);
@@ -270,8 +280,8 @@ namespace {
         InProcessSimulationRuntime runtime;
         MachineSession session;
 
-        explicit SimulationSession(SimulationWindowMode mode = SimulationWindowMode::Shared)
-            : runtime(configuration, mode), session(configuration.unit, InterpretationMode::Simulation, runtime, {}) {
+        explicit SimulationSession()
+            : runtime(configuration), session(configuration.unit, InterpretationMode::Simulation, runtime, {}) {
             check(session.powerOn(), "power Simulation session");
         }
 
@@ -294,8 +304,9 @@ namespace {
         return state.position.length() == 0 && stationary(state);
     }
 
-    void modalCompletionOrder(SimulationWindowMode mode) {
-        SimulationSession simulation{mode};
+    void modalCompletionOrder(bool worker) {
+        SimulationSession simulation;
+        simulation.session.driver().configureWindowWorker({.enabled = worker});
         auto &session = simulation.session;
         ExecutionSnapshot snapshot{};
         for (bool mdi : {false, true}) {
@@ -362,11 +373,19 @@ namespace {
             }
             check(terminal.epoch == *epoch && terminal.state == BackendState::Held, "stationary terminal snapshot");
             origin = terminal.commanded.position;
-            const auto first = simulation.service(snapshotFirst ? terminal : before, !snapshotFirst);
+            auto first = simulation.service(snapshotFirst ? terminal : before, !snapshotFirst);
+            if (!snapshotFirst && session.driver().windowOutstanding()) {
+                simulation.advance(terminal, 0.001);
+                first = simulation.service(before);
+            }
             check(first.update.state != ProgramOperationState::Completed && first.update.state != ProgramOperationState::StopComplete
                 && !first.update.error && session.executionEpochActive() && session.programExecution().active()
                 && session.driver().epochDrained() != snapshotFirst, "one observation cannot finalize the session");
-            const auto final = simulation.service(snapshotFirst ? before : terminal, true);
+            auto final = simulation.service(snapshotFirst ? before : terminal, true);
+            if (session.driver().windowOutstanding()) {
+                simulation.advance(terminal, 0.001);
+                final = simulation.service(terminal);
+            }
             check(final.update.state == (stopping ? ProgramOperationState::StopComplete : ProgramOperationState::Completed)
                 && session.driver().epochDrained() && session.driver().epochFence()->epoch == *epoch
                 && session.driver().epochFence()->generation == terminal.acknowledgedDemandGeneration,
@@ -423,7 +442,7 @@ namespace {
         const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{
             "G20 G90 G64 P0.001\nG0 X0.1\nM3 S500\nG1 X0.2 F6\nX0.3\nM0\nM5\nG38.3 X0.5 F6\nG1 X0.6\nM2\n",
             "windows.ngc"}}}, {});
-        check(epoch.has_value(), "start shared session");
+        check(epoch.has_value(), "start program session");
         ExecutionSnapshot snapshot{};
         bool paused = false;
         bool probe = false;
@@ -434,7 +453,7 @@ namespace {
             const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
                 [](auto update) { update(); }, [&](const auto &, const ExecutionItem &item, const auto &, auto) {
                     if (const auto *move = std::get_if<TriggeredMove>(&item)) {
-                        check(paused && !probe && !session.driver().windowOutstanding(), "probe after legacy handoff");
+                        check(paused && !probe && !session.driver().windowOutstanding(), "probe after service handoff");
                         probe = simulation.runtime.configureSyntheticInput(move->moveId, {0.4, 0, 0, 0, 0, 0});
                     }
                 });
@@ -445,21 +464,21 @@ namespace {
                 check(window && !paused && session.presentationTracker().snapshot().spindleRunning
                     && std::abs(snapshot.commanded.position.x - 0.3) < 1e-8, "M0 follows selected rest");
                 paused = true;
-                check(session.coordinator().commands().tryPush(Resume{}), "resume shared M0");
+                check(session.coordinator().commands().tryPush(Resume{}), "resume window M0");
             }
             if (result.update.state == ProgramOperationState::Completed) {
                 check(probe && !session.presentationTracker().snapshot().spindleRunning
                     && snapshot.demandedMode == ExecutorDemandMode::Idle && std::abs(snapshot.commanded.position.x - 0.6) < 1e-8,
                     "probe reconciliation and final Idle");
                 (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
-                check(session.powerOff(), "shared session power off");
+                check(session.powerOff(), "program session power off");
                 return;
             }
         }
         throw std::runtime_error(session.driver().activity());
     }
 
-    std::vector<std::uint64_t> camRecovery(SimulationWindowMode mode, bool starve) {
+    std::vector<std::uint64_t> camRecovery(bool starve) {
         MachineConfiguration configuration;
         auto &limits = configuration.trajectory;
         limits.rapidSpeed = 3.33 * 60;
@@ -476,7 +495,7 @@ namespace {
             .pathAcceleration = limits.pathAcceleration, .pathJerk = limits.pathJerk,
             .axisVelocity = limits.axisVelocity, .axisAcceleration = limits.axisAcceleration, .axisJerk = limits.axisJerk,
         };
-        InProcessSimulationRuntime runtime(configuration, mode);
+        InProcessSimulationRuntime runtime(configuration);
         MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, limits, policy);
         ToolTable tools;
         tools.set(7, {7, 0, 0, 2, 0, 0, 0, 0.25, {}});
@@ -535,15 +554,11 @@ sub _tool_change[#tool_number] {
         for (unsigned pass = 0; pass < 200000; ++pass) {
             // Leave the fifteenth normal route resident without a successor.
             // No scheduler delay or race with a worker is needed to reach S.
-            const bool delay = starve && !withheld && stats.commits == 15;
-            const bool refill = stats.activations > 0 && stats.activations <= 15
+            const bool delay = starve && !withheld && stats.chain && stats.commits == 15 + stats.terminalRests;
+            const bool refill = stats.chain && stats.activations > stats.terminalRests && stats.activations <= 15 + stats.terminalRests
                 && stats.activations == stats.commits && !stats.supplyRests && !delay;
             withheld |= delay;
-            // As in accelerated Legacy, let the NRT producer refill the
-            // rolling horizon while it can progress without a tick.
-            const bool legacyRefill = snapshot.queuedExecutionItems <= 1 && session.driver().hasUnpublishedRollingContinuation()
-                && !session.driver().hasPendingPublication();
-            if (!refill && !legacyRefill) {
+            if (!refill) {
                 runtime.advanceImmediate(delay ? 10.0 : 0.005);
             } else {
                 std::this_thread::sleep_for(std::chrono::microseconds(100));
@@ -579,8 +594,8 @@ sub _tool_change[#tool_number] {
             }
             if (result.update.state == ProgramOperationState::Completed) {
                 check(pauses == 1 && probes == 2 && !view.spindleRunning, "CAM ordered tool change and spindle stop");
-                if (mode == SimulationWindowMode::Shared) {
-                    check(observed == starve && continued != starve && stats.markers == 2221
+                {
+                    check(observed == starve && continued != starve && stats.markers == 2234
                         && stats.restartActivations == stats.supplyRests && stats.enteredChunks == stats.completedChunks
                         && !stats.liveTickets && stats.fence == EpochResult::Completed, "CAM route and settlement");
                 }
@@ -600,7 +615,7 @@ sub _tool_change[#tool_number] {
                 return order;
             }
         }
-        throw std::runtime_error(std::format("CAM recovery did not finish, mode {} starve {} commits {} active {} queued {} {}", int(mode), starve, stats.commits, snapshot.activeChunk, snapshot.queuedExecutionItems, session.driver().activity()));
+        throw std::runtime_error(std::format("CAM recovery did not finish, starve {} commits {} active {} queued {} {}", starve, stats.commits, snapshot.activeChunk, snapshot.queuedExecutionItems, session.driver().activity()));
     }
 
     void sessionRecovery(bool stopDuringSolve) {
@@ -718,7 +733,10 @@ sub _tool_change[#tool_number] {
                     break;
                 }
             }
-            if (!f.driver.windowOutstanding()) {
+            if (!f.driver.windowOutstanding() || !f.driver.planningDiagnostics().windows.chain) {
+                if (f.driver.hasPendingPublication()) {
+                    f.service();
+                }
                 continue;
             }
             if (f.driver.hasPendingPublication()) {
@@ -816,7 +834,7 @@ sub _tool_change[#tool_number] {
             }
         }
         check(!f.driver.windowOutstanding() && f.driver.state() == PreparedDriverState::Error
-            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "failure drains and releases ownership");
+            && f.sim.planningWindows()->ownership() == WindowOwnership::Service, "failure drains and releases ownership");
         if (!fault) {
             const auto snapshot = f.sim.currentSnapshot();
             check(f.driver.error() == "cancelled preparation" && f.driver.failedPosition()
@@ -907,14 +925,14 @@ sub _tool_change[#tool_number] {
             f.service();
         }
         check(result && std::holds_alternative<ReleaseSynchronization>(*result) && !f.driver.windowOutstanding()
-            && f.sim.planningWindows()->ownership() == WindowOwnership::Legacy, "terminal stationary handoff releases fence");
+            && f.sim.planningWindows()->ownership() == WindowOwnership::Service, "terminal stationary handoff releases fence");
         check(f.markers.size() == 8 && f.completed == 9 && f.entered.size() >= 3
             && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8, "uninterrupted execution");
         const auto &stats = f.driver.planningDiagnostics().windows;
-        check(stats.epoch == 1 && stats.successors + 1 == stats.activations && stats.activations == stats.admissions
+        check(stats.epoch == 1 && stats.successors + 2 == stats.activations && stats.activations == stats.admissions
             && stats.admissions == stats.commits && stats.commits == stats.verifiedCandidates && !stats.supplyRests
-            && stats.terminalRests == 1 && stats.enteredChunks == f.entered.size() && stats.completedChunks == stats.enteredChunks
-            && stats.markers == f.markers.size() && stats.normalSeconds > 0 && !stats.alternativeSpans && stats.peakBytes
+            && stats.terminalRests == 2 && stats.enteredChunks == f.entered.size() + 1 && stats.completedChunks == stats.enteredChunks
+            && stats.markers == f.markers.size() + 1 && stats.normalSeconds > 0 && !stats.alternativeSpans && stats.peakBytes
             && stats.peakTickets == 2 && !stats.liveTickets && !stats.selected && !stats.candidate, "uninterrupted diagnostics");
         const auto &blocks = f.tracker.snapshot().completedBlocks;
         check(blocks.size() == 9 && blocks[7].id == 8 && blocks[8].id == 9, "nested closure order");
@@ -930,7 +948,7 @@ sub _tool_change[#tool_number] {
             f.service();
             f.sim.advanceTick();
         }
-        check(f.driver.state() == PreparedDriverState::Completed && f.completed == 10, "legacy after terminal");
+        check(f.driver.state() == PreparedDriverState::Completed && f.completed == 10, "exact stop after continuous terminal");
     }
 
     void driverExhaustion(bool more, bool hold = false, bool end = false) {
@@ -1138,13 +1156,13 @@ sub _tool_change[#tool_number] {
             }
         }
         const auto &stats = f.driver.planningDiagnostics().windows;
-        check(stats.enteredNormal.compilation.calls == stats.activations && stats.enteredAlternative.compilation.calls == waits
+        check(stats.enteredNormal.compilation.calls + 1 == stats.activations && stats.enteredAlternative.compilation.calls == waits
             && f.driver.planningDiagnostics().continuousModeInputs == 8 && f.driver.planningDiagnostics().timeLaw.correctionPassLocality.empty(),
             "selected compilation diagnostics exclude abandoned candidates and repeated input loads");
         check(stats.supplyRests == waits && stats.alternatives == waits && stats.restartActivations + stats.exhaustedClosures == waits
             && stats.restartCommits == stats.restartActivations && stats.recoverySolves >= stats.restartActivations
-            && stats.alternativeSeconds > 0 && stats.normalSeconds > 0 && stats.markers == f.markers.size()
-            && stats.completedChunks == f.entered.size() && !stats.liveTickets, "starvation diagnostics");
+            && stats.alternativeSeconds > 0 && stats.normalSeconds > 0 && stats.markers == f.markers.size() + 1
+            && stats.completedChunks == f.entered.size() + 1 && !stats.liveTickets, "starvation diagnostics");
         check(waits >= 2 && result && std::holds_alternative<ReleaseSynchronization>(*result)
             && !f.driver.windowOutstanding() && f.markers.size() == 8 && f.completed == 9
             && f.tracker.snapshot().completedBlocks.size() == 9 && std::abs(f.sim.currentSnapshot().commanded.position.x - 64) < 1e-8,
@@ -1325,7 +1343,7 @@ sub _tool_change[#tool_number] {
         TrajectoryPlanner planner{{}, 2};
         Coordinator owner(planner, {});
         const auto a = initial(owner);
-        SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+        SimulationExecutor sim(0.001, MachineConfiguration{});
         auto &writer = *sim.planningWindows();
         check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
             && writer.requestWindows(1), "cursor ownership");
@@ -1396,12 +1414,12 @@ sub _tool_change[#tool_number] {
         const auto a = initial(owner);
         const auto &stop = *a->window->alternative;
         owner.close();
-        check(planner.enqueue(TrajectoryPlannerInput{SpindleStop{}}), "legacy item after discarded private plan");
+        check(planner.enqueue(TrajectoryPlannerInput{SpindleStop{}}), "exact stop after discarded private plan");
         const auto plan = planner.planOne().value();
         const auto &chunk = std::get<PlanChunk>(plan->items.front());
         check(chunk.predecessorBranch == 0 && chunk.branchState.position.length() == 0
             && chunk.id > stop.chunks.back().id && chunk.normalMotion[0].id > stop.chunks.back().stopTail[0].id,
-            "abandoned initial candidate cannot advance the legacy pose or recycle physical IDs");
+            "abandoned initial candidate cannot advance the planner pose or recycle physical IDs");
     }
 
     void exhaustedCursor(bool more) {
@@ -2208,7 +2226,9 @@ sub _tool_change[#tool_number] {
                 window.alternative->chunks.push_back(chunk);
             }
         }
-        plan->window->alternative->completesThrough.resize(count - normal);
+        if (alternative) {
+            plan->window->alternative->completesThrough.resize(count - normal);
+        }
         plan->completesThrough.resize(normal);
         plan->items.resize(normal);
         plan->inputs.erase(plan->inputs.begin() + 2 * normal, plan->inputs.end());
@@ -2291,7 +2311,7 @@ sub _tool_change[#tool_number] {
     }
 
     void epochFences(const Fixture &f) {
-        auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+        auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Session);
         auto &writer = *core->planningWindows();
         ExecutionEpochFence fence;
         demand(*core, 1, ExecutorDemandMode::Idle);
@@ -2302,9 +2322,9 @@ sub _tool_change[#tool_number] {
         demand(*core, 2, ExecutorDemandMode::Run);
         core->serviceImmediate();
         const auto plan = timed(f, 3, 0, 0.002);
-        for (const auto &item : plan->items) {
-            check(core->tryPublish(item) == PublishResult::Published, "queued legacy packet");
-        }
+        check(writer.requestWindows(1), "enter registered motion");
+        core->serviceImmediate();
+        const auto handle = submit(writer, plan, f.planner);
         for (unsigned tick = 0; tick < 3; ++tick) {
             core->servoTick();
         }
@@ -2315,16 +2335,21 @@ sub _tool_change[#tool_number] {
         check(!writer.registerEpoch(2, 3) && writer.pollFence(fence) && fence.session == 123 && fence.epoch == 1
             && fence.result == EpochResult::Stopped && fence.generation == 3 && fence.partial.chunk == 2
             && fence.partial.parameter == 0.5 && !writer.pollFence(fence), "single Stop fence with the last executed cursor");
-        ExecutionEvent event;
+        WindowEvent event;
         unsigned markers = 0;
         unsigned retired = 0;
-        while (core->tryTakeEvent(event)) {
-            markers += std::holds_alternative<ExecutionMarkerReached>(event);
-            if (const auto *completion = std::get_if<ChunkRetired>(&event)) {
+        while (writer.tryTakeWindowEvent(event)) {
+            markers += std::holds_alternative<ExecutionMarkerReached>(event.effect);
+            if (const auto *completion = std::get_if<ChunkRetired>(&event.effect)) {
                 check(completion->chunk == 1, "partial or queued work cannot retire as completed");
                 ++retired;
             }
         }
+        reply(writer, handle, Status::Ok, plan);
+        reply(writer, handle, Status::Activated, plan);
+        reply(writer, handle, Status::Retired, plan);
+        check(writer.releaseWindows(1), "drain partial motion");
+        core->serviceImmediate();
         check(markers == 3 && retired == 1, "post-fence drain preserves earned prefix effects");
         check(!writer.requestWindows(1) && !writer.registerEpoch(1, 3)
             && core->tryPublish(plan->items.front()) == PublishResult::Invalid, "reject sealed publication");
@@ -2339,41 +2364,37 @@ sub _tool_change[#tool_number] {
             && fence.generation == 6 && !fence.partial.chunk, "Idle supersedes Run in an empty program");
     }
 
-    void sharedExecution(const Fixture &f) {
+    void sessionExecution(const Fixture &f) {
         using Owner = WindowOwnership;
         const MachineConfiguration config;
-        InProcessSimulationRuntime legacy(config);
-        check(!legacy.endpoint().planningWindows(), "legacy Simulation default");
-        InProcessSimulationRuntime runtime(config, SimulationWindowMode::Shared);
+        InProcessSimulationRuntime standard(config);
+        check(standard.endpoint().planningWindows(), "Simulation requires atomic publication");
+        InProcessSimulationRuntime runtime(config);
         check(runtime.endpoint().planningWindows(), "optional Simulation publication interface");
 
-        SimulationExecutor sim(0.001, config, SimulationWindowMode::Shared);
+        SimulationExecutor sim(0.001, config);
         auto &writer = *sim.planningWindows();
         const auto item = timed(f, 1, 0, 0.002);
-        auto &chunk = std::get<PlanChunk>(item->items.front());
-        chunk.stopTail[0].duration = 0.001;
-        chunk.stopTail[0].inverseDuration = 1000;
-        chunk.stopTail[0].inverseDurationSquared = 1e6;
-        chunk.stopTail[0].inverseDurationCubed = 1e9;
-        const auto &legacyItem = item->items.front();
+        auto serviceItem = test::serviceProbe(1, 1, 0);
+        check(sim.tryPublish(item->items.front()) == PublishResult::Invalid, "raw plan publication must fail");
 
         check(!writer.requestWindows(0) && !writer.reserve(item, identity(item)), "no implicit ownership");
-        check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "shared Run");
+        check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "window Run");
         sim.serviceImmediate();
         check(writer.requestWindows(2), "request stale epoch");
         sim.serviceImmediate();
-        check(writer.ownership() == Owner::Legacy, "reject stale epoch");
-        check(sim.tryPublish(legacyItem) == PublishResult::Published, "legacy item before window");
+        check(writer.ownership() == Owner::Service, "reject stale epoch");
+        check(sim.tryPublish(serviceItem) == PublishResult::Published, "service item before window");
         check(writer.requestWindows(1) && writer.ownership() == Owner::Entering, "request while queued");
-        check(sim.tryPublish(legacyItem) == PublishResult::Invalid && !writer.requestWindows(1), "pending handoff excludes publication");
+        check(sim.tryPublish(serviceItem) == PublishResult::Invalid && !writer.requestWindows(1), "pending handoff excludes publication");
         sim.advanceTick();
-        check(writer.ownership() == Owner::Legacy && sim.currentSnapshot().activeChunk == 1, "legacy work wins");
+        check(writer.ownership() == Owner::Service && sim.currentSnapshot().activeChunk == 1, "service work wins");
         sim.advanceTick();
         sim.advanceTick();
-        check(sim.currentSnapshot().state == BackendState::Held, "legacy stationary boundary");
+        check(sim.currentSnapshot().state == BackendState::Held, "service stationary boundary");
         check(writer.requestWindows(1), "request before event drain");
         sim.serviceImmediate();
-        check(writer.ownership() == Owner::Legacy, "legacy effects precede window");
+        check(writer.ownership() == Owner::Service, "service effects precede window");
         sim.discardPendingEvents();
         check(writer.requestWindows(1), "request windows");
         sim.serviceImmediate();
@@ -2383,34 +2404,34 @@ sub _tool_change[#tool_number] {
         const auto plan = timed(f, 1, 0, 0.002, 2);
         plan->window->predecessor.reset();
         const auto upload = writer.reserve(plan, identity(plan)).value();
-        check(!writer.requestLegacy(1) && writer.cancel(upload) == Status::Ok, "private upload blocks release");
+        check(!writer.releaseWindows(1) && writer.cancel(upload) == Status::Ok, "private upload blocks release");
         const auto handle = submit(writer, plan, f.planner);
-        check(!writer.requestLegacy(1), "commit blocks release");
+        check(!writer.releaseWindows(1), "commit blocks release");
         sim.advanceTick();
-        check(sim.tryPublish(legacyItem) == PublishResult::Invalid, "legacy excluded during window");
+        check(sim.tryPublish(serviceItem) == PublishResult::Invalid, "service excluded during window");
         sim.advanceTick();
         WindowSnapshot snapshot;
         check(writer.tryTakeWindowSnapshot(snapshot) && snapshot.phase == WindowPhase::Terminal
-            && snapshot.execution.lastBranch == 3, "shared terminal rest");
-        check(writer.returned(handle) && !writer.requestLegacy(1), "return alone insufficient");
+            && snapshot.execution.lastBranch == 3, "window terminal rest");
+        check(writer.returned(handle) && !writer.releaseWindows(1), "return alone insufficient");
         reply(writer, handle, Status::Ok, plan);
         reply(writer, handle, Status::Activated, plan);
         reply(writer, handle, Status::Retired, plan);
-        check(!writer.requestLegacy(1), "undrained route effects");
+        check(!writer.releaseWindows(1), "undrained route effects");
         WindowEvent event;
         unsigned markers = 0;
         while (writer.tryTakeWindowEvent(event)) {
             markers += std::holds_alternative<ExecutionMarkerReached>(event.effect);
         }
-        check(markers == 2 && !writer.requestLegacy(2) && writer.requestLegacy(1), "selected effects precede release");
+        check(markers == 2 && !writer.releaseWindows(2) && writer.releaseWindows(1), "selected effects precede release");
         check(writer.ownership() == Owner::Leaving && !writer.reserve(f.first, identity(f.first)), "release pending");
         sim.serviceImmediate();
-        check(writer.ownership() == Owner::Legacy, "legacy ownership acknowledged");
-        chunk.id = chunk.branch = 4;
-        chunk.predecessorBranch = 3;
-        check(sim.tryPublish(legacyItem) == PublishResult::Published, "legacy after window");
+        check(writer.ownership() == Owner::Service, "service ownership acknowledged");
+        serviceItem.id = serviceItem.branch = 4;
+        serviceItem.predecessorBranch = 3;
+        check(sim.tryPublish(serviceItem) == PublishResult::Published, "service after window");
         sim.runUntilIdle();
-        check(sim.currentSnapshot().lastBranch == 4 && sim.currentSnapshot().state == BackendState::Held, "legacy completes");
+        check(sim.currentSnapshot().lastBranch == 4 && sim.currentSnapshot().state == BackendState::Held, "service completes");
         sim.discardPendingEvents();
         check(sim.trySubmit(SetJointPositionRequest{.id = 7, .joints = 1}) == SubmitResult::Submitted, "service control restored");
         sim.serviceImmediate();
@@ -2420,7 +2441,7 @@ sub _tool_change[#tool_number] {
 
     void sealedUpload(const Fixture &f) {
         for (bool committed : {false, true}) {
-            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Session);
             auto &writer = *core->planningWindows();
             check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "register upload epoch");
             demand(*core, 1, ExecutorDemandMode::Run);
@@ -2435,7 +2456,7 @@ sub _tool_change[#tool_number] {
             core->servoTick();
             ExecutionEpochFence fence;
             check(writer.pollFence(fence) && fence.result == EpochResult::Stopped && !writer.requestFailure({1, WindowFailureScope::Epoch})
-                && !writer.reserve(plan, identity(plan)) && !writer.requestLegacy(1), "sealed ownership still drains");
+                && !writer.reserve(plan, identity(plan)) && !writer.releaseWindows(1), "sealed ownership still drains");
             if (committed) {
                 reply(writer, handle, Status::Stale, plan);
             } else {
@@ -2443,17 +2464,17 @@ sub _tool_change[#tool_number] {
                     "seal denies private commit but permits cancellation");
             }
             WindowEvent event;
-            check(writer.returned(handle) && !writer.tryTakeWindowEvent(event) && writer.requestLegacy(1), "unentered upload has no effects");
+            check(writer.returned(handle) && !writer.tryTakeWindowEvent(event) && writer.releaseWindows(1), "unentered upload has no effects");
             core->serviceImmediate();
-            check(writer.ownership() == WindowOwnership::Legacy && !writer.pollFence(fence), "handoff does not repeat the fence");
+            check(writer.ownership() == WindowOwnership::Service && !writer.pollFence(fence), "handoff does not repeat the fence");
         }
     }
 
-    void sharedShutdown(const Fixture &f) {
+    void sessionShutdown(const Fixture &f) {
         std::weak_ptr<const PlannedExecution> resident;
         std::weak_ptr<const PlannedExecution> uploading;
         {
-            SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+            SimulationExecutor sim(0.001, MachineConfiguration{});
             auto &writer = *sim.planningWindows();
             check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
                 && writer.requestWindows(1), "shutdown entry");
@@ -2475,7 +2496,7 @@ sub _tool_change[#tool_number] {
 
     void protectedOverride(const Fixture &f) {
         for (unsigned action = 0; action < 4; ++action) {
-            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+            auto core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Session);
             auto &writer = *core->planningWindows();
             demand(*core, 1, ExecutorDemandMode::Run);
             check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "protective fixture ownership");
@@ -2510,7 +2531,7 @@ sub _tool_change[#tool_number] {
         using Scope = WindowFailureScope;
         using Result = WindowFailureStatus;
         for (unsigned delay : {0U, 2U, 3U, 4U, 5U}) {
-            SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+            SimulationExecutor sim(0.001, MachineConfiguration{});
             auto &writer = *sim.planningWindows();
             check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
                 && writer.requestWindows(1), "failure ownership");
@@ -2557,9 +2578,9 @@ sub _tool_change[#tool_number] {
             while (writer.poll(reply, associations)) {
                 check(reply.id.window != 2 || reply.status != Status::Activated, "ready successor inhibited");
             }
-            check(writer.requestLegacy(1), "failed rest release");
+            check(writer.releaseWindows(1), "failed rest release");
             sim.serviceImmediate();
-            check(writer.ownership() == WindowOwnership::Legacy && !writer.requestWindows(1)
+            check(writer.ownership() == WindowOwnership::Service && !writer.requestWindows(1)
                 && sim.tryPublish(plan->items.front()) == PublishResult::Invalid, "failed epoch cannot resume after handoff");
         }
     }
@@ -2568,7 +2589,7 @@ sub _tool_change[#tool_number] {
         MachineConfiguration configuration;
         configuration.simulation.servoPeriod = 0.001;
         configuration.simulation.schedulerPeriod = 0.002;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        InProcessSimulationRuntime runtime(configuration);
         runtime.start();
         auto &endpoint = runtime.endpoint();
         auto &writer = *endpoint.planningWindows();
@@ -2619,9 +2640,9 @@ sub _tool_change[#tool_number] {
         while (writer.tryTakeWindowEvent(event)) {
             rests += std::holds_alternative<WindowRest>(event.effect);
         }
-        check(rests == !cancel && writer.requestLegacy(1), "accelerated selected effects drain");
+        check(rests == !cancel && writer.releaseWindows(1), "accelerated selected effects drain");
         runtime.serviceImmediate();
-        check(writer.ownership() == WindowOwnership::Legacy, "accelerated ownership return");
+        check(writer.ownership() == WindowOwnership::Service, "accelerated ownership return");
         static_cast<void>(runtime.stop());
     }
 
@@ -2629,7 +2650,7 @@ sub _tool_change[#tool_number] {
         MachineConfiguration configuration;
         configuration.simulation.servoPeriod = 0.001;
         configuration.simulation.schedulerPeriod = 0.002;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
+        InProcessSimulationRuntime runtime(configuration);
         runtime.start();
         auto &endpoint = runtime.endpoint();
         auto &writer = *endpoint.planningWindows();
@@ -2699,14 +2720,14 @@ sub _tool_change[#tool_number] {
         while (writer.poll(disposition, associations)) {
             ++replies;
         }
-        check(replies == (late ? 2 : 4) && writer.requestLegacy(1), "all tickets settled");
+        check(replies == (late ? 2 : 4) && writer.releaseWindows(1), "all tickets settled");
         runtime.serviceImmediate();
-        check(writer.ownership() == WindowOwnership::Legacy, "batch boundary ownership return");
+        check(writer.ownership() == WindowOwnership::Service, "batch boundary ownership return");
         static_cast<void>(runtime.stop());
     }
 
-    void sharedSupplyHold(const Fixture &f) {
-        SimulationExecutor sim(0.001, MachineConfiguration{}, SimulationWindowMode::Shared);
+    void sessionSupplyHold(const Fixture &f) {
+        SimulationExecutor sim(0.001, MachineConfiguration{});
         auto &writer = *sim.planningWindows();
         check(sim.publishDemand({1, 1, ExecutorDemandMode::Run}) == DemandPublishResult::Published
             && writer.registerEpoch(1, 0) && writer.requestWindows(1), "initial request");
@@ -2722,12 +2743,12 @@ sub _tool_change[#tool_number] {
         while (writer.tryTakeWindowEvent(event)) { }
         ExecutionEpochFence fence;
         check(!writer.pollFence(fence), "supply rest never seals");
-        check(writer.requestLegacy(1), "request release at supply rest");
+        check(writer.releaseWindows(1), "request release at supply rest");
         sim.serviceImmediate();
         WindowSnapshot snapshot;
         check(writer.ownership() == WindowOwnership::Windows && writer.tryTakeWindowSnapshot(snapshot)
             && snapshot.phase == WindowPhase::SupplyHeld, "supply rest retains ownership");
-        check(writer.requestLegacy(1, 2), "request closure of wrong supply boundary");
+        check(writer.releaseWindows(1, 2), "request closure of wrong supply boundary");
         sim.serviceImmediate();
         check(writer.ownership() == WindowOwnership::Windows, "wrong boundary cannot release supply hold");
         check(sim.publishDemand({2, 2, ExecutorDemandMode::Run}) == DemandPublishResult::Published, "new epoch during supply hold");
@@ -2737,9 +2758,9 @@ sub _tool_change[#tool_number] {
         check(sim.publishDemand({3, 1, ExecutorDemandMode::Stop}) == DemandPublishResult::Published, "Stop supply hold");
         sim.advanceTick();
         check(writer.pollFence(fence) && fence.result == EpochResult::Stopped && fence.generation == 3, "Stop seals supply wait");
-        check(writer.requestLegacy(1), "release after Stop");
+        check(writer.releaseWindows(1), "release after Stop");
         sim.serviceImmediate();
-        check(writer.ownership() == WindowOwnership::Legacy, "Stop closes supply hold");
+        check(writer.ownership() == WindowOwnership::Service, "Stop closes supply hold");
     }
 
     void individualCoverage() {
@@ -2751,7 +2772,7 @@ sub _tool_change[#tool_number] {
             input.commandId = id;
             check(planner.enqueue(std::move(input)), "enqueue individual item");
             auto result = planner.planWindow().value();
-            check(result && !result->window && result->items.size() == 1 && result->hasItemCoverage()
+            check(result && result->items.size() == 1 && result->window.has_value() == std::holds_alternative<PlanChunk>(result->items.front()) && result->hasItemCoverage()
                 && result->completesThrough.front() == id, "individual command coverage");
 
             return result;
@@ -3269,8 +3290,8 @@ sub _tool_change[#tool_number] {
         using OrderedReply = transport::Ordered<transport::Reply>;
         using OrderedDisposition = transport::Ordered<Pool::Disposition>;
         std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
-        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Shared);
-        transport::PeerBridge bridge{*core, *channels, {{17, transport::Mode::Shared, 0.001}}, TrajectoryLimits{}};
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Session);
+        transport::PeerBridge bridge{*core, *channels, {{17, 0.001}}, TrajectoryLimits{}};
         transport::PeerBridge::Ingress ingress{};
         std::unique_ptr<transport::Upload> packet = std::make_unique<transport::Upload>();
         transport::Sequence sent = 0;
@@ -3330,9 +3351,9 @@ sub _tool_change[#tool_number] {
             }
             check(ipcTryPush(channels->requests, {17, ++request, 1, 1, 1, transport::Enter{}}), "enqueue handoff");
             pump();
-            ingress.legacyItems = 1;
+            ingress.serviceItems = 1;
             pump();
-            check(core->planningWindows()->ownership() == WindowOwnership::Legacy, "handoff passed pending control");
+            check(core->planningWindows()->ownership() == WindowOwnership::Service, "handoff passed pending control");
             ingress.controls = 1;
             pump(2);
             waiting();
@@ -3393,9 +3414,9 @@ sub _tool_change[#tool_number] {
 
     using Proxy = transport::FrontendProxy;
     struct RemoteRuntime : BackendRuntime {
-        static constexpr transport::Connection connection{17, transport::Mode::Shared, 0.001};
+        static constexpr transport::Connection connection{17, 0.001};
         std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
-        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, productionExecutorConfiguration(MachineConfiguration{}, 0.001), 17, Core::WindowMode::Shared);
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, productionExecutorConfiguration(MachineConfiguration{}, 0.001), 17, Core::WindowMode::Session);
         transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
         transport::FrontendBackend backend{*core, *channels, connection, {connection}};
         MotionBackend &endpoint() noexcept override { return backend; }
@@ -3431,7 +3452,7 @@ sub _tool_change[#tool_number] {
                     throw std::runtime_error(*result.update.error);
                 }
                 if (result.update.state == ProgramOperationState::Paused) {
-                    check(!paused && runtime.backend.ownership() == WindowOwnership::Legacy
+                    check(!paused && runtime.backend.ownership() == WindowOwnership::Service
                         && session.coordinator().commands().tryPush(Resume{}), "remote M0 after handoff");
                     paused = true;
                 }
@@ -3442,7 +3463,8 @@ sub _tool_change[#tool_number] {
             }
             const auto &stats = session.driver().planningDiagnostics().windows;
             check(stats.epoch == *epoch && stats.terminalRests && stats.fence == EpochResult::Completed && runtime.backend.deliveryDrained()
-                && paused == (activity == MachineActivity::Program) && items, "remote session presentation and fence");
+                && paused == (activity == MachineActivity::Program) && !items
+                && stats.markers == (activity == MachineActivity::Program ? 3 : 1), "remote session presentation and fence");
             (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
         }
         check(session.powerOff(), "portable session shutdown");
@@ -3461,7 +3483,7 @@ sub _tool_change[#tool_number] {
         PreparedCommandId activated = 0;
         PreparedCommandId completed = 0;
         ChunkId lastChunk = 0;
-        unsigned legacy = 0;
+        unsigned service = 0;
 
         explicit RemoteProgram(unsigned lines = 8) {
             check(demand.request(1, ExecutorDemandMode::Idle), "remote power on");
@@ -3505,7 +3527,7 @@ sub _tool_change[#tool_number] {
             controller.observeDriverState();
             if (pump && controller.active() && !controller.stopRequested()) {
                 for (unsigned i = 0; i < 64; ++i) {
-                    if (!driver.pumpOne([&](const MachineCommand &, const ExecutionItem &) { ++legacy; })) {
+                    if (!driver.pumpOne([&](const MachineCommand &, const ExecutionItem &) { ++service; })) {
                         break;
                     }
                 }
@@ -3513,7 +3535,7 @@ sub _tool_change[#tool_number] {
         }
 
         void peer(unsigned ticks = 1) {
-            check(bridge.service({legacy, 0}), "remote peer service");
+            check(bridge.service({service, 0}), "remote peer service");
             for (unsigned i = 0; i < ticks; ++i) {
                 core->servoTick();
             }
@@ -3566,7 +3588,7 @@ sub _tool_change[#tool_number] {
             check(!f.stats.restartActivations && f.stats.cancellations && f.commands.tryPush(Resume{}), "cancel old restart");
         }
         f.until([&] { return f.driver.state() == PreparedDriverState::Completed || !f.controller.active(); });
-        check(f.controller.active() && f.backend.ownership() == WindowOwnership::Legacy && f.completed == 8
+        check(f.controller.active() && f.backend.ownership() == WindowOwnership::Service && f.completed == 8
             && f.activated == 8 && !f.stats.liveTickets && f.stats.peakTickets <= 2, "remote selected effects and ownership");
         check(starve ? f.stats.restartActivations && f.stats.supplyRests : f.stats.successors && !f.stats.supplyRests,
             "remote selected continuation");
@@ -3673,12 +3695,12 @@ sub _tool_change[#tool_number] {
     }
 
     struct ProxyFixture {
-        static constexpr transport::Connection connection{17, transport::Mode::Shared, 0.001};
+        static constexpr transport::Connection connection{17, 0.001};
         std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
-        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Shared);
+        std::unique_ptr<Core> core = std::make_unique<Core>(0.001, ProductionExecutorConfiguration{}, 17, Core::WindowMode::Session);
         transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
         Proxy proxy{*channels, connection, {connection}};
-        transport::Sequence legacy = 0;
+        transport::Sequence service = 0;
 
         void pump(unsigned passes = 1) {
             for (unsigned i = 0; i < passes; ++i) {
@@ -3688,7 +3710,7 @@ sub _tool_change[#tool_number] {
 
         template<typename T>
         T take() {
-            const auto delivery = proxy.service(legacy);
+            const auto delivery = proxy.service(service);
             check(delivery && std::holds_alternative<T>(*delivery), "unexpected proxy delivery");
 
             return std::get<T>(*delivery);
@@ -3701,10 +3723,10 @@ sub _tool_change[#tool_number] {
             return result;
         }
 
-        void drainLegacy() {
+        void drainService() {
             ExecutionEvent event;
             while (core->tryTakeEvent(event)) {
-                ++legacy;
+                ++service;
             }
         }
 
@@ -3748,8 +3770,8 @@ sub _tool_change[#tool_number] {
             pump();
             core->serviceImmediate();
             pump();
-            drainLegacy();
-            check(reply().owner == WindowOwnership::Legacy, "proxy legacy acknowledgement");
+            drainService();
+            check(reply().owner == WindowOwnership::Service, "proxy service acknowledgement");
         }
     };
 
@@ -3757,9 +3779,8 @@ sub _tool_change[#tool_number] {
         ProxyFixture b(false);
         auto &proxy = b.proxy;
         b.core->serviceImmediate();
-        const auto plan = timed(f, 1, 0, 0.002);
-        check(b.core->tryPublish(plan->items.front()) == PublishResult::Published, "proxy legacy publication");
-        // Include the one-second legacy stop tail.
+        check(b.core->tryPublish(test::serviceProbe(1, 1, 0)) == PublishResult::Published, "proxy service publication");
+        // Include the one-second service stop tail.
         for (unsigned i = 0; i < 1003; ++i) {
             b.core->servoTick();
         }
@@ -3768,14 +3789,14 @@ sub _tool_change[#tool_number] {
         while (b.core->tryTakeEvent(event)) {
             ++held;
         }
-        check(held && proxy.enter({1, 0}) == Status::Ok, "entry with outstanding legacy effects");
+        check(held && proxy.enter({1, 0}) == Status::Ok, "entry with outstanding service effects");
         b.pump();
         b.core->serviceImmediate();
         b.pump();
-        b.legacy = held - 1;
+        b.service = held - 1;
         b.take<std::monostate>();
-        check(proxy.reserve(f.first, identity(f.first)).status != Status::Ok, "handoff crossed legacy effect");
-        b.legacy = held;
+        check(proxy.reserve(f.first, identity(f.first)).status != Status::Ok, "handoff crossed service effect");
+        b.service = held;
         check(b.reply().owner == WindowOwnership::Windows, "missing frontend entry");
 
         check(proxy.requestFailure({1, WindowFailureScope::Moving, 9}).value() == 1, "obsolete failure");
@@ -3846,7 +3867,7 @@ sub _tool_change[#tool_number] {
             demand(*b.core, 2, ExecutorDemandMode::Idle);
             b.core->serviceImmediate();
             b.pump();
-            b.drainLegacy();
+            b.drainService();
             check(b.take<ExecutionEpochFence>().result == EpochResult::Completed && b.proxy.drained(), "proxy normal drain");
         }
     }
@@ -3941,8 +3962,8 @@ sub _tool_change[#tool_number] {
         b.pump();
         b.reply();
         check(proxy.returned(handle) && !proxy.drained(), "private cancellation without completion");
-        b.drainLegacy();
-        check(b.take<ExecutionEpochFence>().result == EpochResult::Stopped, "Stop fence passed held legacy event");
+        b.drainService();
+        check(b.take<ExecutionEpochFence>().result == EpochResult::Stopped, "Stop fence passed held service event");
         b.leave();
         check(proxy.drained() && proxy.registerEpoch(1, 2, {1, 1}) == Status::Stale
             && proxy.registerEpoch(2, 2, {1, 1}) == Status::Ok, "proxy epoch rollover");
@@ -4109,7 +4130,7 @@ sub _tool_change[#tool_number] {
         b.core->serviceImmediate();
         b.pump();
         const auto leave = b.receive();
-        check(leave.value.owner == WindowOwnership::Legacy && leave.through.routes == 166 && leave.through.dispositions == 3,
+        check(leave.value.owner == WindowOwnership::Service && leave.through.routes == 166 && leave.through.dispositions == 3,
             "leave bypassed ordered effects");
     }
 
@@ -4196,7 +4217,7 @@ sub _tool_change[#tool_number] {
         auto region = std::make_unique<IpcSharedRegion>();
         initializeIpcSharedRegion(*region, {}, 1, {RemoteRuntime::connection});
         RemoteRuntime timing;
-        IpcExecutorBridge bridge(*region, timing, *b.core);
+        IpcExecutorBridge bridge(*region, timing, *b.core, b.bridge);
         SharedLatestValueProducer<ExecutorDemand> producer(region->demand);
         const bool after = race == RestartRace::StopAfter;
         const bool stop = after || race == RestartRace::StopBefore;
@@ -4442,8 +4463,8 @@ sub _tool_change[#tool_number] {
         b.pump(12);
         b.acknowledge(h);
         const auto stopped = b.fence(EpochResult::Stopped, 2);
-        check(stopped.through.failures == 4 && stopped.through.dispositions == 3 && stopped.through.legacy
-            && !stopped.value.failureRequest, "Stop omitted blocked Interrupted or legacy acknowledgement");
+        check(stopped.through.failures == 4 && stopped.through.dispositions == 3 && stopped.through.serviceEvents
+            && !stopped.value.failureRequest, "Stop omitted blocked Interrupted or service acknowledgement");
         b.exchange(transport::Leave{}, Status::Busy);
         b.failure(1, Result::Stale, 0);
         b.failure(2, Result::Stale, 1);
@@ -4457,13 +4478,7 @@ sub _tool_change[#tool_number] {
 
     void bridgeMixedDelivery(const Fixture &f) {
         BridgeFixture b(false);
-        const auto item = timed(f, 1, 0, 0.002);
-        auto &tail = std::get<PlanChunk>(item->items.front()).stopTail[0];
-        tail.duration = 0.001;
-        tail.inverseDuration = 1000;
-        tail.inverseDurationSquared = 1e6;
-        tail.inverseDurationCubed = 1e9;
-        check(b.core->tryPublish(item->items.front()) == PublishResult::Published, "legacy before handoff");
+        check(b.core->tryPublish(test::serviceProbe(1, 1, 0)) == PublishResult::Published, "probe before handoff");
         for (unsigned i = 0; i < 3; ++i) {
             b.core->servoTick();
         }
@@ -4473,7 +4488,7 @@ sub _tool_change[#tool_number] {
             b.core->serviceImmediate();
             b.pump();
 
-            return b.receive(expected).through.legacy;
+            return b.receive(expected).through.serviceEvents;
         };
         const auto unread = enter(Status::Busy);
         ExecutionEvent event;
@@ -4481,7 +4496,7 @@ sub _tool_change[#tool_number] {
         while (b.core->tryTakeEvent(event)) {
             ++count;
         }
-        check(count && unread == count && enter(Status::Ok) == count, "handoff missed legacy effects");
+        check(count && unread == count && enter(Status::Ok) == count, "handoff missed service effects");
 
         const auto plan = timed(f, 1, 0, 0.002, 2);
         plan->window->predecessor.reset();
@@ -4493,43 +4508,40 @@ sub _tool_change[#tool_number] {
         b.acknowledge(handle);
         const auto latch = b.failure(1, WindowFailureStatus::Latched, 0);
         const auto rest = b.failure(1, WindowFailureStatus::AtRest, 1);
-        check(latch.through.legacy == count && latch.through.dispositions == 2 && rest.through.legacy == count
-            && rest.through.dispositions == 3, "failure omitted earlier legacy or window effects");
+        check(latch.through.serviceEvents == count && latch.through.dispositions == 2 && rest.through.serviceEvents == count
+            && rest.through.dispositions == 3, "failure omitted earlier service or window effects");
         for (unsigned i = 0; i < 3; ++i) {
             BridgeFixture::OrderedDisposition disposition;
             check(ipcTryPop(b.channels->dispositions, disposition) && disposition.value.handle == handle
-                && disposition.through.dispositions == i && disposition.through.legacy == count
+                && disposition.through.dispositions == i && disposition.through.serviceEvents == count
                 && disposition.through.failures == (i == 2 ? 1 : 0), "disposition crossed latch or depends on later rest");
         }
         const auto fence = b.fence(EpochResult::PlanningFailed, 1);
-        check(fence.through.legacy == count && fence.through.routes == 6 && fence.through.dispositions == 3
+        check(fence.through.serviceEvents == count && fence.through.routes == 6 && fence.through.dispositions == 3
             && fence.through.failures == 2, "mixed epoch fence omitted prior effects");
     }
 
-    void bridgeLegacyFence(const Fixture &f) {
+    void bridgeServiceFence(const Fixture &) {
         BridgeFixture b(false);
-        const auto plan = timed(f, 3, 0, 0.002);
-        for (const auto &item : plan->items) {
-            check(b.core->tryPublish(item) == PublishResult::Published, "legacy packet");
-        }
+        check(b.core->tryPublish(test::serviceProbe(1, 2)) == PublishResult::Published, "probe before fence");
         for (unsigned i = 0; i < 3; ++i) {
             b.core->servoTick();
         }
         ExecutionEvent pending;
-        check(b.core->tryTakeEvent(pending), "hold one legacy event outside core");
+        check(b.core->tryTakeEvent(pending), "hold one service event outside core");
         demand(*b.core, 2, ExecutorDemandMode::Stop);
-        for (unsigned i = 0; i < 5; ++i) {
+        for (unsigned i = 0; i < 100; ++i) {
             b.core->servoTick();
         }
         b.pump();
         const auto stopped = b.fence(EpochResult::Stopped, 2);
-        check(stopped.value.partial.chunk == 2 && stopped.value.partial.parameter == 0.5
-            && !stopped.through.routes && !stopped.through.dispositions && !stopped.through.failures, "legacy partial cursor");
+        check(stopped.value.partial.chunk == 2 && stopped.value.partial.polynomial == 0
+            && !stopped.through.routes && !stopped.through.dispositions && !stopped.through.failures, "service partial cursor");
         unsigned count = 1;
         while (b.core->tryTakeEvent(pending)) {
             ++count;
         }
-        check(count > 1 && stopped.through.legacy == count, "fence omitted held or unread legacy events");
+        check(count > 1 && stopped.through.serviceEvents == count, "fence omitted held or unread service events");
         b.exchange(transport::Registration{2}, Status::Busy);
         b.post(transport::Registration{1}, 2);
         b.pump();
@@ -4542,7 +4554,7 @@ sub _tool_change[#tool_number] {
         b.core->serviceImmediate();
         b.pump(3);
         const auto completed = b.fence(EpochResult::Completed, 4, 2);
-        check(completed.through.legacy == count && !completed.value.partial.chunk, "new epoch reset delivery or inherited partial");
+        check(completed.through.serviceEvents == count && !completed.value.partial.chunk, "new epoch reset delivery or inherited partial");
         b.noFence();
     }
 
@@ -4565,7 +4577,7 @@ sub _tool_change[#tool_number] {
         check(ipcTryPop(b.channels->fences, occupied) && !occupied.value.session, "overwrote blocked fence");
         b.pump(3);
         const auto completed = b.fence(EpochResult::Completed, 2);
-        check(!completed.through.legacy && !completed.through.failures && b.bridge.drained(), "post-seal observations changed fence");
+        check(!completed.through.serviceEvents && !completed.through.failures && b.bridge.drained(), "post-seal observations changed fence");
         b.noFence();
 
         BridgeFixture fault;
@@ -4573,7 +4585,7 @@ sub _tool_change[#tool_number] {
         fault.bridge.quiesce();
         check(!fault.bridge.drained(), "unacquired core fence lost on close");
         fault.pump();
-        check(fault.fence(EpochResult::Faulted, 1).through.legacy == 1 && fault.bridge.drained(), "direct fault missing at seal");
+        check(fault.fence(EpochResult::Faulted, 1).through.serviceEvents == 1 && fault.bridge.drained(), "direct fault missing at seal");
         fault.noFence();
     }
 
@@ -4599,7 +4611,7 @@ sub _tool_change[#tool_number] {
         b.core->servoTick();
         b.pump();
         const auto stopped = b.fence(EpochResult::Stopped, 2);
-        check(!stopped.through.routes && !stopped.through.dispositions && stopped.through.legacy == 1,
+        check(!stopped.through.routes && !stopped.through.dispositions && stopped.through.serviceEvents == 1,
             "pending transfer delayed protection or earned execution credit");
         b.receive(Status::Stale);
         b.exchange(transport::Finish{handle, b.sent, true});
@@ -5114,7 +5126,9 @@ sub _tool_change[#tool_number] {
             stop.activations.push_back(activation);
             stop.geometry.commands.emplace_back();
         }
-        plan->window->alternative->completesThrough.resize(count - normal);
+        if (plan->window->alternative) {
+            plan->window->alternative->completesThrough.resize(count - normal);
+        }
         plan->completesThrough.resize(normal);
         plan->items.resize(normal);
         plan->inputs.erase(plan->inputs.begin() + first, plan->inputs.end());
@@ -5208,7 +5222,7 @@ sub _tool_change[#tool_number] {
                 demand(*b.core, 2, ExecutorDemandMode::Idle);
                 b.core->serviceImmediate();
                 b.pump();
-                b.drainLegacy();
+                b.drainService();
                 check(b.take<ExecutionEpochFence>().result == EpochResult::Completed && proxy.drained(), "streamed epoch closure");
 
                 if (repetitions > 1) {
@@ -5293,7 +5307,7 @@ sub _tool_change[#tool_number] {
 
     void denseAdmission(const Fixture &f, DenseCase scenario) {
         static_assert(Pool::ROUTE_EVENTS == 8128 && Core::EVENT_CAPACITY == 2104);
-        auto core = std::make_unique<Core>(0.125, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Shared);
+        auto core = std::make_unique<Core>(0.125, ProductionExecutorConfiguration{}, 123, Core::WindowMode::Session);
         auto &writer = *core->planningWindows();
         check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "dense registration");
         demand(*core, 1, ExecutorDemandMode::Run);
@@ -5356,7 +5370,7 @@ sub _tool_change[#tool_number] {
         check(snapshot.phase == (failed ? WindowPhase::FailedRest : supply ? WindowPhase::SupplyHeld : WindowPhase::Terminal)
             && snapshot.execution.state == BackendState::Held && snapshot.execution.demandAccepted
             && snapshot.execution.acknowledgedDemandGeneration == 1 && writer.returned(a) && writer.returned(n)
-            && !writer.requestLegacy(1, supply ? 1 : 0), "blocked dense route settlement");
+            && !writer.releaseWindows(1, supply ? 1 : 0), "blocked dense route settlement");
         if (supply) {
             reply(writer, n, failed ? Status::Revoked : Status::Stale, next);
         }
@@ -5522,6 +5536,45 @@ sub _tool_change[#tool_number] {
         peer.reply(next, Status::Retired);
     }
 
+    void exactTerminalValidation(const Fixture &f) {
+        for (unsigned variant = 0; variant < 10; ++variant) {
+            auto plan = packets(f, 1, 1);
+            auto &chunk = std::get<PlanChunk>(plan->items.front());
+            auto &span = chunk.normalMotion[0];
+            span.degree = ExecutionPolynomialDegree::Cubic;
+            check(chunk.events.push({0, SpindleEvent{true, Direction::CW, 1000}}), "spindle fixture");
+            switch (variant) {
+                case 0: break;
+                case 1: chunk.markers[0].parameter = plan->activations[0].parameter = 0.1; break;
+                case 2: chunk.events.push({0, SpindleEvent{}}); break;
+                case 3: span.coefficients[4].x = 1; break;
+                case 4: span.degree = ExecutionPolynomialDegree::Quintic; break;
+                case 5: chunk.events[0].value = SpindleEvent{false, Direction::CW, 1}; break;
+                case 6: chunk.events[0].value = SpindleEvent{true, Direction::CW, NAN}; break;
+                case 7: span.coefficients[0].x = 1e-10; break;
+                case 8: chunk.stopTail[0].coefficients[0].x = 1e-10; break;
+                case 9: chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+            }
+            Pool local(17, 0.001);
+            PeerFixture peer;
+            const auto expected = variant ? Status::Invalid : Status::Ok;
+            const auto handle = submit(local, plan, f.planner, expected);
+            const auto remote = peer.stage(plan);
+            check(peer.finish(remote) == expected, "peer exact terminal verification");
+            if (variant) {
+                check(!local.admit(boundary(plan)) && !peer.pool.admit(boundary(plan))
+                    && local.cancel(handle) == Status::Ok && peer.finish(remote, true) == Status::Ok,
+                    "invalid exact terminal became visible");
+            } else {
+                for (auto *pool : {&local, &peer.pool}) {
+                    check(pool->admit(boundary(plan)) == Status::Ok && pool->readyDescriptor()->prefix.outputs == 1
+                        && pool->readyDescriptor()->normalSuffix.outputs == 1 && pool->revoke(*pool->ready()),
+                        "terminal spindle output omitted from traversal accounting");
+                }
+            }
+        }
+    }
+
     void peerValidation(const Fixture &f) {
         PeerFixture peer;
         auto request = reservation(f.first);
@@ -5671,6 +5724,10 @@ sub _tool_change[#tool_number] {
                 case 6: stop.events.push({0, SpindleEvent{}}); break;
                 case 7: stop.normalMotion.size = MAX_NORMAL_SPANS_PER_CHUNK + 1; break;
             }
+            if (i == 7) {
+                check(pool.reserve(plan, identity(plan)).error().status == Status::Invalid, "oversized alternative");
+                continue;
+            }
             const auto h = submit(pool, plan, f.planner, Status::Invalid);
             check(!pool.admit(boundary(plan)) && pool.cancel(h) == Status::Ok, "malformed route escaped");
         }
@@ -5815,15 +5872,15 @@ int main(int argc, char **argv) {
         }
         traversalPreflight(true);
         traversalPreflight(false);
-        modalCompletionOrder(SimulationWindowMode::Legacy);
-        modalCompletionOrder(SimulationWindowMode::Shared);
+        modalCompletionOrder(false);
+        modalCompletionOrder(true);
         sessionFenceOrder();
         overrideSealedIdle(false);
         overrideSealedIdle(true);
         sessionWindows();
-        const auto cam = camRecovery(SimulationWindowMode::Shared, false);
-        check(cam == camRecovery(SimulationWindowMode::Shared, true), "CAM restart preserves nested block order");
-        check(cam == camRecovery(SimulationWindowMode::Legacy, false), "CAM Legacy preserves nested block order");
+        const auto cam = camRecovery(false);
+        check(cam == camRecovery(true), "CAM restart preserves nested block order");
+        check(cam == camRecovery(false), "repeat CAM preserves nested block order");
         sessionRecovery(false);
         sessionRecovery(true);
         for (const auto target : {WindowFailureScope::Initial, WindowFailureScope::Moving, WindowFailureScope::Restart}) {
@@ -5934,13 +5991,14 @@ int main(int argc, char **argv) {
         }
 #endif
         bridgeMixedDelivery(fixture);
-        bridgeLegacyFence(fixture);
+        bridgeServiceFence(fixture);
         bridgeFencePressure();
         bridgeProtection(fixture);
         bridgeFailureOrder(fixture);
         bridgeInitialFailure(fixture);
         bridgeFailurePressure(fixture);
         bridgeFailureInterruption(fixture);
+        exactTerminalValidation(fixture);
         peerValidation(fixture);
         diagnosticReclamation(fixture);
         delayed(fixture);
@@ -5953,8 +6011,8 @@ int main(int argc, char **argv) {
         restartProtection(fixture, ExecutorDemandMode::Disabled, false);
         reuse(fixture);
         epochFences(fixture);
-        sharedExecution(fixture);
-        sharedSupplyHold(fixture);
+        sessionExecution(fixture);
+        sessionSupplyHold(fixture);
         acceleratedSupply(fixture, false);
         acceleratedSupply(fixture, true);
         acceleratedBatchBoundary(fixture, false);
@@ -5962,7 +6020,7 @@ int main(int argc, char **argv) {
         protectedRoutes(fixture);
         protectedOverride(fixture);
         sealedUpload(fixture);
-        sharedShutdown(fixture);
+        sessionShutdown(fixture);
         individualCoverage();
         denseMotion();
         resident(fixture);

@@ -98,6 +98,10 @@ namespace ngc {
 
     MockMotionBackend::~MockMotionBackend() = default;
 
+    PlanningWindowBackend *MockMotionBackend::planningWindows() noexcept {
+        return m_impl->executor.planningWindows();
+    }
+
     PublishResult MockMotionBackend::tryPublish(
         const ExecutionItem &item) noexcept {
         return m_impl->executor.tryPublish(item);

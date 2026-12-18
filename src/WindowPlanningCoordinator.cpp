@@ -174,7 +174,7 @@ namespace ngc {
 
     WindowPlanningCoordinator::WindowPlanningCoordinator(TrajectoryPlanner &planner, Limits limits, WindowWorkerOptions worker)
         : m_planner(planner), m_stats(planner.m_diagnostics.windows), m_limits(limits), m_epoch(planner.m_compiler.nextRouteIds().epoch), m_options(std::move(worker)) {
-        if (planner.m_preparedChain || planner.m_preparedWindow || !planner.m_window.empty()) {
+        if (planner.m_preparedChain || planner.m_preparedWindow) {
             throw std::logic_error("window planning requires an empty planner");
         }
     }
@@ -326,6 +326,23 @@ namespace ngc {
         if (m_closed) {
             return Outcome::Closed;
         }
+        if (!m_solving && !m_next && !m_active && !m_chain && !m_planner.m_window.empty()) {
+            // Exact-stop slices can carry several commands. Compile one stationary
+            // transaction at a time and retain the untouched suffix in the planner.
+            m_solving = true;
+            m_solveTarget = entryTarget();
+            const auto started = std::chrono::steady_clock::now();
+            const auto origin = m_planner.m_continuousBoundary;
+            const auto predecessor = m_planner.m_compiler.nextRouteIds().predecessor;
+            // A revoked candidate spends physical IDs but leaves its input
+            // and single-command diagnostics pending until activation.
+            auto result = m_planner.compileOne(true);
+            m_planner.m_continuousBoundary = origin;
+            m_planner.m_compiler.selectBoundary(origin.position, predecessor);
+            collect(m_planner, std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+
+            return Outcome::Pending;
+        }
         if (m_solving || m_next || m_upload || !m_chain || !m_dirty || m_failure || m_streamFailure
                 || (m_active && !m_active->stopped)) {
             return Outcome::Waiting;
@@ -384,6 +401,7 @@ namespace ngc {
                 if (worker.options.timingCheckpoint) {
                     planner.m_compiler.m_timingCheckpoint = &worker.options.timingCheckpoint;
                 }
+                planner.m_continuousDiagnosticCallback = m_planner.m_continuousDiagnosticCallback;
                 planner.m_nextWindow = m_planner.m_nextWindow;
                 planner.m_continuousBoundary = entry;
                 planner.m_emittedExit = emitted;
@@ -444,6 +462,7 @@ namespace ngc {
             m_failure = result.error();
         } else if (*result) {
             auto &next = m_next.emplace();
+            next.seconds = seconds;
             next.plan = std::move(*result);
             const auto &window = *next.plan->window;
             if (const auto &stop = window.alternative) {
@@ -598,6 +617,20 @@ namespace ngc {
             return;
         }
         m_active = std::exchange(m_next, std::nullopt);
+        if (m_chain) {
+            const auto &plan = *m_active->plan;
+            auto &stats = m_planner.m_diagnostics;
+            ++stats.blendedWindows;
+            stats.blendedCommands += plan.activations.size();
+            stats.spatial += plan.window->diagnostics.spatial;
+            for (std::size_t i = 0; i < plan.items.size(); ++i) {
+                m_planner.record(plan.items[i], i ? 0 : plan.activations.size());
+            }
+            m_planner.recordPlanningTime(m_active->seconds, true);
+            if (plan.diagnostic && m_planner.m_continuousDiagnosticCallback) {
+                m_planner.m_continuousDiagnosticCallback(*plan.diagnostic, plan.inputs);
+            }
+        }
         m_stats.candidate = 0;
         m_alternative = false;
         m_acknowledged = false;
@@ -608,6 +641,10 @@ namespace ngc {
         } else if (m_active->moving) {
             selectBoundary(*m_active->moving);
         } else {
+            if (!m_chain) {
+                m_planner.recordSingle(m_planner.m_window.front(), m_active->plan->items.front(), m_active->seconds);
+                m_planner.m_window.pop_front();
+            }
             const auto &last = std::get<PlanChunk>(m_active->plan->items.back());
             m_planner.m_compiler.selectBoundary(last.branchState.position, last.branch);
             m_planner.m_continuousBoundary = last.branchState;
@@ -735,6 +772,8 @@ namespace ngc {
         m_active.reset();
         m_next.reset();
         m_later.clear();
-        clearWorkingGeometry();
+        if (m_chain) {
+            clearWorkingGeometry();
+        }
     }
 }

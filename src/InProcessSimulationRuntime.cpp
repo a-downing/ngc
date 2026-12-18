@@ -110,10 +110,8 @@ namespace ngc {
     public:
         Impl(const double servoPeriod,
              ProductionExecutorConfiguration configuration,
-             const std::vector<JointConfiguration> &joints = {}, SimulationWindowMode windows = SimulationWindowMode::Legacy)
-            : m_core(windows == SimulationWindowMode::Shared
-                ? ProductionExecutorCore(servoPeriod, configuration, nextWindowSession(), ProductionExecutorCore::WindowMode::Shared)
-                : ProductionExecutorCore(servoPeriod, configuration)) {
+             const std::vector<JointConfiguration> &joints = {})
+            : m_core(servoPeriod, configuration, nextWindowSession(), ProductionExecutorCore::WindowMode::Session) {
             m_jointSearchDirection.fill(1.0);
             m_jointActiveCondition.fill(InputCondition::Active);
             for (const auto &joint : joints) {
@@ -489,11 +487,11 @@ namespace ngc {
 
     SimulationExecutor::SimulationExecutor(
         const double servoPeriod,
-        const MachineConfiguration &configuration, SimulationWindowMode windows)
+        const MachineConfiguration &configuration)
         : m_impl(std::make_unique<Impl>(
               servoPeriod,
               simulationExecutorConfiguration(configuration),
-              configuration.joints, windows)) { }
+              configuration.joints)) { }
 
     SimulationExecutor::~SimulationExecutor() = default;
 
@@ -603,9 +601,9 @@ namespace ngc {
           m_servoTicksPerSchedulerPeriod(static_cast<std::uint32_t>(
               std::max(1.0, std::round(timing.schedulerPeriod / timing.servoPeriod)))) { }
 
-    InProcessSimulationRuntime::InProcessSimulationRuntime(const MachineConfiguration &configuration, SimulationWindowMode windows)
+    InProcessSimulationRuntime::InProcessSimulationRuntime(const MachineConfiguration &configuration)
         : m_executor(std::make_unique<SimulationExecutor>(
-              configuration.simulation.servoPeriod, configuration, windows)),
+              configuration.simulation.servoPeriod, configuration)),
           m_joints(configuration.joints),
           m_servoPeriod(configuration.simulation.servoPeriod),
           m_schedulerPeriod(configuration.simulation.schedulerPeriod),
@@ -695,7 +693,6 @@ namespace ngc {
             m_timedExecutionActive.store(false, std::memory_order_release);
             m_executorRefillRequested.store(false, std::memory_order_release);
             m_nrtRefillActive.store(false, std::memory_order_release);
-            m_rollingSupplyActive.store(false, std::memory_order_release);
         }
         m_schedulerCv.notify_all();
         m_schedulerThread.join();
@@ -732,7 +729,6 @@ namespace ngc {
         m_timedExecutionActive.store(false, std::memory_order_release);
         m_executorRefillRequested.store(false, std::memory_order_release);
         m_nrtRefillActive.store(false, std::memory_order_release);
-        m_rollingSupplyActive.store(false, std::memory_order_release);
         m_schedulerCv.notify_all();
 
         while (m_executorBatchActive.load(std::memory_order_acquire)) {
@@ -791,10 +787,6 @@ namespace ngc {
 
     void InProcessSimulationRuntime::releaseRefillOpportunity() noexcept {
         m_executorRefillRequested.store(false, std::memory_order_release);
-    }
-
-    void InProcessSimulationRuntime::setRollingSupplyActive(const bool active) noexcept {
-        m_rollingSupplyActive.store(active, std::memory_order_release);
     }
 
     void InProcessSimulationRuntime::advanceImmediate(const double seconds) {
@@ -1043,8 +1035,7 @@ namespace ngc {
 
                 if (multiplier > 1) {
                     for (;;) {
-                        while ((m_nrtRefillActive.load(std::memory_order_acquire)
-                                || m_rollingSupplyActive.load(std::memory_order_acquire))
+                        while (m_nrtRefillActive.load(std::memory_order_acquire)
                                && m_timedExecutionActive.load(std::memory_order_relaxed)) {
                             std::this_thread::yield();
                         }
@@ -1052,8 +1043,7 @@ namespace ngc {
                             break;
                         }
                         m_executorBatchActive.store(true, std::memory_order_release);
-                        if (!m_nrtRefillActive.load(std::memory_order_acquire)
-                            && !m_rollingSupplyActive.load(std::memory_order_acquire)) {
+                        if (!m_nrtRefillActive.load(std::memory_order_acquire)) {
                             break;
                         }
                         m_executorBatchActive.store(false, std::memory_order_release);
@@ -1083,10 +1073,7 @@ namespace ngc {
                     if (crossedChunk && tick + 1 < ticksThisPeriod) {
                         m_executorRefillRequested.store(true, std::memory_order_release);
                         m_executorBatchActive.store(false, std::memory_order_release);
-                        // One accelerated batch may consume several short rolling
-                        // windows. Wait for supply at each refill, just as at batch start.
-                        while ((m_executorRefillRequested.load(std::memory_order_acquire)
-                                || (multiplier > 1 && m_rollingSupplyActive.load(std::memory_order_acquire)))
+                        while (m_executorRefillRequested.load(std::memory_order_acquire)
                                && m_timedExecutionActive.load(std::memory_order_relaxed)) {
                             std::this_thread::yield();
                         }
@@ -1105,7 +1092,6 @@ namespace ngc {
         m_executorBatchActive.store(false, std::memory_order_relaxed);
         m_executorRefillRequested.store(false, std::memory_order_relaxed);
         m_nrtRefillActive.store(false, std::memory_order_relaxed);
-        m_rollingSupplyActive.store(false, std::memory_order_relaxed);
         m_servoTicks.store(0, std::memory_order_relaxed);
         m_programElapsedSeconds.store(0.0, std::memory_order_relaxed);
         m_deadlineMisses.store(0, std::memory_order_relaxed);

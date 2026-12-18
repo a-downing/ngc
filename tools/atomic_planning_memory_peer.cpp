@@ -63,7 +63,6 @@ namespace {
 
     void exercise(const std::filesystem::path &peer, const std::filesystem::path &host) {
         auto options = configuration(peer, host);
-        options.mode = window_transport::Mode::Shared;
         ExternalExecutorRuntime runtime(std::move(options));
         auto &backend = runtime.endpoint();
         ExecutorDemandController demand(backend);
@@ -78,9 +77,9 @@ namespace {
         bool sealed = false;
         const auto wait = [&](auto ready, std::source_location where = std::source_location::current()) {
             waitForWindow([&] {
-                ExecutionEvent legacy;
-                while (backend.tryTakeEvent(legacy)) {
-                    require(!std::holds_alternative<BackendUnavailable>(legacy), "lost peer");
+                ExecutionEvent service;
+                while (backend.tryTakeEvent(service)) {
+                    require(!std::holds_alternative<BackendUnavailable>(service), "lost peer");
                 }
                 require(windows.serviceFrontend(), "delivery");
                 if (auto ack = windows.pollPublication()) {
@@ -132,7 +131,7 @@ namespace {
         std::this_thread::sleep_for(150ms);
         require(demand.request(2, ExecutorDemandMode::Disabled), "disable");
         wait([&] { return sealed; });
-        wait([&] { return windows.requestLegacy(2); });
+        wait([&] { return windows.releaseWindows(2); });
         wait([&] { return windows.deliveryDrained(); });
         checkRealtimeTiming(runtime);
         const auto stopped = runtime.stop();
@@ -145,10 +144,10 @@ int main(int argc, char **argv) {
         require(argc == 4, "expected test peer, host file and mode");
         const auto peer = std::filesystem::absolute(argv[1]);
         require(peer.filename() == "ngc_ipc_test_peer.exe", "hardware-free peer required");
-        if (std::string_view(argv[3]) == "legacy") {
+        if (std::string_view(argv[3]) == "service") {
             testConfiguredMachineSessionRunsThroughIpcExecutor(peer, true);
         } else {
-            require(std::string_view(argv[3]) == "full", "expected legacy or full");
+            require(std::string_view(argv[3]) == "full", "expected service or full");
             exercise(peer, std::filesystem::absolute(argv[2]));
         }
     } catch (const std::exception &error) {

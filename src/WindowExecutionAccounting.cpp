@@ -296,7 +296,7 @@ namespace ngc {
 
     WindowExecution::WindowExecution(PlanningWindowBackend &backend, TrajectoryPlanner &planner, EpochId epoch, const ExecutorDemandController &demand, WindowWorkerOptions worker)
         : m_backend(backend), m_planner(planner), m_demand(demand), m_stats(planner.m_diagnostics.windows),
-          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}, std::move(worker)), m_accounting(m_stats), m_epoch(epoch) { }
+          m_coordinator(planner, {.referencePeriod = backend.referencePeriod()}, std::move(worker)), m_accounting(m_stats), m_epoch(epoch), m_ended(planner.windowSize() != 0) { }
 
     WindowExecution::~WindowExecution() {
         cancel();
@@ -645,7 +645,9 @@ namespace ngc {
         while (m_backend.poll(reply, plan)) {
             if (!m_accounting.disposition(reply, plan)) {
                 fail("invalid planning window disposition");
-            } else if (reply.status != Status::Ok && reply.status != Status::Retired) {
+            } else if (reply.status == Status::Retired) {
+                m_retired = reply.cursor;
+            } else if (reply.status != Status::Ok) {
                 if (!m_coordinator.observe(reply)) {
                     fail("unmatched planning window transaction");
                 }
@@ -725,7 +727,7 @@ namespace ngc {
                     fail("protected rest does not match selected execution");
                 } else {
                     m_stats.phase = WindowPhase::FailedRest;
-                    m_leaving = m_backend.requestLegacy(m_epoch);
+                    m_leaving = m_backend.releaseWindows(m_epoch);
                 }
             }
             return;
@@ -736,13 +738,13 @@ namespace ngc {
         }
         if (m_accounting.empty() && !m_upload) {
             if (m_abandoning || (!m_error && m_ended && m_accounting.rest() && !supplyHeld())) {
-                m_leaving = m_backend.requestLegacy(m_epoch);
+                m_leaving = m_backend.releaseWindows(m_epoch);
             } else if ((m_authorized || m_heldAtRest) && m_ended && m_coordinator.emptyAtRest()) {
                 m_closingSupply = true;
                 if (!m_accounting.settled()) {
                     fail("exhausted supply rest has incomplete command obligations");
                 } else {
-                    m_leaving = m_backend.requestLegacy(m_epoch, m_accounting.selected());
+                    m_leaving = m_backend.releaseWindows(m_epoch, m_accounting.selected());
                 }
             }
         }
@@ -750,7 +752,7 @@ namespace ngc {
 
     std::string WindowExecution::activity() const {
         if (m_leaving) {
-            return "waiting for legacy ownership";
+            return "waiting for service ownership";
         }
         if (m_protection) {
             return m_protection->latched ? "planning failed, finishing protected route" : "awaiting planning failure disposition";

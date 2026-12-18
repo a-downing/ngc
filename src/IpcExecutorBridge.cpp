@@ -11,7 +11,7 @@ namespace ngc {
         IpcSharedRegion &region,
         BackendRuntime &runtime,
         MotionBackend &backend,
-        IpcExecutorPolicy *policy, window_transport::PeerBridge *windows) noexcept
+        window_transport::PeerBridge &windows, IpcExecutorPolicy *policy) noexcept
         : m_region(region),
           m_runtime(runtime),
           m_backend(backend),
@@ -24,7 +24,7 @@ namespace ngc {
         auto progressed = publishOutputs();
         if (consume) {
             progressed = submitInputs() || progressed;
-            if (m_windows && !m_failed && !m_windows->service({m_acceptedItems, m_acceptedControls})) {
+            if (!m_failed && !m_windows.service({m_acceptedItems, m_acceptedControls})) {
                 m_failed = true;
             }
         }
@@ -33,16 +33,12 @@ namespace ngc {
     }
 
     BackendStopResult IpcExecutorBridge::shutdown() {
-        if (m_windows) {
-            m_windows->closeWriter();
-        }
+        m_windows.closeWriter();
         BackendLifecycleController lifecycle(m_runtime, m_demand);
         static_cast<void>(lifecycle.disableAndStop());
 
         auto stopped = m_runtime.stop();
-        if (m_windows) {
-            m_windows->quiesce();
-        }
+        m_windows.quiesce();
 
         return stopped;
     }
@@ -117,9 +113,9 @@ namespace ngc {
             }
         }
         if (!m_pendingItem.has_value()) {
-            ExecutionItem item;
+            ServiceMove item;
             if (ipcTryPop(m_region.executionItems, item)) {
-                m_pendingItem = item;
+                m_pendingItem = std::visit([](const auto &move) -> ExecutionItem { return move; }, item);
                 progressed = true;
             }
         }
@@ -142,19 +138,14 @@ namespace ngc {
                 m_pendingItem.reset();
                 m_pendingItemPrepared = false;
                 progressed = true;
-            } else if (result == PublishResult::Invalid
-                       && (m_windows || !m_pendingEvent.has_value())) {
+            } else if (result == PublishResult::Invalid) {
                 if (m_policy != nullptr) {
                     m_policy->executionItemRejected();
                 }
                 const auto epoch = execution_item::epoch(*m_pendingItem);
-                if (m_windows) {
-                    // A synthetic rejection would corrupt the core's delivery counts.
-                    if (!m_windows->abandonLegacy(epoch)) {
-                        m_failed = true;
-                    }
-                } else {
-                    m_pendingEvent = ChunkRejected{epoch, execution_item::id(*m_pendingItem)};
+                // A synthetic rejection would corrupt the core's delivery counts.
+                if (!m_windows.abandonService(epoch)) {
+                    m_failed = true;
                 }
                 m_pendingItem.reset();
                 m_pendingItemPrepared = false;

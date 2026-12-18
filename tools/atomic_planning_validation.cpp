@@ -18,11 +18,11 @@
 int main(int argc, char **argv) {
     using namespace ngc;
     using namespace std::string_view_literals;
-    if (argc != 4 || (argv[3] != "legacy"sv && argv[3] != "shared"sv && argv[3] != "worker"sv)) {
-        std::println(stderr, "usage: validation program multiplier legacy|shared|worker");
+    if (argc != 4 || (argv[3] != "sync"sv && argv[3] != "worker"sv)) {
+        std::println(stderr, "usage: validation program multiplier sync|worker");
         return 2;
     }
-    const auto windows = argv[3] == "legacy"sv ? SimulationWindowMode::Legacy : SimulationWindowMode::Shared;
+
     auto configuration = loadMachineConfiguration("machine.toml");
     ToolTable tools;
     if (!configuration || !tools.load()) {
@@ -41,7 +41,7 @@ int main(int argc, char **argv) {
         programs.emplace_back(std::move(*source), path.string());
     }
 
-    MachineSessionManager worker(*configuration, windows, WindowWorkerOptions{.enabled = argv[3] == "worker"sv});
+    MachineSessionManager worker(*configuration, WindowWorkerOptions{.enabled = argv[3] == "worker"sv});
     const auto authority = worker.state().authority;
     worker.setTickMultiplier(std::stoi(argv[2]));
     ContinuousPlanningEffort effort;
@@ -107,5 +107,5 @@ int main(int argc, char **argv) {
     return finalSnapshot.status == SimulationStatus::Completed && !finalSnapshot.hasActiveMotion
         && !finalSnapshot.trajectoryBackendVelocity && !finalSnapshot.trajectoryBackendAcceleration
         && !finalSnapshot.trajectoryBackendQueuedExecutionItems && !w.liveTickets && w.enteredChunks == w.completedChunks
-        && (windows == SimulationWindowMode::Legacy || (w.fence && int(*w.fence) == 0)) ? 0 : 1;
+        && (w.fence && int(*w.fence) == 0) ? 0 : 1;
 }

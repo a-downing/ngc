@@ -40,7 +40,7 @@
 
 namespace ngc {
 
-struct SharedMachinePeerForTesting {
+struct MachinePeerForTesting {
     std::filesystem::path executable;
     std::chrono::milliseconds exitAfterHandshake{};
     std::function<bool()> deferPlanningAfterCommit{};
@@ -52,7 +52,7 @@ namespace detail {
 class SessionBackendRuntime final : public ngc::BackendRuntime {
 #ifdef __linux__
     static ngc::ExternalExecutorRuntimeConfiguration externalConfiguration(
-            const ngc::MachineConfiguration &configuration, const SharedMachinePeerForTesting *peer) {
+            const ngc::MachineConfiguration &configuration, const MachinePeerForTesting *peer) {
         auto backend = *configuration.machineExecutor;
         if (peer) {
             backend.executable = peer->executable;
@@ -101,7 +101,6 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
         }
 
         if (peer) {
-            result.mode = window_transport::Mode::Shared;
             result.peerArguments.emplace_back("--non-realtime");
             if (peer->exitAfterHandshake.count() > 0) {
                 result.peerArguments.emplace_back("--exit-after-handshake-ms");
@@ -115,7 +114,7 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
 
     static std::unique_ptr<ngc::BackendRuntime> configuredRuntime(
             const ngc::MachineConfiguration &configuration,
-            const bool external, ngc::SimulationWindowMode windows, const SharedMachinePeerForTesting *peer) {
+            const bool external, const MachinePeerForTesting *peer) {
 #ifdef __linux__
         if (external) {
             return std::make_unique<ngc::ExternalExecutorRuntime>(externalConfiguration(configuration, peer));
@@ -128,7 +127,7 @@ class SessionBackendRuntime final : public ngc::BackendRuntime {
 #endif
 
         return std::make_unique<ngc::InProcessSimulationRuntime>(
-            configuration, windows);
+            configuration);
     }
 
 public:
@@ -143,8 +142,8 @@ public:
 
     SessionBackendRuntime(
             const ngc::MachineConfiguration &configuration,
-            const bool external, ngc::SimulationWindowMode windows, const SharedMachinePeerForTesting *peer)
-        : m_runtime(configuredRuntime(configuration, external, windows, peer)),
+            const bool external, const MachinePeerForTesting *peer)
+        : m_runtime(configuredRuntime(configuration, external, peer)),
           m_simulation(external ? nullptr
                                 : static_cast<ngc::InProcessSimulationRuntime *>(
                                       m_runtime.get())),
@@ -261,12 +260,6 @@ public:
     void releaseRefillOpportunity() noexcept {
         if (m_simulation) {
             m_simulation->releaseRefillOpportunity();
-        }
-    }
-
-    void setRollingSupplyActive(const bool active) noexcept {
-        if (m_simulation) {
-            m_simulation->setRollingSupplyActive(active);
         }
     }
 
@@ -394,11 +387,10 @@ public:
             const ngc::MachineConfiguration &configuration,
             const MachineControlTarget target = MachineControlTarget::Simulation,
             const bool useConfiguredMachineExecutor = false,
-            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy,
-            const SharedMachinePeerForTesting *peer = nullptr, WindowWorkerOptions worker = {})
+            const MachinePeerForTesting *peer = nullptr, WindowWorkerOptions worker = {})
         : m_deferPlanningAfterCommit(peer ? peer->deferPlanningAfterCommit : nullptr),
           m_runtime(configuration, useConfiguredMachineExecutor,
-              target == MachineControlTarget::Simulation ? windows : ngc::SimulationWindowMode::Legacy, peer),
+              peer),
           m_machineSession(configuration.unit,
                            target == MachineControlTarget::Simulation
                                ? ngc::InterpretationMode::Simulation
@@ -410,7 +402,7 @@ public:
         m_controlAuthority.target = target;
         copyRuntimeTimingSnapshot();
         m_machineSession.presentationTracker().reset(sessionPresentation());
-        if (peer || (target == MachineControlTarget::Simulation && windows == SimulationWindowMode::Shared)) {
+        if (peer || target == MachineControlTarget::Simulation) {
             m_machineSession.driver().configureWindowWorker(peer ? peer->worker : std::move(worker));
         }
         m_machineSession.configureJogging(configuration.axes, configuration.joints);
@@ -1873,9 +1865,7 @@ private:
                 m_snapshot.trajectoryPlanningActivitySeconds=
                     m_machineSession.driver().planningActivitySeconds();
                 m_snapshot.trajectoryDriverActivity=m_machineSession.driver().activity();
-                if (m_machineSession.driver().windowEnabled()) {
-                    m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
-                }
+                m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
                 m_snapshot.supplyHeld = m_machineSession.driver().supplyHeld();
                 m_snapshot.trajectoryContinuousPlanSummary=
                     m_machineSession.driver().lastContinuousPlanSummary();
@@ -2034,7 +2024,8 @@ private:
                     }
                     break;
                 }
-                if (operation.state == ngc::ProgramOperationState::Paused) {
+                if (operation.state == ngc::ProgramOperationState::Paused
+                        && m_snapshot.status != ngc::SimulationStatus::Error) {
                     m_snapshot.status = ngc::SimulationStatus::Paused;
                     copyTimingSnapshot();
                     m_runtime.releaseRefillOpportunity();
@@ -2068,11 +2059,9 @@ private:
                     m_snapshot.error = "Windows servo pacer failed with error " + std::to_string(pacingError);
                     m_running = false;
                     m_programRunning = false;
-                } else if(m_snapshot.status == ngc::SimulationStatus::Error) {
-                    m_running = false;
-                    m_programRunning = false;
-                    m_snapshot.activity = ngc::SimulationActivity::Idle;
                 }
+                // A GUI or pendant E-stop publishes Error immediately. Keep servicing
+                // the epoch until the executor fence and ownership handoff drain.
                 if ((operation.state == ngc::ProgramOperationState::Completed
                      || operation.state == ngc::ProgramOperationState::Error)
                     || !m_running) {
@@ -2119,15 +2108,7 @@ private:
                 }
 
                 const auto filled = operation.pumped > 0;
-                if (!m_machineSession.driver().windowEnabled()) {
-                    m_snapshot.trajectoryPlanning = m_machineSession.driver().planningDiagnostics();
-                }
                 copyTimingSnapshot();
-                m_runtime.setRollingSupplyActive(
-                    m_runtime.tickMultiplier() > 1
-                    && !m_machineSession.programExecution().stopRequested()
-                    && m_machineSession.driver().hasUnpublishedRollingContinuation()
-                    && !m_machineSession.driver().hasPendingPublication());
                 m_runtime.releaseRefillOpportunity();
                 if(filled) {
                     lock.unlock();
@@ -2258,8 +2239,8 @@ public:
               unit, limits, timing)) {}
 
     explicit MachineSessionManager(const ngc::MachineConfiguration &configuration,
-            ngc::SimulationWindowMode windows = ngc::SimulationWindowMode::Legacy, WindowWorkerOptions worker = {})
-        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, windows, nullptr, std::move(worker)))
+            WindowWorkerOptions worker = {})
+        : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Simulation, false, nullptr, std::move(worker)))
 #ifdef __linux__
           , m_machine(configuration.machineExecutor
               ? std::make_unique<detail::MachineSessionHost>(
@@ -2269,13 +2250,13 @@ public:
           {}
 
 #ifdef __linux__
-    explicit MachineSessionManager(const SharedMachinePeerForTesting &peer, const ngc::MachineConfiguration &configuration)
+    explicit MachineSessionManager(const MachinePeerForTesting &peer, const ngc::MachineConfiguration &configuration)
         : m_simulation(std::make_unique<detail::MachineSessionHost>(configuration)) {
         if (!configuration.machineExecutor || peer.executable.empty()) {
-            throw std::invalid_argument("shared Machine tests require a configured Machine and an explicit test peer");
+            throw std::invalid_argument("external Machine tests require a configured Machine and an explicit test peer");
         }
         m_machine = std::make_unique<detail::MachineSessionHost>(configuration, MachineControlTarget::Machine, true,
-            ngc::SimulationWindowMode::Legacy, &peer);
+            &peer);
     }
 #endif
 

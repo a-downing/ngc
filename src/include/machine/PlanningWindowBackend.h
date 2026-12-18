@@ -11,7 +11,7 @@ namespace ngc {
         EpochResult result;
         DemandGeneration generation;
         std::uint64_t failureRequest;
-        // Remaining legacy items are abandoned. Only this one may have entered.
+        // Remaining service items are abandoned. Only this one may have entered.
         PlanningWindowPool::Cursor partial;
     };
 
@@ -58,7 +58,7 @@ namespace ngc {
         WindowPhase phase;
     };
 
-    enum class WindowOwnership { Legacy, Entering, Windows, Leaving };
+    enum class WindowOwnership { Service, Entering, Windows, Leaving };
 
     // NRT publisher interface. A request is complete when ownership returns
     // to a stable state. Rejection restores the previous owner. Only the
@@ -81,7 +81,7 @@ namespace ngc {
         virtual bool deliveryDrained() const { return true; }
         virtual bool sealed() const { return false; }
 
-        // One reserved fence per shared program, independent of chain ownership.
+        // One reserved fence per program, independent of chain ownership.
         virtual std::uint64_t registerEpoch(EpochId epoch, DemandGeneration previous) noexcept = 0;
         virtual void cancelRegistration(EpochId epoch) noexcept = 0;
         virtual bool pollFence(ExecutionEpochFence &fence) noexcept = 0;
@@ -92,7 +92,7 @@ namespace ngc {
         virtual bool requestWindows(EpochId epoch) noexcept = 0;
         // Only confirmed exhaustion of the selected prepared chain may
         // release a live supply boundary. Zero requests ordinary handoff.
-        virtual bool requestLegacy(EpochId epoch, std::uint64_t completedSupply = 0) noexcept = 0;
+        virtual bool releaseWindows(EpochId epoch, std::uint64_t completedSupply = 0) noexcept = 0;
         virtual std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) = 0;
         virtual Pool::Status stage(Pool::Handle handle, unsigned index) = 0;
         virtual Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) = 0;

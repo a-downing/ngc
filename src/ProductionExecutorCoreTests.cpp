@@ -1,3 +1,6 @@
+#include "ExecutionItemOperations.h"
+#include "TestWindow.h"
+#include "WindowTestProgram.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -302,59 +305,9 @@ namespace {
         ngc::ExecutionSnapshot snapshot;
     };
 
-    struct PlanContinuationRun {
-        std::vector<ngc::ExecutionEvent> events;
-        ngc::ExecutionSnapshot snapshot;
-    };
-
-    PlanContinuationRun runPlanContinuation(ngc::PlanChunk continuation) {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 31);
-
-        const auto first =
-            linearChunk(31, 311, 0, 411, 511, 0.0, 1.0, 0.5);
-        require(core->tryPublish(first) == ngc::PublishResult::Published
-                    && core->tryPublish(continuation)
-                        == ngc::PublishResult::Published,
-                "continuity-check fixture did not publish");
-        require(core->trySubmit(ngc::StartRequest{3, first.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "continuity-check start did not fit");
-
-        PlanContinuationRun run;
-        for (auto tick = 0; tick < 10; ++tick) {
-            core->servoTick();
-            auto current = takeEvents(*core);
-            run.events.insert(
-                run.events.end(), current.begin(), current.end());
-            run.snapshot = latestSnapshot(*core);
-            if (run.snapshot.state == ngc::BackendState::Held
-                || run.snapshot.state == ngc::BackendState::Faulted) {
-                break;
-            }
-        }
-
-        return run;
-    }
-
-    void requireDiscontinuousContinuation(
-        const PlanContinuationRun &run, const ngc::ChunkId continuation) {
-        const auto rejected = selectEvents<ngc::ChunkRejected>(run.events);
-        const auto branches = selectEvents<ngc::BranchSelected>(run.events);
-        const auto faults = selectEvents<ngc::BackendFault>(run.events);
-        require(rejected.size() == 1 && rejected[0].chunk == continuation,
-                "discontinuous plan continuation was not rejected");
-        require(branches.size() == 1
-                    && branches[0].choice == ngc::BranchChoice::Stop,
-                "discontinuous plan continuation did not use the stop tail");
-        require(run.snapshot.state == ngc::BackendState::Faulted
-                    && run.snapshot.faultCode
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT,
-                "plan continuity fault was not latched after the stop tail");
-        require(faults.size() == 1
-                    && faults[0].code
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT,
-                "plan continuity failure did not emit its dedicated fault");
+    void install(ngc::ProductionExecutorCore &core, const std::vector<ngc::PlanChunk> &chunks,
+            ngc::PlanningWindowPool::Status expected = ngc::PlanningWindowPool::Status::Ok) {
+        ngc::test::publish(core, [&] { core.serviceImmediate(); }, chunks, {}, 1, expected);
     }
 
     ngc::JogMotionLimits jogLimits() {
@@ -404,8 +357,7 @@ namespace {
                     && snapshot.demandAccepted,
                 "idle demand did not establish its epoch at rest");
 
-        const auto chunk = linearChunk(
-            71, 711, 0, 1, 1, 0.0, 1.0, 1.0);
+        const auto chunk = ngc::test::serviceProbe(71, 711);
         require(core.tryPublish(chunk) == ngc::PublishResult::Published,
                 "demand-stop fixture did not publish its plan");
         require(core.publishDemand({
@@ -442,8 +394,7 @@ namespace {
         takeEvents(core);
         latestSnapshot(core);
 
-        const auto chunk = linearChunk(
-            72, 721, 0, 1, 1, 0.0, 1.0, 1.0);
+        const auto chunk = ngc::test::serviceProbe(72, 721);
         require(core.tryPublish(chunk) == ngc::PublishResult::Published,
                 "readiness fixture plan was not published");
         require(core.publishDemand({
@@ -491,8 +442,7 @@ namespace {
         require(latestSnapshot(core).state == ngc::BackendState::Held,
                 "active demand-stop fixture did not establish its epoch");
 
-        const auto chunk = linearChunk(
-            73, 731, 0, 741, 751, 0.0, 1.0, 1.0);
+        const auto chunk = ngc::test::serviceProbe(73, 731);
         require(core.tryPublish(chunk) == ngc::PublishResult::Published,
                 "active demand-stop fixture did not publish its plan");
         require(core.publishDemand({
@@ -558,7 +508,7 @@ namespace {
                 "active demand stop did not report one terminal hold");
     }
 
-    void testDemandModeRejectsLegacyLifecycleControls() {
+    void testDemandModeRejectsOrderedLifecycleControls() {
         ngc::ProductionExecutorCore core(0.001);
         require(core.publishDemand({
                     .generation = 1,
@@ -632,15 +582,7 @@ namespace {
         configuration.jointMinimum[0] = -1.0;
         configuration.jointMaximum[0] = 0.75;
         ngc::ProductionExecutorCore core(0.5, configuration);
-        initialize(core, 1);
-
-        const auto chunk = linearChunk(
-            1, 1, 0, 1, 1, 0.0, 0.5, 1.0);
-        require(core.tryPublish(chunk) == ngc::PublishResult::Published,
-                "soft-limit guard fixture did not publish");
-        require(core.trySubmit(ngc::StartRequest{3, 1})
-                    == ngc::SubmitResult::Submitted,
-                "soft-limit guard fixture did not start");
+        install(core, {ngc::test::packet(1, 1, 0, 0.5, 1)});
 
         core.servoTick();
         takeEvents(core);
@@ -685,8 +627,7 @@ namespace {
                     && !core.outputState().executorEnabled,
                 "emergency stop did not fault the executor with safe outputs");
 
-        require(core.tryPublish(linearChunk(
-                    1, 1, 0, 1, 1, 0.0, 1.0, 1.0))
+        require(core.tryPublish(ngc::test::serviceProbe(1, 1))
                     == ngc::PublishResult::Published,
                 "emergency-stop fixture did not accept late ingress");
         require(core.publishDemand({
@@ -820,21 +761,13 @@ namespace {
 
     void testFixedTickExecutionAndAccounting() {
         auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 10);
-
-        const auto chunk =
-            linearChunk(10, 101, 0, 201, 301, 0.0, 1.0, 1.0);
-        require(core->tryPublish(chunk) == ngc::PublishResult::Published,
-                "valid chunk was not published");
-        require(core->trySubmit(ngc::StartRequest{3, 10})
-                    == ngc::SubmitResult::Submitted,
-                "start did not fit");
+        install(*core, {ngc::test::packet(10, 101, 0, 1, 1)});
 
         core->servoTick();
         const auto snapshot = latestSnapshot(*core);
         require(snapshot.state == ngc::BackendState::Running,
                 "start did not establish running state");
-        requireNear(snapshot.commanded.position.x, 0.25,
+        requireNear(snapshot.commanded.position.x, 0.103515625,
                     "one fixed tick did not evaluate the polynomial");
         requireNear(snapshot.activeNormalMotionRemainingSeconds, 0.75,
                     "active normal duration was not reported");
@@ -859,29 +792,21 @@ namespace {
         joints.position[0] = 1.0;
         joints.position[1] = -1.0;
         core->restoreStationaryState({}, {}, joints, joints);
-        initialize(*core, 11);
-
-        const auto chunk =
-            linearChunk(11, 111, 0, 211, 311, 0.0, 1.0, 1.0);
-        require(core->tryPublish(chunk) == ngc::PublishResult::Published,
-                "mapped axis-space plan was not published");
-        require(core->trySubmit(ngc::StartRequest{3, 11})
-                    == ngc::SubmitResult::Submitted,
-                "mapped axis-space plan did not start");
+        install(*core, {ngc::test::packet(11, 111, 0, 1, 1)});
 
         core->servoTick();
         auto snapshot = latestSnapshot(*core);
-        requireNear(snapshot.commanded.position.x, 0.25,
+        requireNear(snapshot.commanded.position.x, 0.103515625,
                     "mapped axis-space plan did not advance its axis");
-        requireNear(snapshot.commandedJoints.position[0], 1.25,
+        requireNear(snapshot.commandedJoints.position[0], 1.103515625,
                     "mapped axis-space plan lost the first joint offset");
-        requireNear(snapshot.commandedJoints.position[1], -1.5,
+        requireNear(snapshot.commandedJoints.position[1], -1.20703125,
                     "mapped axis-space plan lost the second joint offset");
-        requireNear(snapshot.commandedJoints.velocity[0], 1.0,
+        requireNear(snapshot.commandedJoints.velocity[0], 1.0546875,
                     "mapped axis-space plan omitted first joint velocity");
-        requireNear(snapshot.commandedJoints.velocity[1], -2.0,
+        requireNear(snapshot.commandedJoints.velocity[1], -2.109375,
                     "mapped axis-space plan omitted second joint velocity");
-        requireNear(core->outputState().commandedJoints.position[0], 1.25,
+        requireNear(core->outputState().commandedJoints.position[0], 1.103515625,
                     "executor output omitted mapped plan joint motion");
 
         for (auto tick = 0; tick < 4; ++tick) {
@@ -890,7 +815,7 @@ namespace {
             snapshot = latestSnapshot(*core);
         }
         require(snapshot.state == ngc::BackendState::Held,
-                "mapped axis-space plan did not complete its stop tail");
+                "mapped axis-space plan did not reach terminal rest");
         requireNear(snapshot.commandedJoints.position[0], 2.0,
                     "mapped plan stop lost the first joint offset");
         requireNear(snapshot.commandedJoints.position[1], -3.0,
@@ -921,518 +846,120 @@ namespace {
                 "epoch reset should retain the executor's enabled held state");
     }
 
-    void testFirstPlanMustStartAtRetainedPosition() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.01);
-        ngc::MotionState stationary;
-        stationary.position.x = 4.0;
-        core->restoreStationaryState(stationary, stationary, {}, {});
-        initialize(*core, 12);
+    void testWindowContinuity() {
+        using namespace ngc;
+        ProductionExecutorCore core(0.01);
+        install(core, {test::packet(31, 1, 1, 2, 1)});
+        core.servoTick();
+        const auto snapshot = latestSnapshot(core);
+        require(snapshot.state == BackendState::Faulted && snapshot.faultCode == PLAN_START_DISCONTINUITY_FAULT
+                && snapshot.commanded.position.x == 0 && selectEvents<BackendFault>(takeEvents(core)).size() == 1,
+                "an initial position mismatch must fault before motion");
 
-        const auto chunk =
-            linearChunk(12, 101, 0, 201, 301, 0.0, 1.0, 1.0);
-        require(core->tryPublish(chunk) == ngc::PublishResult::Published,
-                "discontinuous first plan should reach executor activation");
-        require(core->trySubmit(ngc::StartRequest{3, 12})
-                    == ngc::SubmitResult::Submitted,
-                "discontinuous first plan start should fit");
-
-        core->servoTick();
-        const auto events = takeEvents(*core);
-        const auto snapshot = latestSnapshot(*core);
-        const auto rejected = selectEvents<ngc::ChunkRejected>(events);
-        require(rejected.size() == 1 && rejected[0].chunk == chunk.id,
-                "executor should reject a first plan with a stale origin");
-        require(snapshot.state == ngc::BackendState::Faulted,
-                "a discontinuous first plan should fault the executor");
-        requireNear(snapshot.commanded.position.x, 4.0,
-                    "first-plan rejection must retain commanded position");
-    }
-
-    void testContinuationMarkersAndTerminalStop() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 20);
-
-        auto first =
-            linearChunk(20, 201, 0, 301, 401, 0.0, 1.0, 0.5);
-        auto second =
-            linearChunk(20, 202, 301, 302, 403, 1.0, 2.0, 0.5);
-        require(first.markers.push({501, 0, 0.0})
-                    && first.markers.push({502, 0, 0.5})
-                    && first.markers.push({503, 0, 1.0})
-                    && second.markers.push({504, 0, 0.0})
-                    && second.markers.push({505, 0, 1.0}),
-                "marker fixtures did not fit");
-        require(core->tryPublish(first) == ngc::PublishResult::Published
-                    && core->tryPublish(second)
-                        == ngc::PublishResult::Published,
-                "dependent chunks were not published");
-        require(core->trySubmit(ngc::StartRequest{3, 20})
-                    == ngc::SubmitResult::Submitted,
-                "start did not fit");
-
-        std::vector<ngc::ExecutionEvent> events;
-        for (auto tick = 0; tick < 7; ++tick) {
-            core->servoTick();
-            auto current = takeEvents(*core);
-            events.insert(events.end(), current.begin(), current.end());
-            latestSnapshot(*core);
-        }
-
-        const auto markers =
-            selectEvents<ngc::ExecutionMarkerReached>(events);
-        require(markers.size() == 5
-                    && markers[0].marker == 501
-                    && markers[1].marker == 502
-                    && markers[2].marker == 503
-                    && markers[3].marker == 504
-                    && markers[4].marker == 505,
-                "markers were not emitted exactly once in trajectory order");
-
-        const auto branches = selectEvents<ngc::BranchSelected>(events);
-        require(branches.size() == 2
-                    && branches[0].choice == ngc::BranchChoice::Continue
-                    && branches[0].continuation == second.id
-                    && branches[1].choice == ngc::BranchChoice::Stop,
-                "executor did not continue and then select the stop branch");
-
-        const auto retired = selectEvents<ngc::ChunkRetired>(events);
-        require(retired.size() == 2
-                    && retired[0].chunk == first.id
-                    && retired[1].chunk == second.id,
-                "chunks were not retired exactly once in execution order");
-        const auto held = selectEvents<ngc::BackendHeld>(events);
-        require(held.size() == 1
-                    && held[0].reason == ngc::BackendHoldReason::StopBranch,
-                "executor did not report the terminal stop hold");
-
-        core->servoTick();
-        const auto completed = latestSnapshot(*core);
-        require(completed.state == ngc::BackendState::Held,
-                "terminal stop did not leave the executor held");
-        requireNear(completed.commanded.position.x, 2.0,
-                    "terminal stop did not reach its declared state");
-    }
-
-    ngc::PlanChunk legacyPacket(const std::size_t index, const std::size_t markerCount) {
-        auto chunk = linearChunk(20, 201 + index, index == 0 ? 0 : 300 + index,
-                                 301 + index, 401 + 2 * index, index, index + 1, 0.25);
-        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
-        for (std::size_t i = 0; i < markerCount; ++i) {
-            require(chunk.markers.push({1 + index * markerCount + i, 0, 1.0}), "legacy packet marker did not fit");
-        }
-
-        return chunk;
-    }
-
-    void testLegacyNinthPacketDeadline() {
-        constexpr auto slots = ngc::ProductionExecutorCore::PLAN_CAPACITY;
-        for (const auto timely : {true, false}) {
-            auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-            initialize(*core, 20);
-            for (std::size_t i = 0; i < slots; ++i) {
-                require(core->tryPublish(legacyPacket(i, 1)) == ngc::PublishResult::Published, "initial packet did not fit");
+        for (int variant = 0; variant < 6; ++variant) {
+            ProductionExecutorCore executor(0.01);
+            auto first = test::packet(32, 1, 0, 1, 1);
+            first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+            auto second = test::packet(32, 2, 1, 2, 1);
+            second.predecessorBranch = first.branch;
+            switch (variant) {
+                case 0: second.predecessorBranch = 0; break;
+                case 1: second.normalMotion[0].origin.x += 0.1; break;
+                case 2: second.normalMotion[0].coefficients[0].x += 0.1; break;
+                case 3: second.normalMotion[0].coefficients[1].x += 0.1; break;
+                case 4: second.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+                case 5: first.events.push({0, SpindleEvent{true, Direction::CW, 1000}}); break;
             }
-
-            auto last = legacyPacket(slots, 1);
-            last.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-            require(core->tryPublish(last) == ngc::PublishResult::Full, "ninth packet unexpectedly resident");
-            require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
-            for (std::size_t i = 1; i < slots; ++i) {
-                core->servoTick();
-            }
-
-            if (timely) {
-                require(core->tryPublish(last) == ngc::PublishResult::Published, "decision tick publication failed");
-            }
-            core->servoTick();
-            const auto decision = latestSnapshot(*core);
-            require((decision.stopBranchRemainingSeconds > 0 && decision.activeNormalMotionRemainingSeconds == 0) == !timely,
-                    "wrong decision at last resident packet");
-            if (!timely) {
-                require(core->tryPublish(last) == ngc::PublishResult::Published, "late ingress publication failed");
-            } else {
-                core->servoTick();
-            }
-            core->servoTick();
-
-            const auto result = latestSnapshot(*core);
-            const auto events = takeEvents(*core);
-            const auto markers = selectEvents<ngc::ExecutionMarkerReached>(events);
-            const auto branches = selectEvents<ngc::BranchSelected>(events);
-            const auto executed = slots + (timely ? 1 : 0);
-            require(markers.size() == executed && branches.size() == executed, "unexpected packet effects");
-            for (std::size_t i = 0; i < executed; ++i) {
-                require(markers[i].marker == i + 1, "legacy marker out of order");
-                require(branches[i].choice == (i + 1 == executed ? ngc::BranchChoice::Stop : ngc::BranchChoice::Continue),
-                        "legacy packet selected wrong branch");
-            }
-            requireNear(result.commanded.position.x, executed, "late packet changed stop endpoint");
-            require(result.state == (timely ? ngc::BackendState::Held : ngc::BackendState::Faulted)
-                        && result.faultCode == (timely ? 0 : ngc::PLAN_UNDERRUN_FAULT),
-                    "late ingress must not rescue a selected underrun tail");
+            install(executor, {first, second}, PlanningWindowPool::Status::Invalid);
+            executor.servoTick();
+            WindowEvent event;
+            require(!executor.planningWindows()->tryTakeWindowEvent(event) && !executor.outputState().spindle.enabled
+                    && !latestSnapshot(executor).activeChunk, "partial horizon escaped atomic verification");
         }
     }
 
-    void testLegacyRoundedEndpointMarker() {
-        constexpr double duration = 1e-5;
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(duration);
-        initialize(*core, 20);
-
-        auto first = linearChunk(20, 201, 0, 301, 401, 0, duration, duration);
-        auto second = linearChunk(20, 202, 301, 302, 403, duration, 2 * duration, duration);
-        require(duration * first.normalMotion[0].inverseDuration < 1.0, "fixture lost endpoint rounding");
-        require(first.markers.push({501, 0, 1.0}) && second.markers.push({502, 0, 0.0}), "seam markers did not fit");
-        require(core->tryPublish(first) == ngc::PublishResult::Published && core->tryPublish(second) == ngc::PublishResult::Published,
-                "rounded endpoint fixture did not fit");
-        require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
-
-        core->servoTick();
-        const auto events = takeEvents(*core);
-        const auto markers = selectEvents<ngc::ExecutionMarkerReached>(events);
-        const auto branches = selectEvents<ngc::BranchSelected>(events);
-        require(branches.size() == 1 && branches.front().choice == ngc::BranchChoice::Continue, "missed the exact tick seam");
-        // Characterize the legacy loss. Replace this expectation when the cursor is corrected.
-        require(markers.size() == 1 && markers.front().marker == 502, "review legacy endpoint marker loss");
-
-        core->servoTick();
-        require(selectEvents<ngc::ExecutionMarkerReached>(takeEvents(*core)).empty(), "endpoint marker was deferred");
-    }
-
-    void testLegacyBlockedEventDrain() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 20);
-        require(core->tryPublish(legacyPacket(0, ngc::MAX_EXECUTION_MARKERS_PER_CHUNK)) == ngc::PublishResult::Published,
-                "initial dense packet did not fit");
-        require(core->trySubmit(ngc::StartRequest{3, 20}) == ngc::SubmitResult::Submitted, "start did not fit");
-
-        constexpr std::uint32_t legacyEventOverflowFault = 1;
-        // Refill one successor per tick while the event consumer is suspended.
-        for (std::size_t i = 1; i <= 9; ++i) {
-            require(core->tryPublish(legacyPacket(i, ngc::MAX_EXECUTION_MARKERS_PER_CHUNK)) == ngc::PublishResult::Published,
-                    "dense successor did not fit");
-            core->servoTick();
-            const auto snapshot = latestSnapshot(*core);
-            if (i < 9) {
-                require(snapshot.state == ngc::BackendState::Running, "early event pressure fault");
-            } else {
-                require(snapshot.state == ngc::BackendState::Faulted && snapshot.faultCode == legacyEventOverflowFault,
-                        "expected legacy event overflow on ninth dense packet");
+    void testResidentContinuationMarkers() {
+        using namespace ngc;
+        ProductionExecutorCore core(0.01);
+        std::vector<PlanChunk> chunks;
+        for (unsigned i = 0; i < 9; ++i) {
+            auto chunk = test::packet(33, i + 1, i, i + 1, std::nextafter(1.0, 2.0));
+            chunk.predecessorBranch = i;
+            if (i != 8) {
+                chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired;
             }
+            for (unsigned j = 1; j <= MAX_EXECUTION_MARKERS_PER_CHUNK / 2; ++j) {
+                require(chunk.markers.push({i * MAX_EXECUTION_MARKERS_PER_CHUNK + j, 0, 1}), "endpoint marker capacity");
+            }
+            chunks.push_back(chunk);
         }
-
-        const auto events = takeEvents(*core);
-        require(events.size() == ngc::ProductionExecutorCore::EVENT_CAPACITY, "event ring did not fill");
-        require(selectEvents<ngc::BackendFault>(events).empty(), "full ring unexpectedly delivered fault event");
-        require(!core->outputState().executorEnabled, "overflow left executor enabled");
-    }
-
-    void testRequiredContinuationUnderrunFaultsAfterStopTail() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 20);
-
-        auto chunk =
-            linearChunk(20, 201, 0, 301, 401, 0.0, 1.0, 0.5);
-        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
-        require(chunk.events.push({
-                    0, ngc::SpindleEvent{
-                        true, ngc::Direction::CW, 1'200.0,
-                    },
-                }),
-                "underrun spindle event did not fit");
-        require(core->tryPublish(chunk) == ngc::PublishResult::Published,
-                "continuation-required chunk did not publish");
-        require(core->trySubmit(ngc::StartRequest{3, chunk.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "continuation-required chunk did not accept start");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        core->servoTick();
-        auto events = takeEvents(*core);
-        const auto stopping = latestSnapshot(*core);
-        require(stopping.state == ngc::BackendState::Running
-                    && stopping.stopBranchRemainingSeconds > 0.0,
-                "underrun did not enter its proved stop tail before faulting");
-        require(core->outputState().spindle.enabled,
-                "underrun cleared spindle output before completing its stop tail");
-
-        core->servoTick();
-        auto completedEvents = takeEvents(*core);
-        events.insert(events.end(), completedEvents.begin(), completedEvents.end());
-        const auto faulted = latestSnapshot(*core);
-        const auto faults = selectEvents<ngc::BackendFault>(events);
-        require(faulted.state == ngc::BackendState::Faulted
-                    && faulted.faultCode == ngc::PLAN_UNDERRUN_FAULT,
-                "stop-tail underrun did not latch its dedicated fault");
-        require(faults.size() == 1
-                    && faults[0].code == ngc::PLAN_UNDERRUN_FAULT,
-                "stop-tail underrun did not emit its dedicated backend fault");
-        require(selectEvents<ngc::BackendHeld>(events).empty(),
-                "stop-tail underrun incorrectly emitted an ordinary held event");
-        require(!core->outputState().executorEnabled
-                    && !core->outputState().spindle.enabled,
-                "stop-tail underrun did not establish safe executor outputs");
-        requireNear(faulted.commanded.position.x, chunk.stopState.position.x,
-                    "stop-tail underrun did not finish at its proved stop state");
-
-        require(core->trySubmit(ngc::ResumeRequest{4, chunk.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "faulted underrun Resume request did not fit for rejection");
-        core->servoTick();
-        const auto resumeEvents = takeEvents(*core);
-        const auto resumes = selectEvents<ngc::RequestCompleted>(resumeEvents);
-        require(resumes.size() == 1 && resumes[0].request == 4
-                    && !resumes[0].succeeded,
-                "faulted underrun accepted Resume");
-        latestSnapshot(*core);
+        require(core.tryPublish(chunks.front()) == PublishResult::Invalid, "raw packet bypassed window publication");
+        install(core, chunks);
+        // Withhold all NRT service past the old eight-packet ingress capacity.
+        for (unsigned i = 0; i < 902; ++i) {
+            core.servoTick();
+        }
+        const auto final = latestSnapshot(core);
+        require(final.state == BackendState::Held && final.commanded.position.x == 9 && !final.faultCode,
+                "fully resident continuation did not finish");
+        WindowEvent event;
+        auto &writer = *core.planningWindows();
+        for (const auto &chunk : chunks) {
+            require(writer.tryTakeWindowEvent(event) && std::get<ChunkAccepted>(event.effect).chunk == chunk.id,
+                    "packet activation order");
+            for (const auto &marker : chunk.markers) {
+                require(writer.tryTakeWindowEvent(event) && std::get<ExecutionMarkerReached>(event.effect).marker == marker.id,
+                        "rounded endpoint marker lost or duplicated");
+            }
+            require(writer.tryTakeWindowEvent(event) && std::get<WindowDecision>(event.effect).choice
+                    == (chunk.id == 9 ? WindowChoice::Complete : WindowChoice::Internal), "wrong continuation");
+            require(writer.tryTakeWindowEvent(event) && std::get<ChunkRetired>(event.effect).chunk == chunk.id,
+                    "retirement order");
+        }
+        require(writer.tryTakeWindowEvent(event) && !std::get<WindowRest>(event.effect).supply
+                && !writer.tryTakeWindowEvent(event), "missing or duplicated rest");
     }
 
     void testScheduledSpindleEventsFollowExecutionCursor() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 21);
-
-        auto first =
-            linearChunk(21, 211, 0, 311, 411, 0.0, 1.0, 0.5);
-        appendLinearSpan(first, 412, 1.0, 2.0, 0.5);
-        auto second =
-            linearChunk(21, 212, first.branch, 312, 414, 2.0, 3.0, 0.5);
-        require(first.events.push({
-                    0, ngc::SpindleEvent{
-                        true, ngc::Direction::CW, 1'200.0,
-                    },
-                })
-                    && first.events.push({
-                        1, ngc::SpindleEvent{
-                            true, ngc::Direction::CCW, 800.0,
-                        },
-                    })
-                    && second.events.push({
-                        0, ngc::SpindleEvent{},
-                    }),
-                "scheduled spindle fixtures did not fit");
-        require(core->tryPublish(first)
-                    == ngc::PublishResult::Published
-                    && core->tryPublish(second)
-                        == ngc::PublishResult::Published,
-                "scheduled spindle chunks were not published");
-        require(core->trySubmit(ngc::StartRequest{3, first.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "scheduled spindle start did not fit");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        auto output = core->outputState().spindle;
-        require(output.enabled && output.direction == ngc::Direction::CW
-                    && output.speed == 1'200.0,
-                "span-zero spindle event was not applied before motion");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        output = core->outputState().spindle;
-        require(output.enabled && output.direction == ngc::Direction::CCW
-                    && output.speed == 800.0,
-                "next-span spindle event was not applied at its boundary");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        require(core->outputState().spindle.enabled,
-                "future continuation event ran before its chunk");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        require(!core->outputState().spindle.enabled,
-                "continuation spindle event was not applied at activation");
-    }
-
-    void testAbortSuppressesFutureScheduledEvents() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 22);
-
-        auto chunk =
-            linearChunk(22, 221, 0, 321, 421, 0.0, 1.0, 0.5);
-        appendLinearSpan(chunk, 422, 1.0, 2.0, 0.5);
-        require(chunk.events.push({
-                    0, ngc::SpindleEvent{
-                        true, ngc::Direction::CW, 1'000.0,
-                    },
-                })
-                    && chunk.events.push({
-                        1, ngc::SpindleEvent{
-                            true, ngc::Direction::CCW, 500.0,
-                        },
-                    }),
-                "abort spindle fixtures did not fit");
-        require(core->tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "abort spindle chunk was not published");
-        require(core->trySubmit(ngc::StartRequest{3, chunk.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "abort spindle start did not fit");
-
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        require(core->outputState().spindle.enabled,
-                "abort fixture did not apply its initial spindle event");
-        require(core->trySubmit(ngc::AbortRequest{4})
-                    == ngc::SubmitResult::Submitted,
-                "scheduled-event abort did not fit");
-
-        core->servoTick();
-        const auto events = takeEvents(*core);
-        const auto snapshot = latestSnapshot(*core);
-        require(snapshot.state == ngc::BackendState::Held,
-                "scheduled-event abort did not hold the executor");
-        require(!core->outputState().spindle.enabled,
-                "abort did not establish a safe spindle output");
-        require(std::ranges::any_of(
-                    selectEvents<ngc::RequestCompleted>(events),
-                    [](const auto &completed) {
-                        return completed.request == 4
-                            && completed.succeeded;
-                    }),
-                "scheduled-event abort was not acknowledged");
-
-        require(core->trySubmit(ngc::DisableRequest{5})
-                    == ngc::SubmitResult::Submitted,
-                "scheduled-event disable did not fit");
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        require(!core->outputState().spindle.enabled,
-                "disable did not establish a safe spindle output");
-    }
-
-    void testIngressPreservesPlanControlOrdering() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.01);
-        initialize(*core, 23);
-
-        const auto abandoned =
-            linearChunk(23, 231, 0, 331, 431, 0.0, 1.0, 0.5);
-        const auto replacement =
-            linearChunk(24, 241, 0, 341, 441, 0.0, 1.0, 0.5);
-        require(core->tryPublish(abandoned)
-                    == ngc::PublishResult::Published,
-                "pre-reset plan did not fit in ordered ingress");
-        require(core->trySubmit(ngc::ResetRequest{3, replacement.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "ordered-ingress reset did not fit");
-        require(core->tryPublish(replacement)
-                    == ngc::PublishResult::Published,
-                "post-reset plan did not fit in ordered ingress");
-        require(core->trySubmit(ngc::StartRequest{4, replacement.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "post-reset start did not fit in ordered ingress");
-
-        core->servoTick();
-        const auto events = takeEvents(*core);
-        const auto snapshot = latestSnapshot(*core);
-        const auto accepted = selectEvents<ngc::ChunkAccepted>(events);
-        require(snapshot.state == ngc::BackendState::Running
-                    && snapshot.activeChunk == replacement.id,
-                "ordered ingress did not activate the post-reset plan");
-        require(accepted.size() == 1
-                    && accepted[0].chunk == replacement.id,
-                "ordered ingress admitted a plan from before reset");
-    }
-
-    void testMismatchedContinuationStopsSafely() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(0.25);
-        initialize(*core, 30);
-
-        const auto first =
-            linearChunk(30, 301, 0, 401, 501, 0.0, 1.0, 0.5);
-        const auto stale =
-            linearChunk(30, 302, 999, 402, 503, 1.0, 2.0, 0.5);
-        require(core->tryPublish(first) == ngc::PublishResult::Published
-                    && core->tryPublish(stale)
-                        == ngc::PublishResult::Published,
-                "mismatched-continuation fixture did not publish");
-        require(core->trySubmit(ngc::StartRequest{3, 30})
-                    == ngc::SubmitResult::Submitted,
-                "start did not fit");
-
-        std::vector<ngc::ExecutionEvent> events;
-        ngc::ExecutionSnapshot completed;
-        for (auto tick = 0; tick < 3; ++tick) {
-            core->servoTick();
-            auto current = takeEvents(*core);
-            events.insert(events.end(), current.begin(), current.end());
-            completed = latestSnapshot(*core);
+        using namespace ngc;
+        for (const auto mode : {ExecutorDemandMode::Run, ExecutorDemandMode::Stop, ExecutorDemandMode::Disabled}) {
+            ProductionExecutorCore core(0.001, controlledStopConfiguration());
+            test::WindowTestProgram program(core, 41);
+            unsigned diagnostics = 0;
+            program.driver.setContinuousDiagnosticCallback({}, [&](const auto &, double) { ++diagnostics; });
+            program.command(SpindleStart{Direction::CW, 1500});
+            program.line(0, 1);
+            program.command(SpindleStop{});
+            program.send(PreparedProgramEnd{});
+            const auto tick = [&] {
+                core.servoTick();
+                program.service();
+            };
+            for (unsigned i = 0; i < 100 && core.planningWindows()->ownership() != WindowOwnership::Windows; ++i) {
+                tick();
+            }
+            require(!core.outputState().spindle.enabled && !program.entered, "spindle ran at publication");
+            program.request(ExecutorDemandMode::FeedHold);
+            for (unsigned i = 0; i < 10; ++i) {
+                tick();
+            }
+            require(!core.outputState().spindle.enabled && !program.activated && !diagnostics, "held spindle packet ran early");
+            program.request(mode);
+            if (mode != ExecutorDemandMode::Run) {
+                for (unsigned i = 0; i < 20; ++i) {
+                    tick();
+                }
+                require(!core.outputState().spindle.enabled && !program.activated && !diagnostics, "abandoned spindle packet ran");
+                continue;
+            }
+            for (unsigned i = 0; i < 10000 && !program.settled(); ++i) {
+                tick();
+                require(core.outputState().spindle.enabled == (program.activated > 0 && program.activated < 3),
+                        "spindle and presentation disagree");
+            }
+            require(program.settled() && program.activated == 3 && program.completed == 3 && program.entered == 3 && diagnostics == 3
+                    && !core.outputState().spindle.enabled, "spindle actions did not execute exactly once");
         }
-
-        const auto rejected = selectEvents<ngc::ChunkRejected>(events);
-        const auto branches = selectEvents<ngc::BranchSelected>(events);
-        require(rejected.size() == 1 && rejected[0].chunk == stale.id,
-                "mismatched continuation was not rejected");
-        require(branches.size() == 1
-                    && branches[0].choice == ngc::BranchChoice::Stop,
-                "mismatched continuation did not select the proved stop tail");
-        const auto faults = selectEvents<ngc::BackendFault>(events);
-        require(completed.state == ngc::BackendState::Faulted
-                    && completed.faultCode
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT,
-                "discontinuous continuation did not fault after its stop tail");
-        require(faults.size() == 1
-                    && faults[0].code
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT,
-                "discontinuous continuation did not emit its dedicated fault");
-    }
-
-    void testPositionDiscontinuousContinuationStopsSafely() {
-        auto continuation =
-            linearChunk(31, 312, 411, 412, 513, 1.0, 2.0, 0.5);
-        continuation.normalMotion[0].origin.x += 1e-4;
-
-        const auto run = runPlanContinuation(continuation);
-
-        requireDiscontinuousContinuation(run, continuation.id);
-    }
-
-    void testVelocityDiscontinuousContinuationStopsSafely() {
-        auto continuation =
-            linearChunk(31, 312, 411, 412, 513, 1.0, 2.0, 0.5);
-        continuation.normalMotion[0].coefficients[0].x += 1e-4;
-
-        const auto run = runPlanContinuation(continuation);
-
-        requireDiscontinuousContinuation(run, continuation.id);
-    }
-
-    void testAccelerationDiscontinuousContinuationStopsSafely() {
-        auto continuation =
-            linearChunk(31, 312, 411, 412, 513, 1.0, 2.0, 0.5);
-        continuation.normalMotion[0].coefficients[1].x += 1e-4;
-
-        const auto run = runPlanContinuation(continuation);
-
-        requireDiscontinuousContinuation(run, continuation.id);
-    }
-
-    void testContinuousPlanTransitionIsAccepted() {
-        const auto continuation =
-            linearChunk(31, 312, 411, 412, 513, 1.0, 2.0, 0.5);
-
-        const auto run = runPlanContinuation(continuation);
-
-        const auto rejected = selectEvents<ngc::ChunkRejected>(run.events);
-        const auto branches = selectEvents<ngc::BranchSelected>(run.events);
-        require(run.snapshot.state == ngc::BackendState::Held,
-                "continuous plan transition did not finish held");
-        require(rejected.empty(),
-                "continuous plan transition was rejected");
-        require(branches.size() == 2
-                    && branches[0].choice == ngc::BranchChoice::Continue
-                    && branches[0].continuation == continuation.id
-                    && branches[1].choice == ngc::BranchChoice::Stop,
-                "continuous plan transition did not select its continuation");
-        require(selectEvents<ngc::BackendFault>(run.events).empty(),
-                "continuous plan transition faulted");
     }
 
     void testTriggeredMoveReachesTargetAtRest() {
@@ -1634,20 +1161,31 @@ namespace {
 
     void testPlanContinuesIntoTriggeredMove() {
         auto core = std::make_unique<ngc::ProductionExecutorCore>(0.01);
-        initialize(*core, 60);
-
-        const auto plan =
-            linearChunk(60, 601, 0, 701, 801, 0.0, 0.1, 0.1);
-        const auto move =
-            triggeredMove(60, 602, plan.branch, 702, 802, 0.3);
-        require(core->tryPublish(ngc::ExecutionItem{plan})
-                    == ngc::PublishResult::Published
-                    && core->tryPublish(ngc::ExecutionItem{move})
-                        == ngc::PublishResult::Published,
-                "plan-to-triggered horizon was not published");
-        require(core->trySubmit(ngc::StartRequest{3, plan.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "plan-to-triggered horizon did not accept start");
+        const auto plan = ngc::test::packet(60, 601, 0, 0.1, 1);
+        const auto move = triggeredMove(60, 602, 0, 702, 802, 0.3);
+        install(*core, {plan});
+        auto &writer = *core->planningWindows();
+        require(core->tryPublish(move) == ngc::PublishResult::Invalid, "probe admitted during ordinary motion");
+        for (unsigned i = 0; i < 101; ++i) {
+            core->servoTick();
+        }
+        ngc::WindowEvent event;
+        bool retiredPlan = false;
+        bool atRest = false;
+        while (writer.tryTakeWindowEvent(event)) {
+            if (const auto *retired = std::get_if<ngc::ChunkRetired>(&event.effect)) {
+                retiredPlan = retired->chunk == plan.id;
+            }
+            if (const auto *rest = std::get_if<ngc::WindowRest>(&event.effect)) {
+                atRest = retiredPlan && !rest->supply && std::abs(rest->commanded.position.x - 0.1) < 1e-12;
+            }
+        }
+        ngc::PlanningWindowPool::Disposition result;
+        std::shared_ptr<const ngc::PlannedExecution> associations;
+        require(atRest && writer.poll(result, associations) && writer.poll(result, associations) && writer.poll(result, associations)
+                && writer.releaseWindows(60), "stationary transition failed");
+        core->serviceImmediate();
+        require(core->tryPublish(move) == ngc::PublishResult::Published, "probe rejected after handoff");
 
         std::vector<ngc::ExecutionEvent> events;
         ngc::ExecutionSnapshot completed;
@@ -1662,17 +1200,10 @@ namespace {
         }
 
         const auto branches = selectEvents<ngc::BranchSelected>(events);
-        require(branches.size() == 2
-                    && branches[0].branch == plan.branch
-                    && branches[0].choice == ngc::BranchChoice::Continue
-                    && branches[0].continuation == move.id
-                    && branches[1].branch == move.branch
-                    && branches[1].choice == ngc::BranchChoice::Stop,
-                "plan did not continue into the triggered item");
+        require(branches.size() == 1 && branches[0].branch == move.branch
+                && branches[0].choice == ngc::BranchChoice::Stop, "probe did not stop");
         const auto retired = selectEvents<ngc::ChunkRetired>(events);
-        require(retired.size() == 2 && retired[0].chunk == plan.id
-                    && retired[1].chunk == move.id,
-                "plan-to-triggered items were not retired in order");
+        require(retired.size() == 1 && retired.front().chunk == move.id, "probe retirement order");
         const auto moves =
             selectEvents<ngc::TriggeredMoveCompleted>(events);
         require(moves.size() == 1
@@ -2222,50 +1753,27 @@ namespace {
     void testControlledStopCancelsOrdinaryPlan() {
         auto core = std::make_unique<ngc::ProductionExecutorCore>(
             0.01, controlledStopConfiguration());
-        initialize(*core, 92);
-
-        auto active =
-            linearChunk(92, 921, 0, 1'021, 1'121, 0.0, 1.0, 1.0);
-        auto queued =
-            linearChunk(92, 922, active.branch, 1'022, 1'122, 1.0, 2.0, 1.0);
-        require(active.markers.push({1'201, 0, 0.1})
-                    && active.markers.push({1'202, 0, 0.9})
-                    && queued.markers.push({1'203, 0, 0.0})
-                    && active.events.push({
-                        0, ngc::SpindleEvent{
-                            true, ngc::Direction::CW, 1'000.0,
-                        },
-                    })
-                    && queued.events.push({
-                        0, ngc::SpindleEvent{},
-                    }),
-                "controlled-stop markers did not fit");
-        require(core->tryPublish(active)
-                    == ngc::PublishResult::Published
-                    && core->tryPublish(queued)
-                        == ngc::PublishResult::Published,
-                "controlled-stop plan horizon was not published");
-        require(core->trySubmit(ngc::StartRequest{10, active.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "controlled-stop plan start did not fit");
+        auto active = ngc::test::packet(92, 921, 0, 1, 2);
+        auto queued = ngc::test::packet(92, 922, 1, 2, 2);
+        active.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        queued.predecessorBranch = active.branch;
+        require(active.markers.push({1201, 0, 0.1}) && active.markers.push({1202, 0, 0.9})
+                && queued.markers.push({1203, 0, 0}), "controlled-stop markers did not fit");
+        install(*core, {active, queued});
 
         std::vector<ngc::ExecutionEvent> events;
         ngc::ExecutionSnapshot moving;
-        for (auto tick = 0; tick < 25; ++tick) {
+        for (auto tick = 0; tick < 60; ++tick) {
             core->servoTick();
             auto current = takeEvents(*core);
             events.insert(events.end(), current.begin(), current.end());
             moving = latestSnapshot(*core);
         }
         require(moving.state == ngc::BackendState::Running
-                    && moving.commanded.position.x > 0.2
+                    && moving.commanded.position.x > 0.15
                     && moving.commanded.velocity.x > 0.0,
                 "ordinary controlled-stop fixture did not establish motion");
-        require(core->outputState().spindle.enabled,
-                "active controlled-stop spindle event was not applied");
-        require(core->trySubmit(ngc::ControlledStopRequest{11})
-                    == ngc::SubmitResult::Submitted,
-                "ordinary controlled stop did not fit");
+        ngc::test::request(*core, 2, 92, ngc::ExecutorDemandMode::Stop);
 
         auto previousAcceleration = moving.commanded.acceleration.x;
         auto sawHolding = false;
@@ -2304,48 +1812,25 @@ namespace {
         require(stopped.queuedExecutionItems == 0,
                 "ordinary controlled stop retained its queued horizon");
 
-        const auto requests =
-            selectEvents<ngc::RequestCompleted>(events);
-        require(std::ranges::any_of(
-                    requests, [](const auto &completed) {
-                        return completed.request == 11
-                            && completed.succeeded;
-                    }),
-                "ordinary controlled stop was not acknowledged");
-        const auto retired = selectEvents<ngc::ChunkRetired>(events);
-        require(retired.size() == 2
-                    && retired[0].chunk == active.id
-                    && retired[1].chunk == queued.id,
-                "ordinary controlled stop did not retire its horizon in order");
+        require(stopped.acknowledgedDemandGeneration == 2 && stopped.demandAccepted, "stop not acknowledged");
         const auto held = selectEvents<ngc::BackendHeld>(events);
         require(held.size() == 1
                     && held[0].reason
                         == ngc::BackendHoldReason::ControlledStop,
                 "ordinary controlled stop did not report its terminal reason");
-        const auto markers =
-            selectEvents<ngc::ExecutionMarkerReached>(events);
-        require(markers.size() == 1 && markers[0].marker == 1'201,
-                "ordinary controlled stop emitted a marker beyond its cursor");
-        require(core->outputState().spindle.enabled,
-                "ordinary controlled stop applied an abandoned spindle event");
-
-        require(core->tryPublish(
-                    linearChunk(92, 923, 0, 1'023, 1'123, 0.0, 1.0, 1.0))
-                    == ngc::PublishResult::Published,
-                "same-epoch resume rejection fixture was not published");
-        require(core->trySubmit(ngc::ResumeRequest{12, 92})
-                    == ngc::SubmitResult::Submitted,
-                "same-epoch resume rejection did not fit");
+        ngc::WindowEvent event;
+        auto &writer = *core->planningWindows();
+        require(writer.tryTakeWindowEvent(event) && std::get<ngc::ChunkAccepted>(event.effect).chunk == active.id
+                && writer.tryTakeWindowEvent(event) && std::get<ngc::ExecutionMarkerReached>(event.effect).marker == 1201
+                && !writer.tryTakeWindowEvent(event), "partial stop earned unexecuted effects");
+        ngc::PlanningWindowPool::Disposition result;
+        std::shared_ptr<const ngc::PlannedExecution> associations;
+        require(writer.poll(result, associations) && writer.poll(result, associations) && writer.poll(result, associations)
+                && result.status == ngc::PlanningWindowPool::Status::Retired && result.cursor.chunk == active.id
+                && !writer.poll(result, associations), "abandoned horizon did not return its exact cursor");
+        ngc::test::request(*core, 3, 92, ngc::ExecutorDemandMode::Run);
         core->servoTick();
-        const auto resumeEvents = takeEvents(*core);
-        latestSnapshot(*core);
-        require(std::ranges::any_of(
-                    selectEvents<ngc::RequestCompleted>(resumeEvents),
-                    [](const auto &completed) {
-                        return completed.request == 12
-                            && !completed.succeeded;
-                    }),
-                "ordinary controlled stop allowed its abandoned epoch to resume");
+        require(!latestSnapshot(*core).demandAccepted, "abandoned epoch resumed");
     }
 
     void testFeedHoldPreservesAndResumesAxisTriggeredMove() {
@@ -2659,301 +2144,58 @@ namespace {
     }
 
     void testFeedHoldPreservesAndResumesOrdinaryPlan() {
-        constexpr auto servoPeriod = 0.01;
-        constexpr auto accelerationLimit = 1.0;
-        constexpr auto jerkLimit = 4.0;
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(
-            servoPeriod,
-            feedHoldConfiguration(accelerationLimit, jerkLimit));
-        initialize(*core, 93);
-
-        auto chunk =
-            linearChunk(93, 930, 0, 931, 932, 0.0, 10.0, 10.0);
-        appendLinearSpan(chunk, 933, 10.0, 11.0, 1.0);
-        require(chunk.markers.push({933, 0, 0.05})
-                    && chunk.markers.push({934, 0, 0.2})
-                    && chunk.events.push({
-                        0, ngc::SpindleEvent{
-                            true, ngc::Direction::CW, 1'500.0,
-                        },
-                    })
-                    && chunk.events.push({
-                        1, ngc::SpindleEvent{},
-                    }),
-                "feed-hold marker fixtures did not fit");
-        require(core->tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "feed-hold plan was not published");
-        require(core->trySubmit(ngc::StartRequest{3, 93})
-                    == ngc::SubmitResult::Submitted,
-                "feed-hold plan start did not fit");
-
-        auto previous = ngc::ExecutionSnapshot{};
-        for (auto tick = 0; tick < 20; ++tick) {
-            core->servoTick();
-            takeEvents(*core);
-            previous = latestSnapshot(*core);
+        using namespace ngc;
+        ProductionExecutorCore core(0.01, feedHoldConfiguration());
+        auto first = test::packet(93, 1, 0, 10, 10);
+        auto second = test::packet(93, 2, 10, 11, 3);
+        first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+        second.predecessorBranch = first.branch;
+        require(first.markers.push({933, 0, 0.05}) && first.markers.push({934, 0, 0.7})
+                && second.markers.push({935, 0, 0}), "feed hold marker capacity");
+        install(core, {first, second});
+        for (int i = 0; i < 120; ++i) {
+            core.servoTick();
         }
-        require(core->trySubmit(ngc::FeedHoldRequest{4})
-                    == ngc::SubmitResult::Submitted,
-                "feed hold did not fit");
-        require(core->outputState().spindle.enabled,
-                "feed-hold fixture did not apply its initial spindle event");
-
-        std::vector<ngc::ExecutionEvent> events;
-        auto sawHolding = false;
-        auto held = ngc::ExecutionSnapshot{};
-        for (auto tick = 0; tick < 500; ++tick) {
-            core->servoTick();
-            auto currentEvents = takeEvents(*core);
-            events.insert(
-                events.end(), currentEvents.begin(), currentEvents.end());
-            const auto current = latestSnapshot(*core);
-            sawHolding = sawHolding
-                || current.state == ngc::BackendState::Holding;
-            require(current.commanded.position.x
-                        + 1e-12 >= previous.commanded.position.x,
-                    "feed hold moved backward on the retained path");
-            require(current.commanded.velocity.x >= -1e-12
-                        && current.commanded.velocity.x <= 1.0 + 1e-9,
-                    "feed hold produced an invalid path velocity");
-            require(std::abs(current.commanded.acceleration.x)
-                        <= accelerationLimit * 1.01 + 1e-9,
-                    "feed hold exceeded its acceleration limit");
-            previous = current;
-            if (current.state == ngc::BackendState::Held) {
-                held = current;
-                break;
-            }
-        }
-
-        require(sawHolding,
-                "feed hold did not expose its braking state");
-        require(held.state == ngc::BackendState::Held,
-                "feed hold did not reach a stationary held state");
-        requireNear(held.executionRate, 0.0,
-                    "feed hold retained a nonzero execution rate");
-        requireNear(held.commanded.velocity.x, 0.0,
-                    "feed hold retained commanded velocity");
-        requireNear(held.commanded.acceleration.x, 0.0,
-                    "feed hold retained commanded acceleration");
-        require(held.spanProgress > 0.02 && held.spanProgress < 0.2,
-                "feed hold did not preserve an interior plan cursor");
-        require(core->outputState().spindle.enabled,
-                "feed hold applied a future spindle event");
-
-        const auto holdRequests =
-            selectEvents<ngc::RequestCompleted>(events);
-        require(std::ranges::any_of(
-                    holdRequests, [](const auto &completed) {
-                        return completed.request == 4
-                            && completed.succeeded;
-                    }),
-                "feed hold was not acknowledged");
-        const auto heldEvents =
-            selectEvents<ngc::BackendHeld>(events);
-        require(std::ranges::any_of(
-                    heldEvents, [](const auto &event) {
-                        return event.reason
-                            == ngc::BackendHoldReason::FeedHold;
-                    }),
-                "feed hold did not report its hold reason");
-        const auto markersBeforeResume =
-            selectEvents<ngc::ExecutionMarkerReached>(events);
-        require(std::ranges::none_of(
-                    markersBeforeResume, [](const auto &marker) {
-                        return marker.marker == 934;
-                    }),
-                "feed hold emitted a marker beyond its held cursor");
-
-        for (auto tick = 0; tick < 5; ++tick) {
-            core->servoTick();
-            takeEvents(*core);
-            const auto stationary = latestSnapshot(*core);
-            requireNear(
-                stationary.commanded.position.x,
-                held.commanded.position.x,
-                "held plan cursor advanced without Resume");
-            requireNear(
-                stationary.spanProgress, held.spanProgress,
-                "held span progress advanced without Resume");
-            require(core->outputState().spindle.enabled,
-                    "held plan advanced its scheduled-event cursor");
-        }
-
-        require(core->trySubmit(ngc::ResumeRequest{5, 93})
-                    == ngc::SubmitResult::Submitted,
-                "feed resume did not fit");
-        auto resumedRate = false;
-        auto sawFutureMarker = false;
-        auto markerCounts = std::array<int, 2>{};
-        for (const auto &marker : markersBeforeResume) {
-            if (marker.marker == 933) {
-                ++markerCounts[0];
-            }
-        }
-        previous = held;
-        for (auto tick = 0; tick < 1'500; ++tick) {
-            core->servoTick();
-            auto currentEvents = takeEvents(*core);
-            const auto currentMarkers =
-                selectEvents<ngc::ExecutionMarkerReached>(
-                    currentEvents);
-            for (const auto &marker : currentMarkers) {
-                if (marker.marker == 933) {
-                    ++markerCounts[0];
-                } else if (marker.marker == 934) {
-                    ++markerCounts[1];
-                    sawFutureMarker = true;
+        auto previous = latestSnapshot(core);
+        test::request(core, 2, 93, ExecutorDemandMode::FeedHold);
+        bool braking = false;
+        bool accelerating = false;
+        bool resumed = false;
+        for (int i = 0; i < 3000; ++i) {
+            core.servoTick();
+            const auto current = latestSnapshot(core);
+            require(current.commanded.position.x >= previous.commanded.position.x - 1e-10
+                    && current.executionRate >= 0 && current.executionRate <= 1
+                    && std::abs(current.commanded.acceleration.x) <= 1.01 + 1e-9,
+                    std::format("retiming tick {} x={} previous={} rate={} acceleration={}", i, current.commanded.position.x, previous.commanded.position.x, current.executionRate, current.commanded.acceleration.x));
+            braking |= current.state == BackendState::Holding && current.executionRate < 1;
+            accelerating |= resumed && current.executionRate > 0 && current.executionRate < 1
+                && current.executionRateAcceleration > 0;
+            if (current.state == BackendState::Held) {
+                require(current.commanded.velocity.length() == 0 && current.commanded.acceleration.length() == 0,
+                        "held route still moving");
+                if (resumed) {
+                    break;
                 }
+                require(braking && current.activeChunk == 1 && current.commanded.position.x < 5
+                        && current.queuedExecutionItems == 1 && current.demandAccepted, "hold lost its cursor");
+                core.servoTick();
+                requireNear(latestSnapshot(core).commanded.position.x, current.commanded.position.x, "held cursor drifted");
+                test::request(core, 3, 93, ExecutorDemandMode::Run);
+                resumed = true;
             }
-            events.insert(
-                events.end(), currentEvents.begin(), currentEvents.end());
-            const auto current = latestSnapshot(*core);
-            require(current.commanded.position.x
-                        + 1e-12 >= previous.commanded.position.x,
-                    "feed resume moved backward on the retained path");
-            require(std::abs(current.commanded.acceleration.x)
-                        <= accelerationLimit * 1.01 + 1e-9,
-                    "feed resume exceeded its acceleration limit");
-            resumedRate = resumedRate
-                || current.executionRate >= 1.0 - 1e-10;
             previous = current;
-            if (resumedRate && sawFutureMarker
-                && !core->outputState().spindle.enabled) {
-                break;
+        }
+        WindowEvent event;
+        std::vector<ExecutionMarkerId> markers;
+        while (core.planningWindows()->tryTakeWindowEvent(event)) {
+            if (const auto *marker = std::get_if<ExecutionMarkerReached>(&event.effect)) {
+                markers.push_back(marker->marker);
             }
         }
-
-        require(resumedRate,
-                "feed resume did not restore the full execution rate");
-        require(sawFutureMarker,
-                "feed resume did not continue through a future marker");
-        require(!core->outputState().spindle.enabled,
-                "feed resume did not apply the future spindle event");
-        require(markerCounts[0] == 1 && markerCounts[1] == 1,
-                "feed hold/resume repeated or lost an execution marker");
-        const auto resumeRequests =
-            selectEvents<ngc::RequestCompleted>(events);
-        require(std::ranges::any_of(
-                    resumeRequests, [](const auto &completed) {
-                        return completed.request == 5
-                            && completed.succeeded;
-                    }),
-                "feed resume was not acknowledged");
-    }
-
-    void testFeedRetimingFaultsAtStopBranch() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(
-            0.01, feedHoldConfiguration(0.2, 0.4));
-        initialize(*core, 94);
-
-        auto chunk =
-            linearChunk(94, 940, 0, 941, 942, 0.0, 0.2, 0.2);
-        require(chunk.events.push({
-                    0, ngc::SpindleEvent{
-                        true, ngc::Direction::CW, 900.0,
-                    },
-                }),
-                "feed-retiming fault spindle fixture did not fit");
-        require(core->tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "short feed-hold plan was not published");
-        require(core->trySubmit(ngc::StartRequest{3, 94})
-                    == ngc::SubmitResult::Submitted,
-                "short feed-hold plan start did not fit");
-        core->servoTick();
-        takeEvents(*core);
-        latestSnapshot(*core);
-        require(core->trySubmit(ngc::FeedHoldRequest{4})
-                    == ngc::SubmitResult::Submitted,
-                "short-plan feed hold did not fit");
-
-        std::vector<ngc::ExecutionEvent> events;
-        auto snapshot = ngc::ExecutionSnapshot{};
-        for (auto tick = 0; tick < 100; ++tick) {
-            core->servoTick();
-            auto current = takeEvents(*core);
-            events.insert(events.end(), current.begin(), current.end());
-            snapshot = latestSnapshot(*core);
-            if (snapshot.state == ngc::BackendState::Faulted) {
-                break;
-            }
-        }
-
-        require(snapshot.state == ngc::BackendState::Faulted,
-                "feed retiming entered a stop branch");
-        const auto faults = selectEvents<ngc::BackendFault>(events);
-        require(faults.size() == 1 && faults[0].code == 5,
-                "stop-branch feed-retiming fault was not reported");
-        require(std::ranges::none_of(
-                    selectEvents<ngc::BranchSelected>(events),
-                    [](const auto &branch) {
-                        return branch.choice == ngc::BranchChoice::Stop;
-                    }),
-                "feed retiming selected a stop branch before faulting");
-        require(!core->outputState().spindle.enabled,
-                "feed-retiming fault did not establish a safe spindle output");
-    }
-
-    void testFeedHoldContinuesAcrossDependentChunks() {
-        auto core = std::make_unique<ngc::ProductionExecutorCore>(
-            0.01, feedHoldConfiguration());
-        initialize(*core, 95);
-
-        const auto first =
-            linearChunk(95, 950, 0, 951, 952, 0.0, 0.2, 0.2);
-        const auto second =
-            linearChunk(95, 953, 951, 954, 955, 0.2, 2.2, 2.0);
-        require(core->tryPublish(first)
-                    == ngc::PublishResult::Published
-                    && core->tryPublish(second)
-                        == ngc::PublishResult::Published,
-                "dependent feed-hold chunks were not published");
-        require(core->trySubmit(ngc::StartRequest{3, 95})
-                    == ngc::SubmitResult::Submitted,
-                "dependent feed-hold plan start did not fit");
-        for (auto tick = 0; tick < 5; ++tick) {
-            core->servoTick();
-            takeEvents(*core);
-            latestSnapshot(*core);
-        }
-        require(core->trySubmit(ngc::FeedHoldRequest{4})
-                    == ngc::SubmitResult::Submitted,
-                "dependent-plan feed hold did not fit");
-
-        std::vector<ngc::ExecutionEvent> events;
-        auto snapshot = ngc::ExecutionSnapshot{};
-        for (auto tick = 0; tick < 500; ++tick) {
-            core->servoTick();
-            auto current = takeEvents(*core);
-            events.insert(events.end(), current.begin(), current.end());
-            snapshot = latestSnapshot(*core);
-            if (snapshot.state == ngc::BackendState::Held
-                || snapshot.state == ngc::BackendState::Faulted) {
-                break;
-            }
-        }
-
-        require(snapshot.state == ngc::BackendState::Held,
-                "feed hold failed while crossing a dependent chunk");
-        require(snapshot.activeChunk == second.id,
-                "feed hold did not retain the continuation chunk");
-        require(snapshot.commanded.position.x > first.branchState.position.x,
-                "feed hold did not advance across the chunk boundary");
-        const auto firstBranch = first.branch;
-        const auto secondId = second.id;
-        require(std::ranges::any_of(
-                    selectEvents<ngc::BranchSelected>(events),
-                    [firstBranch, secondId](const auto &branch) {
-                        return branch.branch == firstBranch
-                            && branch.choice
-                                == ngc::BranchChoice::Continue
-                            && branch.continuation == secondId;
-                    }),
-                "feed hold did not select the dependent continuation");
-        require(selectEvents<ngc::BackendFault>(events).empty(),
-                "feed hold faulted at a valid continuation boundary");
+        require(accelerating && markers == std::vector<ExecutionMarkerId>{933, 934, 935}
+                && core.currentSnapshot().commanded.position.x == 11 && core.currentSnapshot().state == BackendState::Held,
+                "resume lost ordered marker progress or terminal rest");
     }
 
     void testIncrementalJointGroupJogReachesTarget() {
@@ -3011,13 +2253,7 @@ namespace {
         require(run.snapshot.activeJoints == 0,
                 "completed incremental jog retained active joints");
 
-        const auto chunk =
-            linearChunk(50, 501, 0, 601, 701, 0.25, 0.35, 0.1);
-        require(core->tryPublish(chunk) == ngc::PublishResult::Published,
-                "post-jog axis plan was not published");
-        require(core->trySubmit(ngc::StartRequest{11, chunk.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "post-jog axis plan did not accept start");
+        install(*core, {ngc::test::packet(50, 501, 0.25, 0.35, 1)});
         core->servoTick();
         const auto postJogEvents = takeEvents(*core);
         const auto postJogSnapshot = latestSnapshot(*core);
@@ -3369,7 +2605,7 @@ namespace {
             linearChunk(1, 1, 0, 1, 1, 0.0, 1.0, 1.0);
         require(scheduled.events.push({1, ngc::SpindleEvent{}}),
                 "scheduled event fixture did not fit");
-        require(core->tryPublish(scheduled) == ngc::PublishResult::Invalid,
+        require(!ngc::execution_item::valid(scheduled) && core->tryPublish(scheduled) == ngc::PublishResult::Invalid,
                 "executor accepted a scheduled event outside normal motion");
 
         auto invalidSpindle =
@@ -3381,7 +2617,7 @@ namespace {
                     },
                 }),
                 "invalid spindle event fixture did not fit");
-        require(core->tryPublish(invalidSpindle)
+        require(!ngc::execution_item::valid(invalidSpindle) && core->tryPublish(invalidSpindle)
                     == ngc::PublishResult::Invalid,
                 "executor accepted a non-finite spindle command");
 
@@ -3395,7 +2631,7 @@ namespace {
                         0, ngc::SpindleEvent{},
                     }),
                 "unordered scheduled-event fixture did not fit");
-        require(core->tryPublish(unorderedEvents)
+        require(!ngc::execution_item::valid(unorderedEvents) && core->tryPublish(unorderedEvents)
                     == ngc::PublishResult::Invalid,
                 "executor accepted out-of-order scheduled events");
 
@@ -3407,7 +2643,7 @@ namespace {
                     },
                 }),
                 "invalid spindle direction fixture did not fit");
-        require(core->tryPublish(invalidDirection)
+        require(!ngc::execution_item::valid(invalidDirection) && core->tryPublish(invalidDirection)
                     == ngc::PublishResult::Invalid,
                 "executor accepted an invalid spindle direction");
 
@@ -3442,14 +2678,14 @@ namespace {
             linearChunk(1, 2, 0, 2, 3, 0.0, 1.0, 1.0);
         invalidCoefficient.normalMotion[0].coefficients[0].x =
             std::numeric_limits<double>::quiet_NaN();
-        require(core->tryPublish(invalidCoefficient)
+        require(!ngc::execution_item::valid(invalidCoefficient) && core->tryPublish(invalidCoefficient)
                     == ngc::PublishResult::Invalid,
                 "executor accepted a non-finite polynomial coefficient");
 
         auto invalidInverse =
             linearChunk(1, 3, 0, 3, 5, 0.0, 1.0, 1.0);
         invalidInverse.normalMotion[0].inverseDuration = 2.0;
-        require(core->tryPublish(invalidInverse)
+        require(!ngc::execution_item::valid(invalidInverse) && core->tryPublish(invalidInverse)
                     == ngc::PublishResult::Invalid,
                 "executor accepted inconsistent polynomial timing fields");
 
@@ -3457,9 +2693,7 @@ namespace {
         for (std::size_t index = 0;
              index < ngc::ProductionExecutorCore::PLAN_CAPACITY + 1;
              ++index) {
-            const auto chunk = linearChunk(
-                1, index + 1, 0, index + 1,
-                index * 2 + 1, 0.0, 1.0, 1.0);
+            const auto chunk = ngc::test::serviceProbe(1, index + 1);
             const auto result = core->tryPublish(chunk);
             if (result == ngc::PublishResult::Full) {
                 sawPlanFull = true;
@@ -3493,7 +2727,7 @@ int main() {
         testDemandStopPreventsQueuedPlanActivation();
         testExecutionReadinessBlocksOnlyMotionAdvancement();
         testDemandStopCompletesActivePlan();
-        testDemandModeRejectsLegacyLifecycleControls();
+        testDemandModeRejectsOrderedLifecycleControls();
         testAxisJointStateProjection();
         testPublishesFixedExecutorIoState();
         testAxisMotionSoftLimitGuardFaultsBeforeCommit();
@@ -3502,20 +2736,9 @@ int main() {
         testFixedTickExecutionAndAccounting();
         testAxisSpacePlanUpdatesMappedJoints();
         testEnabledResetRetainsPoweredHeldState();
-        testFirstPlanMustStartAtRetainedPosition();
-        testContinuationMarkersAndTerminalStop();
-        testLegacyNinthPacketDeadline();
-        testLegacyBlockedEventDrain();
-        testLegacyRoundedEndpointMarker();
-        testRequiredContinuationUnderrunFaultsAfterStopTail();
+        testWindowContinuity();
+        testResidentContinuationMarkers();
         testScheduledSpindleEventsFollowExecutionCursor();
-        testAbortSuppressesFutureScheduledEvents();
-        testIngressPreservesPlanControlOrdering();
-        testMismatchedContinuationStopsSafely();
-        testPositionDiscontinuousContinuationStopsSafely();
-        testVelocityDiscontinuousContinuationStopsSafely();
-        testAccelerationDiscontinuousContinuationStopsSafely();
-        testContinuousPlanTransitionIsAccepted();
         testTriggeredMoveReachesTargetAtRest();
         testPublishesTriggeredMotionContext();
         testSampledTriggerGeneratesConstrainedStop();
@@ -3531,8 +2754,6 @@ int main() {
         testAxisTriggerDuringFeedHoldBrakingCompletesNormally();
         testControlledStopAbortsFeedHeldAxisTriggeredMove();
         testFeedHoldPreservesAndResumesOrdinaryPlan();
-        testFeedRetimingFaultsAtStopBranch();
-        testFeedHoldContinuesAcrossDependentChunks();
         testIncrementalJointGroupJogReachesTarget();
         testContinuousJogLeaseRenewalAndExpiry();
         testContinuousJogVelocityUpdateAndTokenMatchedStop();

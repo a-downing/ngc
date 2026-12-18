@@ -242,7 +242,7 @@ namespace {
         const ngc::physical::PhysicalBackendConfiguration
             &physical,
         ngc::mesa::Lbp16UdpTransport &transport,
-        ResolvedMesaExecutorConfiguration resolved) {
+        ResolvedMesaExecutorConfiguration resolved, std::uint64_t session) {
         const auto &mesa = physical.motion;
         const auto inventory =
             ngc::mesa::discoverHostMot2(transport);
@@ -295,6 +295,7 @@ namespace {
         auto runtimeConfiguration =
             ngc::hostedExecutorRuntimeConfiguration(machine);
         runtimeConfiguration.realtime = physical.runtime;
+        runtimeConfiguration.windowSession = session;
 
         return std::make_unique<ngc::HostedExecutorRuntime>(
             std::move(runtimeConfiguration), std::move(io));
@@ -327,7 +328,7 @@ namespace {
                 machine->machineExecutor->servoPeriod);
 
         return ngc::runIpcExecutorPeer(
-            options.ipc, fingerprint, machine->machineExecutor->servoPeriod, nullptr, [&] {
+            options.ipc, fingerprint, machine->machineExecutor->servoPeriod, machine->trajectory, [&] {
                 auto openedTransport = ngc::mesa::Lbp16UdpTransport::open({
                     .address = mesa.address,
                     .timeout = options.timeout,
@@ -340,7 +341,7 @@ namespace {
                 return ngc::IpcExecutorPeerRuntime{
                     .runtime = makeRuntime(
                         *machine, *physical, *transport,
-                        std::move(resolved)),
+                        std::move(resolved), options.ipc.connection),
                 };
             });
     }

@@ -4,12 +4,12 @@
 #include "machine/WindowTransport.h"
 
 namespace ngc::window_transport {
-    // One NRT owner for a fresh shared core and one connection. The host
+    // One NRT owner for a fresh session core and one connection. The host
     // services demand independently. Count only ingress accepted by the core.
     class PeerBridge {
     public:
         struct Ingress {
-            Sequence legacyItems = 0;
+            Sequence serviceItems = 0;
             Sequence controls = 0;
         };
 
@@ -21,9 +21,9 @@ namespace ngc::window_transport {
         // At most one record per channel per pass, plus both return cells.
         // False indicates a terminal transport error, never ordinary pressure.
         bool service(Ingress ingress);
-        // Stop may seal before the host can publish a queued legacy item.
+        // Stop may seal before the host can publish a queued service item.
         // Consume its wire index without generating a core event.
-        bool abandonLegacy(EpochId epoch) noexcept;
+        bool abandonService(EpochId epoch) noexcept;
         void closeWriter() noexcept;
         // After the last core access only. Continue output service while
         // connected. A lost connection may discard undelivered records.

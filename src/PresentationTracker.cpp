@@ -96,6 +96,14 @@ namespace ngc {
             const auto &chunk = *effect.entered;
             const ChunkKey key{chunk.epoch, chunk.id};
             indexChunk(chunk);
+            for (const auto &event : chunk.events) {
+                const auto &spindle = std::get<SpindleEvent>(event.value);
+                m_snapshot.spindleRunning = spindle.enabled;
+                m_snapshot.spindleSpeed = spindle.speed;
+                if (spindle.enabled) {
+                    m_snapshot.spindleDirection = spindle.direction;
+                }
+            }
             m_chunks[key].active = m_snapshot.activePresentation;
             auto &history = m_selectedDiagnostics.emplace_back();
             history.first = key;

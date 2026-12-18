@@ -8,7 +8,7 @@ with open(sys.argv[1]) as stream:
     rows = list(csv.DictReader(stream))
 
 print(Counter(row["response"] for row in rows))
-for mode in ("legacy", "shared", "worker", "peer", "peerworker"):
+for mode in ("legacy", "shared", "sync", "worker", "peer", "peerworker"):
     trials = [row for row in rows if row["case"].split("-")[1] == mode]
     natural = [row for row in trials if row["publish"] and row["solveEnd"]
                and row["case"].split("-")[3] not in ("single", "alternative", "obsolete", "recovery", "supply")]

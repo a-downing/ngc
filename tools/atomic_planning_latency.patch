@@ -6,7 +6,7 @@
 
  #include <algorithm>
  #include <array>
-@@ -1397,6 +1398,18 @@
+@@ -1436,6 +1437,18 @@
                  return std::unexpected("continuous window identifier exhausted");
              }
              const auto normalIds = m_compiler.nextRouteIds();
@@ -57,7 +57,7 @@
                  done.store(true, std::memory_order_release);
              }
          }) { }
-@@ -136,11 +141,14 @@
+@@ -142,11 +147,14 @@
 
      void WindowPlanningCoordinator::cancelSolve() {
          if (m_worker && m_worker->job) {
@@ -73,7 +73,7 @@
          auto &job = *m_worker->job;
          auto &planner = job.planner;
          // No other allocator can run while the chain owns the epoch.
-@@ -390,6 +398,10 @@
+@@ -419,6 +427,10 @@
                  planner.m_preparedChainEnded = m_ended;
                  planner.m_lastPreparedSlice = m_planner.m_lastPreparedSlice;
                  clearWorkingGeometry();
@@ -84,7 +84,7 @@
                  worker.wake.release();
              } catch (...) {
                  m_worker.reset();
-@@ -399,7 +411,9 @@
+@@ -428,7 +440,9 @@
 
              return Outcome::Pending;
          }
@@ -130,9 +130,9 @@
 +                    latency::sample("matched", snapshot);
 +                }
                  m_stoppedPosition = snapshot.commanded.position;
-                 if (m_driver.windowEnabled()) {
-                     m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
-@@ -127,6 +132,7 @@
+                 m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
+             } else if (snapshot.demandedMode == ExecutorDemandMode::Idle && m_driver.state() == PreparedDriverState::Completed) {
+@@ -119,6 +124,7 @@
 
      void ProgramExecutionController::consumeCommands() {
          while (auto command = m_commands.tryPop()) {
@@ -163,7 +163,7 @@
 
  #include <algorithm>
  #include <chrono>
-@@ -1310,6 +1311,8 @@
+@@ -1306,6 +1307,8 @@
                  }
                  if (latest) {
                      std::scoped_lock lock(m_timedSnapshotMutex);
@@ -179,16 +179,15 @@
  #include "machine/IpcExecutorBridge.h"
 
  #include <variant>
-@@ -44,6 +45,8 @@
-             m_windows->quiesce();
-         }
+@@ -39,6 +40,7 @@
 
+         auto stopped = m_runtime.stop();
+         m_windows.quiesce();
 +        latency::dump();
-+
+
          return stopped;
      }
-
-@@ -77,6 +80,8 @@
+@@ -73,6 +75,8 @@
              if (m_policy != nullptr) {
                  m_policy->observeSnapshot(m_latestSnapshot);
              }
@@ -197,7 +196,7 @@
              m_snapshotProducer.publish(m_latestSnapshot);
              progressed = true;
          }
-@@ -110,6 +115,7 @@
+@@ -106,6 +110,7 @@
              }
          }
          if (m_pendingDemand.has_value()) {
@@ -232,7 +231,7 @@
  #include "machine/InProcessSimulationRuntime.h"
 
  #include <algorithm>
-@@ -220,7 +221,28 @@
+@@ -218,7 +219,28 @@
          bool advanceTick(const bool publishSnapshot) noexcept {
              drainSyntheticConfiguration();
              applySyntheticInputs();
@@ -268,7 +267,7 @@
  #include "machine/WindowPeerBridge.h"
 
  #include <stdexcept>
-@@ -56,7 +57,14 @@
+@@ -56,5 +57,12 @@
      bool PeerBridge::forward() noexcept {
          WindowSnapshot snapshot;
          if (m_windows.tryTakeWindowSnapshot(snapshot)) {
@@ -281,5 +280,3 @@
 +            }
              m_snapshots.publish(snapshot);
          }
-
-         WindowEvent event;

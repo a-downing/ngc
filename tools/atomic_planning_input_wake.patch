@@ -132,11 +132,11 @@ index 689ca59..d0e2112 100644
                  applyActivePresentation(sessionPresentation());
              }
              start.programs = std::move(programs);
-+            const bool sharedSimulation = m_machineSession.driver().windowEnabled()
-+                && m_controlAuthority.target == MachineControlTarget::Simulation;
++            const bool simulation =
++                m_controlAuthority.target == MachineControlTarget::Simulation;
              const auto epochResult = m_machineSession.beginExecutionEpoch(
 -                std::move(start), startingPosition);
-+                std::move(start), startingPosition, sharedSimulation ? &m_geometryRefill : nullptr);
++                std::move(start), startingPosition, simulation ? &m_geometryRefill : nullptr);
              if (!epochResult) {
                  (void)joinGeometry(ngc::ExecutionEpochOutcome::Abandoned);
                  lock.lock();
@@ -146,7 +146,7 @@ index 689ca59..d0e2112 100644
                  const auto backendWorkAllowed = !m_runtime.executorBatchActive();
 +                // An already queued record may be blocked on a job, a tick
 +                // or a barrier. Only new input can interrupt an idle pass.
-+                const bool awaitGeometry = sharedSimulation && m_runtime.tickMultiplier() > 1
++                const bool awaitGeometry = simulation && m_runtime.tickMultiplier() > 1
 +                    && !m_machineSession.geometryPending();
                  struct NrtRefillGuard {
                      SessionBackendRuntime &runtime;

@@ -18,7 +18,7 @@ def history(directory, raw, baseline):
     row = summarize(raw, directory)
     name = "{fixture}-{rate}-{mode}".format(**row)
     legacy = baseline[row["fixture"], row["rate"], "legacy"]
-    shared = row["mode"] == "shared"
+    shared = row["mode"] in ("sync", "shared")
     if row["status"] != legacy["status"]:
         raise ValueError(f"{name} unexpected outcome")
     if row["status"] == "Completed":

@@ -10,7 +10,7 @@ import sys
 def summarize(row, directory):
     name = "{fixture}-{rate}-{mode}".format(**row)
     log = (directory / (name + ".log")).read_text()
-    data = {k: float(v) for k, v in row.items() if k not in ("fixture", "mode", "status", "shared", "fingerprint")}
+    data = {k: float(v) for k, v in row.items() if k not in ("fixture", "mode", "status", "shared", "registered", "fingerprint")}
 
     def check(condition, message):
         if not condition:
@@ -19,8 +19,8 @@ def summarize(row, directory):
     def equal(left, right):
         check(math.isclose(left, right, rel_tol=1e-9, abs_tol=1e-7), f"{left} != {right}")
 
-    shared = row["mode"] == "shared"
-    check(row["shared"] == str(shared).lower(), "wrong endpoint")
+    shared = row["mode"] in ("shared", "sync")
+    check(row.get("registered", row.get("shared")) == str(shared).lower(), "wrong endpoint")
     check(row["status"] in ("Completed", "Stopped", "Error"), "unknown status")
     if row["status"] == "Stopped":
         check(data["limit"] == 20 and data["executed"] >= 20, "early stop")
@@ -75,10 +75,11 @@ def main():
             raise ValueError(f"Different executable or inputs in {directory}")
         with (directory / "results.csv").open() as stream:
             batch = [summarize(row, directory) for row in csv.DictReader(stream)]
-        if not batch or len(batch) % 2:
+        if not batch or (batch[0]["mode"] != "sync" and len(batch) % 2):
             raise ValueError(f"Incomplete comparison in {directory}")
         rows.extend(batch)
-    for legacy, shared in zip(rows[::2], rows[1::2]):
+    paired = [r for r in rows if r["mode"] != "sync"]
+    for legacy, shared in zip(paired[::2], paired[1::2]):
         key = ("fixture", "rate", "limit")
         if (legacy["mode"], shared["mode"]) != ("legacy", "shared") or any(legacy[k] != shared[k] for k in key):
             raise ValueError("Mismatched pair")

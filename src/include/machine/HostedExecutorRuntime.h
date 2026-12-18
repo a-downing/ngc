@@ -80,7 +80,7 @@ namespace ngc {
         std::uint32_t timingPublicationTicks = 100;
         ProductionExecutorConfiguration executor;
         BackendRuntimeHostConfiguration realtime;
-        std::uint64_t windowSession = 0;
+        std::uint64_t windowSession = 1;
     };
 
     [[nodiscard]] HostedExecutorRuntimeConfiguration

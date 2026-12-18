@@ -35,17 +35,17 @@ namespace ngc {
 
         // Cumulative source publications before an ordered observation.
         struct Progress {
-            std::uint64_t legacy;
+            std::uint64_t serviceEvents;
             std::uint64_t routes;
             std::uint64_t dispositions;
             std::uint64_t failures;
 
             bool exhausted() const noexcept {
-                return legacy == UINT64_MAX || routes == UINT64_MAX || dispositions == UINT64_MAX || failures == UINT64_MAX;
+                return serviceEvents == UINT64_MAX || routes == UINT64_MAX || dispositions == UINT64_MAX || failures == UINT64_MAX;
             }
 
             bool covers(const Progress &required) const noexcept {
-                return legacy >= required.legacy && routes >= required.routes
+                return serviceEvents >= required.serviceEvents && routes >= required.routes
                     && dispositions >= required.dispositions && failures >= required.failures;
             }
         };
@@ -100,6 +100,8 @@ namespace ngc {
             BranchSequence normalBranch;
             Work prefix;
             Work normalSuffix;
+            // Time after each packet, within its own route.
+            std::array<double, CHUNKS> remaining{};
 
             bool terminal() const noexcept { return alternative.chunks == 0; }
             unsigned events() const noexcept { return normal.events() + alternative.events() + 1; }
@@ -243,12 +245,12 @@ namespace ngc {
         std::atomic<std::uint64_t> m_failures{0};
 
         // Consumer only. Capture dependencies before publishing each record.
-        std::uint64_t m_legacy = 0;
+        std::uint64_t m_serviceEvents = 0;
         std::uint64_t m_routes = 0;
         std::uint64_t m_dispositions = 0;
 
         Progress progress() const noexcept {
-            return {m_legacy, m_routes, m_dispositions, m_failures.load(std::memory_order_acquire)};
+            return {m_serviceEvents, m_routes, m_dispositions, m_failures.load(std::memory_order_acquire)};
         }
 
         std::optional<Handle> m_deferred;

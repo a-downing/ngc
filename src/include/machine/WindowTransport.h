@@ -12,12 +12,10 @@ namespace ngc::window_transport {
     using Pool = PlanningWindowPool;
     using Sequence = std::uint64_t;
 
-    inline constexpr std::uint32_t ABI = 13;
-    enum class Mode : std::uint32_t { Legacy, Shared };
+    inline constexpr std::uint32_t ABI = 14;
 
     struct Connection {
         Sequence session;
-        Mode mode;
         double referencePeriod;
 
         bool operator==(const Connection &) const = default;
@@ -70,7 +68,7 @@ namespace ngc::window_transport {
         Sequence session;
         Sequence request;
         EpochId epoch;
-        Sequence legacyItemsThrough;
+        Sequence serviceItemsThrough;
         Sequence controlsThrough;
         std::variant<Registration, CancelRegistration, Enter, Leave, Reserve, Finish> operation;
     };
@@ -257,11 +255,8 @@ namespace ngc::window_transport {
         Contract contract{};
     };
 
-    // Both sides compare against independently selected settings. A shared
-    // request cannot silently negotiate legacy execution.
-    inline bool accepts(const Handshake &remote, Connection expected, bool supportsShared) noexcept {
+    inline bool accepts(const Handshake &remote, Connection expected) noexcept {
         return expected.session && std::isfinite(expected.referencePeriod) && expected.referencePeriod > 0
-            && (expected.mode == Mode::Legacy || (expected.mode == Mode::Shared && supportsShared))
             && remote.connection == expected && remote.contract == Contract{};
     }
 
@@ -271,12 +266,12 @@ namespace ngc::window_transport {
         Sequence m_last = 0;
 
     public:
-        std::optional<Handshake> issue(Mode mode, double referencePeriod) noexcept {
+        std::optional<Handshake> issue(double referencePeriod) noexcept {
             if (!advance(m_last)) {
                 return std::nullopt;
             }
-            const Handshake offer{{m_last, mode, referencePeriod}};
-            if (!accepts(offer, offer.connection, true)) {
+            const Handshake offer{{m_last, referencePeriod}};
+            if (!accepts(offer, offer.connection)) {
                 return std::nullopt;
             }
 

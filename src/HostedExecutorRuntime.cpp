@@ -67,10 +67,8 @@ namespace ngc {
     HostedExecutorRuntime::HostedExecutorRuntime(
         HostedExecutorRuntimeConfiguration configuration,
         std::unique_ptr<ProductionExecutorIo> io)
-        : m_core(configuration.windowSession
-              ? std::make_unique<ProductionExecutorCore>(configuration.servoPeriod, configuration.executor,
-                    configuration.windowSession, ProductionExecutorCore::WindowMode::Shared)
-              : std::make_unique<ProductionExecutorCore>(configuration.servoPeriod, configuration.executor)),
+        : m_core(std::make_unique<ProductionExecutorCore>(configuration.servoPeriod, configuration.executor,
+              configuration.windowSession, ProductionExecutorCore::WindowMode::Session)),
           m_io(io ? std::move(io)
                   : std::make_unique<NullProductionExecutorIo>()),
           m_timingAccumulator(std::make_unique<TimingAccumulator>()),

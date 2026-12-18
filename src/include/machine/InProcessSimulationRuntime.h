@@ -34,7 +34,7 @@ namespace ngc {
     public:
         explicit InProcessSimulationRuntime(const TrajectoryLimits &limits = {},
                                             const SimulationTiming &timing = {});
-        explicit InProcessSimulationRuntime(const MachineConfiguration &configuration, SimulationWindowMode windows = SimulationWindowMode::Legacy);
+        explicit InProcessSimulationRuntime(const MachineConfiguration &configuration);
         ~InProcessSimulationRuntime();
         InProcessSimulationRuntime(const InProcessSimulationRuntime &) = delete;
         InProcessSimulationRuntime &operator=(const InProcessSimulationRuntime &) = delete;
@@ -64,7 +64,6 @@ namespace ngc {
         void setNrtRefillActive(bool active) noexcept;
         [[nodiscard]] bool executorBatchActive() const noexcept;
         void releaseRefillOpportunity() noexcept;
-        void setRollingSupplyActive(bool active) noexcept;
 
         void advanceImmediate(double seconds);
         bool configureSyntheticInput(TriggeredMoveId move, const position_t &transitionPosition) noexcept;
@@ -130,7 +129,6 @@ namespace ngc {
         std::atomic<bool> m_executorBatchActive{false};
         std::atomic<bool> m_executorRefillRequested{false};
         std::atomic<bool> m_nrtRefillActive{false};
-        std::atomic<bool> m_rollingSupplyActive{false};
         std::atomic<std::uint64_t> m_servoTicks{0};
         std::atomic<double> m_programElapsedSeconds{0.0};
         std::atomic<std::uint64_t> m_deadlineMisses{0};

@@ -82,10 +82,6 @@ namespace ngc {
             };
         }
 
-        bool samePosition(const position_t &left, const position_t &right) noexcept {
-            return (left - right).length() <= 1e-9;
-        }
-
         position_t axisPosition(
             const std::array<double, 6> &value) noexcept {
             return {
@@ -254,11 +250,24 @@ namespace ngc {
     ProductionExecutorCore::ProductionExecutorCore(
         const double servoPeriod,
         ProductionExecutorConfiguration configuration)
+        : ProductionExecutorCore(servoPeriod, std::move(configuration), 1, WindowMode::Session) { }
+
+    ProductionExecutorCore::ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration,
+            std::uint64_t session, WindowMode mode)
         : m_configuration(std::move(configuration)),
           m_servoPeriod(servoPeriod) {
         if (!std::isfinite(servoPeriod) || servoPeriod <= 0.0) {
             throw std::invalid_argument(
                 "production executor servo period must be finite and positive");
+        }
+        if (!session) {
+            throw std::invalid_argument("window execution requires a nonzero session");
+        }
+        m_windowStorage = std::make_unique<WindowRuntime>(session, servoPeriod);
+        m_sessionManaged = mode == WindowMode::Session;
+        if (!m_sessionManaged) {
+            m_windows = m_windowStorage.get();
+            m_windows->owner.store(WindowOwnership::Windows, std::memory_order_relaxed);
         }
         if (m_configuration.maximumJogLeaseTicks == 0) {
             throw std::invalid_argument(
@@ -331,8 +340,9 @@ namespace ngc {
 
     PublishResult ProductionExecutorCore::tryPublish(
         const ExecutionItem &item) noexcept {
-        if (!legacyPublicationAllowed() || !execution_item::valid(item)
-                || (m_sharedWindows && (!m_windowStorage->publicationAllowed(execution_item::epoch(item))
+        if (std::holds_alternative<PlanChunk>(item) || !servicePublicationAllowed() || !execution_item::valid(item)
+                || (m_sessionManaged && m_windowStorage->registered.load(std::memory_order_acquire) && !std::holds_alternative<TriggeredMove>(item))
+                || (m_sessionManaged && (!m_windowStorage->publicationAllowed(execution_item::epoch(item))
                     || m_windowStorage->failedEpoch == execution_item::epoch(item)))) {
             return PublishResult::Invalid;
         }
@@ -345,11 +355,7 @@ namespace ngc {
             }
 
             auto &slot = m_planSlots[index];
-            slot.item = item;
-            slot.normalMotionNanoseconds =
-                execution_item::normalMotionNanoseconds(item);
-            m_queuedNormalMotionNanoseconds.fetch_add(
-                slot.normalMotionNanoseconds, std::memory_order_release);
+            slot.item = execution_item::serviceMove(item);
             m_queuedExecutionItems.fetch_add(1, std::memory_order_release);
             if (m_ingress.tryPush(IngressRecord{
                     .planSlot = index,
@@ -358,8 +364,6 @@ namespace ngc {
                 return PublishResult::Published;
             }
 
-            m_queuedNormalMotionNanoseconds.fetch_sub(
-                slot.normalMotionNanoseconds, std::memory_order_acq_rel);
             m_queuedExecutionItems.fetch_sub(1, std::memory_order_acq_rel);
             slot.occupied.store(false, std::memory_order_release);
 
@@ -377,7 +381,7 @@ namespace ngc {
             return DemandPublishResult::Invalid;
         }
 
-        if (m_sharedWindows && demand.epoch && demand.epoch == m_windowStorage->closing.load(std::memory_order_acquire)
+        if (m_sessionManaged && demand.epoch && demand.epoch == m_windowStorage->closing.load(std::memory_order_acquire)
                 && !m_windowStorage->closed(demand.epoch) && demand.mode != ExecutorDemandMode::Disabled && demand.mode != ExecutorDemandMode::Stop) {
             return DemandPublishResult::Invalid;
         }
@@ -396,8 +400,8 @@ namespace ngc {
 
     SubmitResult ProductionExecutorCore::trySubmit(
         const ControlRequest &request) noexcept {
-        // Window mode has no service motion or ordered lifecycle requests.
-        if ((!legacyPublicationAllowed() || (m_sharedWindows && m_windowStorage->registered.load(std::memory_order_acquire)))
+        // Program ownership excludes service motion and ordered lifecycle requests.
+        if ((!servicePublicationAllowed() || (m_sessionManaged && m_windowStorage->registered.load(std::memory_order_acquire)))
                 && !std::holds_alternative<FaultResetRequest>(request)) {
             return SubmitResult::Full;
         }
@@ -717,13 +721,13 @@ namespace ngc {
         IngressRecord record;
         for (unsigned i = 0; i < INGRESS_CAPACITY && m_ingress.tryPop(record); ++i) {
             if (record.kind == IngressKind::PublishedPlan) {
-                if (m_sharedWindows && m_windowStorage->closed(execution_item::epoch(m_planSlots[record.planSlot].item))) {
-                    accountForDequeued(record.planSlot);
+                if (m_sessionManaged && m_windowStorage->closed(execution_item::epoch(m_planSlots[record.planSlot].item))) {
+                    accountForDequeued();
                     release(record.planSlot);
                     continue;
                 }
                 if (!m_plans.tryPush(record.planSlot)) {
-                    accountForDequeued(record.planSlot);
+                    accountForDequeued();
                     release(record.planSlot);
                     fault(INVALID_EXECUTION_STATE_FAULT);
                 }
@@ -731,11 +735,6 @@ namespace ngc {
                 continue;
             }
 
-            // Window-capable cores retain the ticket through reply dequeue,
-            // including rejections and cancellations during a protective stop.
-            if (!m_windowStorage) {
-                m_controlTickets.fetch_sub(1, std::memory_order_acq_rel);
-            }
             serviceControl(record.control);
         }
     }
@@ -746,7 +745,7 @@ namespace ngc {
             return;
         }
 
-        if (m_sharedWindows) {
+        if (m_sessionManaged) {
             auto &w = *m_windowStorage;
             const auto live = w.registered.load(std::memory_order_acquire);
             if (live && !w.closed(live) && demand.generation > w.precedingDemand.load(std::memory_order_relaxed)) {
@@ -779,7 +778,7 @@ namespace ngc {
             || (m_demand.mode == ExecutorDemandMode::Run
                 && m_demand.epoch == m_snapshot.epoch
                 && m_demand.epoch != m_controlledStoppedEpoch
-                && (!m_sharedWindows || !m_windowStorage->closed(m_demand.epoch)));
+                && (!m_sessionManaged || !m_windowStorage->closed(m_demand.epoch)));
     }
 
     bool ProductionExecutorCore::beginDemandStop() noexcept {
@@ -818,7 +817,7 @@ namespace ngc {
         const auto reject = [&] {
             m_snapshot.demandAccepted = false;
         };
-        if (m_sharedWindows && m_demand.mode != ExecutorDemandMode::Disabled) {
+        if (m_sessionManaged && m_demand.mode != ExecutorDemandMode::Disabled) {
             const auto live = m_windowStorage->registered.load(std::memory_order_acquire);
             // Keep the terminal acknowledgement stable across repeated
             // convergence, particularly Run at a protected failed rest.
@@ -834,7 +833,7 @@ namespace ngc {
         }
         // A different epoch cannot reset a selected route, including its
         // stationary supply boundary. Disable remains independent of ownership.
-        if (m_sharedWindows && m_windows && m_demand.mode != ExecutorDemandMode::Disabled
+        if (m_sessionManaged && m_windows && m_demand.mode != ExecutorDemandMode::Disabled
                 && m_demand.epoch != m_windows->ownedEpoch) {
             reject();
 
@@ -1220,7 +1219,7 @@ namespace ngc {
         if (!m_plans.tryPop(index)) {
             return;
         }
-        accountForDequeued(index);
+        accountForDequeued();
 
         const auto &item = m_planSlots[index].item;
         if (execution_item::epoch(item) != m_snapshot.epoch) {
@@ -1230,18 +1229,6 @@ namespace ngc {
 
             return;
         }
-        if (const auto *chunk = std::get_if<PlanChunk>(&item);
-            chunk != nullptr
-            && !samePosition(
-                executionSpanStart(chunk->normalMotion[0]).position,
-                m_snapshot.commanded.position)) {
-            emit(ChunkRejected{chunk->epoch, chunk->id});
-            release(index);
-            fault(PLAN_START_DISCONTINUITY_FAULT);
-
-            return;
-        }
-
         m_active = index;
         m_stopping = false;
         m_span = 0;
@@ -1258,13 +1245,7 @@ namespace ngc {
         m_snapshot.activeSpan = 0;
         emit(ChunkAccepted{
             execution_item::epoch(item), execution_item::id(item)});
-        if (std::holds_alternative<PlanChunk>(item)) {
-            applyScheduledEventsForCurrentSpan();
-            if (m_snapshot.state == BackendState::Faulted) {
-                return;
-            }
-            emitExecutionMarkersThrough(0.0);
-        } else if (std::holds_alternative<TriggeredMove>(item)
+        if (std::holds_alternative<TriggeredMove>(item)
                    && !initializeTriggered()) {
             faultTriggered();
         } else if (std::holds_alternative<TriggeredJointMove>(item)
@@ -1306,11 +1287,17 @@ namespace ngc {
             referenceAcceleration,
             m_feedRetiming.rate * m_feedRetiming.rate);
 
-        return constrainLinearInterval(
+        const bool feasible = constrainLinearInterval(
             base, referenceVelocity,
             m_configuration.feedHold.axisAcceleration,
             m_configuration.feedHold.pathAcceleration,
             lower, upper);
+        if (feasible && lower > upper) {
+            // The interval intersection allows a roundoff-sized gap.
+            lower = upper;
+        }
+
+        return feasible;
     }
 
     double ProductionExecutorCore::feedRetimingReferenceAdvance(
@@ -1576,29 +1563,8 @@ namespace ngc {
             return;
         }
 
-        if (m_windows) {
-            discardWindows();
-            m_outputState = {};
-        } else {
-            if (!registeredProgram()) {
-                emit(ChunkRetired{epoch, activeChunk().id});
-            }
-            release(*m_active);
-            m_active.reset();
-        }
-
-        std::uint8_t index = 0;
-        while (m_plans.tryPop(index)) {
-            accountForDequeued(index);
-            if (!registeredProgram()) {
-                emit(ChunkRetired{
-                    execution_item::epoch(m_planSlots[index].item),
-                    execution_item::id(m_planSlots[index].item),
-                });
-            }
-            release(index);
-        }
-
+        discardWindows();
+        m_outputState = {};
         m_planStop.reset();
         m_controlledStoppedEpoch = epoch;
         m_stopping = false;
@@ -1616,6 +1582,8 @@ namespace ngc {
     void ProductionExecutorCore::advancePlan(double &seconds) noexcept {
         const auto retiming =
             m_feedRetiming.holding || m_feedRetiming.resuming;
+        const auto physicalSeconds = seconds;
+        const auto initialAcceleration = m_feedRetiming.acceleration;
         auto referenceSeconds = seconds;
         if (retiming) {
             referenceSeconds =
@@ -1641,15 +1609,26 @@ namespace ngc {
             }
             m_spanElapsed += consumed;
 
-            const bool complete = m_windows ? consumed == remaining || m_spanElapsed >= span.duration
-                : m_spanElapsed + 1e-12 >= span.duration;
-            const auto parameter = complete && m_windows ? 1.0 : std::clamp(
+            const bool complete = consumed == remaining || m_spanElapsed >= span.duration;
+            const auto parameter = complete ? 1.0 : std::clamp(
                 m_spanElapsed * span.inverseDuration, 0.0, 1.0);
             m_snapshot.activeSpan = span.id;
             m_snapshot.spanProgress = parameter;
             const auto reference =
                 evaluateExecutionPolynomial(span, parameter);
             if (retiming) {
+                // The interval at the beginning of the tick shapes the rate
+                // step. Its bounds can tighten as the polynomial and rate
+                // advance, including across a packet boundary.
+                double lower, upper;
+                if (!feedRetimingAccelerationInterval(reference.state.velocity,
+                        reference.state.acceleration, lower, upper)) {
+                    fault(FEED_RETIMING_FAULT);
+
+                    return;
+                }
+                m_feedRetiming.acceleration = std::clamp(m_feedRetiming.acceleration, lower, upper);
+                m_feedRetiming.jerk = (m_feedRetiming.acceleration - initialAcceleration) / physicalSeconds;
                 if (!applyAxisMotionState(retimedState(reference))) {
                     return;
                 }
@@ -1678,7 +1657,7 @@ namespace ngc {
                 .stopTail = m_stopping,
                 .plannedMotion = true,
             };
-            if (m_windows && !m_stopping) {
+            if (!m_stopping) {
                 m_windows->cursor = {activeChunk().id, span.id, parameter};
             }
             emitExecutionMarkersThrough(parameter);
@@ -2720,7 +2699,7 @@ namespace ngc {
         const auto count = m_stopping
             ? activeChunk().stopTail.size : activeChunk().normalMotion.size;
         if (m_span < count) {
-            if (m_windows && !m_stopping) {
+            if (!m_stopping) {
                 if (!verifyWindowSeam(executionSpanStart(currentSpan()))) {
                     fault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
 
@@ -2739,131 +2718,19 @@ namespace ngc {
             return;
         }
 
-        if (m_windows && !m_stopping) {
+        if (!m_stopping) {
             completeWindowChunk();
 
             return;
         }
-        if (!m_stopping) {
-            selectContinuationOrStop();
-
-            return;
-        }
-
         const auto &chunk = activeChunk();
         if (!applyAxisMotionState(chunk.stopState)) {
             return;
         }
         m_snapshot.lastBranch = chunk.branch;
-        if (m_stopTailFaultCode != 0) {
-            const auto faultCode = m_stopTailFaultCode;
-            if (!m_windows && !registeredProgram()) {
-                emit(ChunkRetired{chunk.epoch, chunk.id});
-            }
-            discardExecution();
-            fault(faultCode);
-
-            return;
-        }
-        m_snapshot.state = BackendState::Held;
-        emit(ChunkRetired{chunk.epoch, chunk.id});
-        emit(BackendHeld{
-            chunk.epoch, chunk.stopState, BackendHoldReason::StopBranch,
-        });
-        release(*m_active);
-        m_active.reset();
-    }
-
-    void ProductionExecutorCore::selectContinuationOrStop() noexcept {
-        std::uint8_t continuationIndex = 0;
-        const auto hasContinuation = m_plans.tryPop(continuationIndex);
-        if (hasContinuation) {
-            accountForDequeued(continuationIndex);
-        }
-
-        const auto currentIndex = *m_active;
-        const auto &current = activeChunk();
-        if (hasContinuation) {
-            const auto &continuation = m_planSlots[continuationIndex].item;
-            const auto matchesCurrentBranch =
-                execution_item::epoch(continuation) == current.epoch
-                && execution_item::predecessor(continuation) == current.branch;
-            auto continuous = true;
-            if (const auto *chunk = std::get_if<PlanChunk>(&continuation);
-                matchesCurrentBranch && chunk != nullptr) {
-                constexpr auto POSITION_TOLERANCE = 1e-8;
-                constexpr auto VELOCITY_TOLERANCE = 1e-7;
-                constexpr auto ACCELERATION_TOLERANCE = 1e-7;
-                const auto start = executionSpanStart(chunk->normalMotion[0]);
-                continuous = (start.position - current.branchState.position).length()
-                        <= POSITION_TOLERANCE
-                    && (start.velocity - current.branchState.velocity).length()
-                        <= VELOCITY_TOLERANCE
-                    && (start.acceleration
-                        - current.branchState.acceleration).length()
-                        <= ACCELERATION_TOLERANCE;
-            }
-            if (matchesCurrentBranch && continuous) {
-                emit(BranchSelected{
-                    current.epoch, current.branch, BranchChoice::Continue,
-                    execution_item::id(continuation),
-                });
-                emit(ChunkRetired{current.epoch, current.id});
-                m_active = continuationIndex;
-                release(currentIndex);
-                m_stopping = false;
-                m_span = 0;
-                m_nextScheduledEvent = 0;
-                m_nextMarker = 0;
-                m_spanElapsed = 0.0;
-                m_snapshot.activeChunk = execution_item::id(continuation);
-                m_snapshot.activeSpan = 0;
-                emit(ChunkAccepted{
-                    execution_item::epoch(continuation),
-                    execution_item::id(continuation),
-                });
-                if (std::holds_alternative<PlanChunk>(continuation)) {
-                    applyScheduledEventsForCurrentSpan();
-                    if (m_snapshot.state == BackendState::Faulted) {
-                        return;
-                    }
-                    emitExecutionMarkersThrough(0.0);
-                } else if (std::holds_alternative<TriggeredMove>(continuation)
-                           && !initializeTriggered()) {
-                    faultTriggered();
-                } else if (std::holds_alternative<TriggeredJointMove>(
-                               continuation)
-                           && !initializeTriggeredJoints()) {
-                    faultTriggered();
-                }
-
-                return;
-            }
-
-            emit(ChunkRejected{
-                execution_item::epoch(continuation),
-                execution_item::id(continuation),
-            });
-            release(continuationIndex);
-            m_stopTailFaultCode =
-                PLAN_CONTINUATION_DISCONTINUITY_FAULT;
-        } else if (current.stopTailPolicy
-                   == StopTailPolicy::ContinuationRequired) {
-            m_stopTailFaultCode = PLAN_UNDERRUN_FAULT;
-        }
-
-        if (m_feedRetiming.holding || m_feedRetiming.resuming) {
-            faultFeedRetimingAtStopBranch();
-
-            return;
-        }
-
-        emit(BranchSelected{
-            current.epoch, current.branch, BranchChoice::Stop, 0,
-        });
-        m_stopping = true;
-        m_span = 0;
-        m_spanElapsed = 0.0;
+        const auto code = m_stopTailFaultCode;
+        discardExecution();
+        fault(code ? code : PLAN_UNDERRUN_FAULT);
     }
 
     void ProductionExecutorCore::applyScheduledEventsForCurrentSpan() noexcept {
@@ -2922,11 +2789,7 @@ namespace ngc {
                 .span = chunk.normalMotion[m_span].id,
                 .parameter = marker.parameter,
             };
-            if (m_windows) {
-                emitWindow({chunk.epoch, m_windows->id, reached});
-            } else {
-                emit(reached);
-            }
+            emitWindow({chunk.epoch, m_windows->id, reached});
             ++m_nextMarker;
             if (m_snapshot.state == BackendState::Faulted) {
                 return;
@@ -2938,8 +2801,8 @@ namespace ngc {
         const ExecutionEvent &event) noexcept {
         if (!m_events.tryPush(event)) {
             fault(EVENT_OVERFLOW_FAULT);
-        } else if (m_sharedWindows && m_windowStorage->pool.m_legacy != UINT64_MAX) {
-            ++m_windowStorage->pool.m_legacy;
+        } else if (m_sessionManaged && m_windowStorage->pool.m_serviceEvents != UINT64_MAX) {
+            ++m_windowStorage->pool.m_serviceEvents;
         }
     }
 
@@ -2967,8 +2830,8 @@ namespace ngc {
         m_outputState = {};
         if (!m_faultEventEmitted) {
             m_faultEventEmitted = m_events.tryPush(BackendFault{code});
-            if (m_faultEventEmitted && m_sharedWindows && m_windowStorage->pool.m_legacy != UINT64_MAX) {
-                ++m_windowStorage->pool.m_legacy;
+            if (m_faultEventEmitted && m_sessionManaged && m_windowStorage->pool.m_serviceEvents != UINT64_MAX) {
+                ++m_windowStorage->pool.m_serviceEvents;
             }
         }
     }
@@ -3016,7 +2879,7 @@ namespace ngc {
 
         std::uint8_t index = 0;
         while (m_plans.tryPop(index)) {
-            accountForDequeued(index);
+            accountForDequeued();
             release(index);
         }
         m_stopping = false;
@@ -3032,6 +2895,9 @@ namespace ngc {
         m_triggeredJointCompletionStatus =
             TriggeredMoveStatus::ReachedTarget;
         m_stopTailFaultCode = 0;
+        m_snapshot.activeChunk = 0;
+        m_snapshot.activeSpan = 0;
+        m_snapshot.spanProgress = 0;
         m_snapshot.activeJoints = 0;
     }
 
@@ -3039,7 +2905,7 @@ namespace ngc {
         IngressRecord record;
         for (unsigned i = 0; i < INGRESS_CAPACITY && m_ingress.tryPop(record); ++i) {
             if (record.kind == IngressKind::PublishedPlan) {
-                accountForDequeued(record.planSlot);
+                accountForDequeued();
                 release(record.planSlot);
             } else if (m_windowStorage) {
                 std::visit([&](const auto &request) {
@@ -3055,16 +2921,12 @@ namespace ngc {
         m_planSlots[index].occupied.store(false, std::memory_order_release);
     }
 
-    void ProductionExecutorCore::accountForDequeued(
-        const std::uint8_t index) noexcept {
-        m_queuedNormalMotionNanoseconds.fetch_sub(
-            m_planSlots[index].normalMotionNanoseconds,
-            std::memory_order_acq_rel);
+    void ProductionExecutorCore::accountForDequeued() noexcept {
         m_queuedExecutionItems.fetch_sub(1, std::memory_order_acq_rel);
     }
 
     void ProductionExecutorCore::publishSnapshot() noexcept {
-        if (m_sharedWindows) {
+        if (m_sessionManaged) {
             sealProgram();
         }
         refreshSnapshot();
@@ -3075,13 +2937,9 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::refreshSnapshot() noexcept {
-        constexpr auto nanosecondsToSeconds = 1.0e-9;
         m_snapshot.activeNormalMotionRemainingSeconds = 0.0;
         m_snapshot.stopBranchRemainingSeconds = 0.0;
-        m_snapshot.queuedNormalMotionSeconds =
-            nanosecondsToSeconds * static_cast<double>(
-                m_queuedNormalMotionNanoseconds.load(
-                    std::memory_order_acquire));
+        m_snapshot.queuedNormalMotionSeconds = 0;
         m_snapshot.queuedExecutionItems =
             m_queuedExecutionItems.load(std::memory_order_acquire);
         if (executingPlan()) {
@@ -3097,6 +2955,19 @@ namespace ngc {
                     remainingDuration(chunk.stopTail, 0, 0.0);
             }
         }
+        if (m_windows && !m_stopping) {
+            const auto &w = *m_windows;
+            if (w.active && w.chunk) {
+                const auto count = w.active->normal.chunks
+                    + (w.phase == WindowPhase::Alternative ? w.active->alternative.chunks : 0);
+                m_snapshot.queuedExecutionItems += count - w.index - 1;
+                m_snapshot.queuedNormalMotionSeconds = w.active->remaining[w.index];
+            }
+            if (const auto *ready = w.pool.readyDescriptor()) {
+                m_snapshot.queuedExecutionItems += ready->normal.chunks;
+                m_snapshot.queuedNormalMotionSeconds += ready->normal.duration;
+            }
+        }
         m_snapshot.committedNormalMotionSeconds =
             m_snapshot.state == BackendState::Running && !m_stopping
             ? m_snapshot.activeNormalMotionRemainingSeconds
@@ -3109,15 +2980,11 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::executingPlan() const noexcept {
-        return m_windows ? m_windows->chunk != nullptr
-            : m_active && std::holds_alternative<PlanChunk>(m_planSlots[*m_active].item);
+        return m_windows && m_windows->chunk;
     }
 
     const PlanChunk &ProductionExecutorCore::activeChunk() const noexcept {
-        if (m_windows) {
-            return *m_windows->chunk;
-        }
-        return std::get<PlanChunk>(m_planSlots[*m_active].item);
+        return *m_windows->chunk;
     }
 
     TriggeredMove &ProductionExecutorCore::activeTriggeredMove() noexcept {

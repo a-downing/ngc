@@ -1,4 +1,4 @@
-"""Prepare private Phase 7.8 fixtures, run Simulation, or collect per-trial results."""
+"""Prepare private validation fixtures, run Simulation, or collect per-trial results."""
 import argparse
 import csv
 import hashlib
@@ -9,10 +9,10 @@ import sys
 
 parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--root", required=True, type=Path)
-parser.add_argument("action", choices=["prepare", "run", "collect"])
+parser.add_argument("action", choices=["prepare", "run", "collect", "controls"])
 parser.add_argument("--fixtures", nargs="+", default=["1001", "section", "1002_3d", "adaptive", "adaptive_pockets", "linear", "gentle", "3600", "100k"])
 parser.add_argument("--rates", nargs="+", default=["50"])
-parser.add_argument("--modes", nargs="+", choices=["legacy", "shared", "worker"], default=["legacy", "shared", "worker"])
+parser.add_argument("--modes", nargs="+", choices=["sync", "worker"], default=["sync", "worker"])
 args = parser.parse_args()
 root = args.root.resolve()
 fixtures = root / "fixtures"
@@ -32,6 +32,27 @@ if args.action == "prepare":
     for path in sorted(fixtures.rglob("*")):
         if path.is_file():
             print(hashlib.sha256(path.read_bytes()).hexdigest(), path.relative_to(fixtures), sep="  ")
+
+if args.action == "controls":
+    with Path("docs/atomic_planning_validation_reductions.csv").open() as stream:
+        hashes = {r["case"]: r["sha256"] for r in csv.DictReader(stream)}
+    for name in ("offset", "original"):
+        trial = root / name
+        trial.mkdir()
+        data = Path("1001.ngc").read_bytes()
+        if name == "offset":
+            data = data.replace(b"N15 G20", b"N15 G20\nG10 L2 P1 Z-5")
+        digest = hashlib.sha256(data).hexdigest()
+        if digest != hashes[name]:
+            raise ValueError(name)
+        (trial / "test.nc").write_bytes(data)
+        shutil.copytree(fixtures / "autoload", trial / "autoload")
+        for file in ("machine.toml", "tool_table.txt"):
+            shutil.copyfile(fixtures / file, trial / file)
+        result = subprocess.run([root / "probe", "test.nc", "50", "sync"], cwd=trial,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60, text=True)
+        (trial / "log").write_text(result.stdout)
+        print(name, digest, result.returncode, result.stdout)
 
 if args.action == "run":
     for rate in args.rates:
@@ -75,10 +96,10 @@ if args.action == "collect":
         if "oracle" in row and (row["oracle"] != "true" or row["expected"] != row["hits"]
                                 or row["through"] != row["hits"] or row["closures"] != row["blocks"]):
             raise ValueError(row)
-        if row["mode"] != "legacy":
-            if (row["alternatives"] != row["rests"] or int(row["restarts"]) > int(row["rests"])
-                    or row["admissions"] != str(int(row["activations"]) + int(row["revocations"]))):
-                raise ValueError(row)
+        if (row["alternatives"] != row["rests"] or int(row["restarts"]) > int(row["rests"])
+                or row["admissions"] != str(int(row["activations"]) + int(row["revocations"]))
+                or row["entered"] != row["completed"] or row["tickets"] != "0" or row["fence"] != "0"):
+            raise ValueError(row)
         key = row["fixture"]
         expected_resumes = int(key in ("1001", "1002_3d", "section", "adaptive", "adaptive_pockets"))
         if int(row["resumes"]) != expected_resumes:

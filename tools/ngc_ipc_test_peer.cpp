@@ -610,7 +610,7 @@ namespace {
 
     struct LoadedExecutorConfiguration {
         ngc::HostedExecutorRuntimeConfiguration runtime;
-        std::optional<ngc::TrajectoryLimits> limits;
+        ngc::TrajectoryLimits limits{};
         std::uint64_t fingerprint = 0;
     };
 
@@ -618,7 +618,7 @@ namespace {
         const Options &options) {
         auto runtimeConfiguration =
             ngc::HostedExecutorRuntimeConfiguration{};
-        std::optional<ngc::TrajectoryLimits> limits;
+        ngc::TrajectoryLimits limits{};
         auto machineFingerprint = std::uint64_t{0};
         if (options.machineConfiguration.has_value()) {
             const auto configuration =
@@ -694,8 +694,7 @@ namespace {
     int run(const Options &options) {
         auto loaded = loadExecutorConfiguration(options);
         ngc::ipc_test::DeadlineObservation deadline;
-        if (options.deadlinePipe && (options.ipc.mode != ngc::window_transport::Mode::Shared
-                || !loaded.runtime.realtime.realtimeEnabled || !loaded.runtime.realtime.lockMemory
+        if (options.deadlinePipe && (!loaded.runtime.realtime.realtimeEnabled || !loaded.runtime.realtime.lockMemory
                 || loaded.runtime.servoPeriod != 0.001 || options.simulatedUdp || options.observerPipe
                 || options.delay != Delay::None || options.ipc.validateConfigurationOnly)) {
             throw std::runtime_error("deadline test requires the locked shared RT peer and 1 ms fixture");
@@ -712,7 +711,7 @@ namespace {
 
         if (options.observerPipe) {
             const auto &name = options.ipc.mapping;
-            if (!options.nonRealtime || options.ipc.mode != ngc::window_transport::Mode::Shared
+            if (!options.nonRealtime
                     || write(*options.observerPipe, name.data(), name.size()) != static_cast<ssize_t>(name.size())) {
                 throw std::runtime_error("cannot notify shared window test observer");
             }
@@ -730,10 +729,8 @@ namespace {
         // Keep this evidence local even when there is no frontend to read it.
         bool safeOutputsObserved = false;
         const auto result = ngc::runIpcExecutorPeer(
-            options.ipc, loaded.fingerprint, loaded.runtime.servoPeriod, loaded.limits ? &*loaded.limits : nullptr, [&] {
-                if (options.ipc.mode == ngc::window_transport::Mode::Shared) {
-                    loaded.runtime.windowSession = options.ipc.connection;
-                }
+            options.ipc, loaded.fingerprint, loaded.runtime.servoPeriod, loaded.limits, [&] {
+                loaded.runtime.windowSession = options.ipc.connection;
                 auto triggeredInputs =
                     std::make_unique<TemporaryTriggeredInputs>(
                         options.simulatedUdp,

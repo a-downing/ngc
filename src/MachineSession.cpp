@@ -515,10 +515,8 @@ namespace ngc {
                 messages.push_back({InterpreterStatusKind::Error, *cause});
             }
         }
-        if (m_driver.windowEnabled() || m_driver.protectedFailure()) {
-            if (const auto position = m_programExecution.stoppedPosition()) {
-                m_interpreter.machine().synchronizePosition(*position);
-            }
+        if (const auto position = m_programExecution.stoppedPosition()) {
+            m_interpreter.machine().synchronizePosition(*position);
         }
 
         ExecutionEpochFinish result;

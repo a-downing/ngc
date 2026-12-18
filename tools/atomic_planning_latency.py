@@ -20,21 +20,21 @@ cases = [
     ("linear", 50, "moving"), ("gentle", 50, "ended"), ("adaptive", 50, "stationary"),
     ("3600", 50, "moving")
 ]
-matrix = [(name, mode, rate, target) for name, rate, target in cases for mode in ("legacy", "shared")]
-matrix += [("linear", "shared", rate, target) for rate, target in
+matrix = [(name, mode, rate, target) for name, rate, target in cases for mode in ("sync",)]
+matrix += [("linear", "sync", rate, target) for rate, target in
            [(1, "obsolete"), (1, "alternative"), (1, "recovery"), (50, "supply"), (50, "recovery")]]
 matrix += [("linear", "peer", 1, target) for target in ("outside", "moving", "supply")]
-matrix += [("linear", "shared", 1, "single"), ("adaptive", "legacy", 50, "initial"), ("adaptive", "shared", 50, "initial")]
-matrix += [("3600", mode, 1, "relief") for mode in ("legacy", "shared")]
+matrix += [("linear", "sync", 1, "single"), ("adaptive", "sync", 50, "initial")]
+matrix += [("3600", mode, 1, "relief") for mode in ("sync",)]
 if args.worker:
     matrix = [(name, mode, rate, target) for name, mode, rate, target in matrix
               if target not in ("single", "stationary", "initial") or (name, target) in (("linear", "stationary"), ("adaptive", "initial"))]
-    matrix += [("linear", "shared", rate, "complete") for rate in (1, 50)]
+    matrix += [("linear", "sync", rate, "complete") for rate in (1, 50)]
     matrix += [(name, "peerworker" if mode == "peer" else "worker", rate, target)
-               for name, mode, rate, target in matrix if mode != "legacy"]
+               for name, mode, rate, target in matrix]
 
 if args.targeted:
-    matrix = [(name, mode, rate, target) for mode in ("shared", "worker") for name, rate, target in (
+    matrix = [(name, mode, rate, target) for mode in ("sync", "worker") for name, rate, target in (
         ("linear", 1, "single"), ("3600", 50, "relief"), ("gentle", 1, "late"),
         ("linear", 1, "moving"), ("linear", 1, "recovery"), ("linear", 50, "recovery"))]
 
@@ -43,16 +43,15 @@ if args.comparison == "stage":
     if args.stage_version != "base":
         matrix.append(("gentle", "worker", 1, "verify"))
 elif args.comparison:
-    modes = ("legacy", "shared", "worker") if args.comparison == "base" else ("worker",)
+    modes = ("sync", "worker") if args.comparison == "base" else ("worker",)
     matrix = [(name, mode, rate, target) for mode in modes for name, rate, target in (
         ("linear", 1, "moving"), ("linear", 1, "outside"), ("linear", 1, "busy"),
         ("gentle", 1, "ended"), ("gentle", 1, "late"), ("adaptive", 50, "initial"),
         ("3600", 50, "relief"), ("100k", 50, "busy"), ("100k", 50, "outside"))]
     for mode in modes:
-        if mode != "legacy":
-            matrix += [("linear", mode, rate, target) for rate, target in (
-                (1, "obsolete"), (1, "recovery"), (50, "recovery"), (50, "supply"), (1, "complete"), (50, "complete"))]
-            matrix += [("linear", "peer" if mode == "shared" else "peerworker", 1, target) for target in ("moving", "outside")]
+        matrix += [("linear", mode, rate, target) for rate, target in (
+            (1, "obsolete"), (1, "recovery"), (50, "recovery"), (50, "supply"), (1, "complete"), (50, "complete"))]
+        matrix += [("linear", "peer" if mode == "sync" else "peerworker", 1, target) for target in ("moving", "outside")]
 
 for trial in range(args.repeat):
     for name, mode, rate, target in matrix:

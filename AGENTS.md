@@ -64,7 +64,7 @@ GeometryStreamProducer
        -> MotionBackend
 ```
 
-`Worker` retains immutable prepared curves and presentation metadata as Preview's sole toolpath representation. `MachineSessionManager` owns the persistent Simulation session that consumes the same prepared stream through `PreparedTrajectoryExecutionDriver`. Ordinary motion becomes timed axis-polynomial `PlanChunk` values; probes and homing/service moves use executor-owned triggered moves. Before publication, the NRT trajectory compiler proves the per-axis position range of every normal and stop-tail execution span against configured soft limits and validates triggered-move endpoints. The RT executor independently checks each current commanded axis position and projected limited-joint position before committing it; a violation faults motion and preserves the last valid command.
+`Worker` retains immutable prepared curves and presentation metadata as Preview's sole toolpath representation. `MachineSessionManager` owns the persistent Simulation session that consumes the same prepared stream through `PreparedTrajectoryExecutionDriver`. Ordinary motion becomes timed axis-polynomial `PlanChunk` values in atomic planning windows; probes and homing/service moves use executor-owned triggered moves. Before publication, the NRT trajectory compiler proves the per-axis position range of every normal and stop-tail execution span against configured soft limits and validates triggered-move endpoints. The RT executor independently checks each current commanded axis position and projected limited-joint position before committing it; a violation faults motion and preserves the last valid command.
 
 `InProcessSimulationRuntime` owns the persistent `SimulationExecutor`, its
 sleeping servo-scheduler thread, accelerated-playback coordination, synthetic
@@ -80,7 +80,8 @@ allocation-free execution core for normal `PlanChunk` motion, axis-space
 triggered moves, joint-space triggered moves, stop branches, markers,
 retirement, snapshots, faults, scheduled spindle-output events,
 ordinary-plan controlled stop, and executor-owned jogging.
-Execution-item descriptors use an ordered SPSC ingress queue. Lifecycle intent
+Only triggered service moves use the ordered SPSC execution-item queue.
+Ordinary Program and MDI motion uses atomic resident planning windows. Lifecycle intent
 uses a separate generation-tagged, three-slot SPSC latest-value demand mailbox;
 the executor acknowledges the consumed generation in its snapshots and gates
 plan activation on the current epoch's persistent demand. A single
@@ -112,23 +113,20 @@ transactions and token-matched jog updates and stops remain acknowledged
 ordered controls. Exactly one NRT thread at a time owns publication, demand
 publication, and transactional control submission; ownership can transfer
 only after the prior owner has quiesced. Emergency stop remains out of band.
-Scheduled output events activate exactly once before their indexed normal
-execution span. Feed hold retains the event cursor, Resume does not replay
-applied events, and
-controlled stop suppresses events on the abandoned horizon. Disable, Reset,
-Abort, and faults establish the safe spindle output. The hosting servo thread
-reads the latest fixed-size output state directly after each tick; it is not an
-NRT communication endpoint. Ordinary-plan controlled stop generates a fixed-size
-axis-space velocity-stop trajectory from the current commanded PVA under
-configuration-carried physical velocity, acceleration, and jerk limits,
-retires the abandoned horizon, suppresses its future markers, and permanently
-rejects resume for that epoch. Terminal and exact-stop plan chunks explicitly
-allow their stop tails to complete as ordinary held states. Every intermediate
-or rolling-horizon chunk requires a valid queued continuation; a missing
-continuation executes the complete proved stop tail and then latches
-`PLAN_UNDERRUN_FAULT`, while a discontinuous continuation similarly stops and
-latches `PLAN_CONTINUATION_DISCONTINUITY_FAULT`. Both faults establish safe
-outputs and reject Resume. Continuous and incremental jogs use a fixed-capacity
+Spindle events execute once at entry to a stationary terminal packet.
+Hold preserves the cursor, Resume cannot replay events, and Stop suppresses
+future events on the abandoned route. Disable, Reset, Abort, and faults
+establish the safe spindle output. The hosting servo thread reads the latest
+fixed-size output state directly after each tick. Ordinary controlled stop
+generates a fixed-size axis-space velocity-stop trajectory from commanded PVA
+under configuration-carried physical velocity, acceleration and jerk limits.
+It returns the abandoned horizon with its partial cursor, suppresses future
+markers and permanently rejects resume for that epoch. A verified terminal
+route ends at rest without executing the independent safety tail. Missing
+or discontinuous required continuations are trajectory-trust faults. Retain
+the proved independent stop tails and latch the corresponding fault. An
+absent optional moving successor instead selects the resident alternative.
+Continuous and incremental jogs use a fixed-capacity
 logical-axis-to-joint mapping,
 jerk-limited scalar trajectories, token-matched velocity updates and stops,
 bounded dead-man leases, travel limits, and physical stop limits. Its hosting
@@ -264,8 +262,9 @@ transaction timeouts and the device's proprietary RTU packet shape and Modbus
 CRC. Startup establishes stop before reading and validating PD004, PD005,
 PD011, and PD141 through PD144. Commands write bounded frequency before
 forward/reverse control, status polling reports scaled speed and current, and
-every response is checked for slave, function, payload length, echoed selector
-or frequency, control-status acknowledgement, and CRC.
+response validation must cover slave, function, payload length, echoed selector
+or frequency, control-status acknowledgement, and CRC. A valid control response
+length alone does not establish that the spindle accepted a Stop.
 `ngc_huanyang_spindle_diagnostic` is the standalone NRT
 commissioning boundary. Its default operation establishes Stop, reports the
 validated setup parameters, and polls status without commanding Run. Only the
@@ -545,40 +544,43 @@ winning compiled on-path stop, its activation records and exact prepared
 remainder. Verify both routes and the emitted seam before advancing planner
 state. Allocate disjoint chunk, execution span and marker IDs in the same
 epoch while keeping the next normal predecessor and solver pose at the
-moving exit. The chunk driver publishes only normal items. Retaining an NRT
-alternative gives the executor no authority to select it.
-Only an explicitly window-enabled `ProductionExecutorCore` can execute a
-committed `PlanningWindowPool` descriptor. Keep this mode separate from
-legacy item publication. It advances both resident routes through the normal
-retimable cursor, chooses once at the moving exit and distinguishes terminal
-rest from supply hold. Supply hold cannot restart on Run alone. Independent
-fault tails remain mandatory. Simulation can opt into a shared core through
-`PlanningWindowBackend`. The single publisher waits for a servo-acknowledged
-stationary handoff before changing publication paths. Drain prior legacy
-effects before entering windows and all window tickets and route effects
-before returning to legacy execution. Supply hold retains window ownership.
-Application sessions still default to legacy publication.
+moving exit. Publish the normal route and its alternative atomically.
+`ProductionExecutorCore` advances both routes through one retimable cursor
+and chooses once at the moving exit. Supply hold retains window ownership.
 
-The prepared driver uses window publication only with an explicitly shared
-endpoint and executable continuous slices. The portable frontend adapter
-counts legacy ingress and delivery across the connection. Await registration
+Every Simulation and Machine Program or MDI epoch uses `PlanningWindowBackend`.
+The session is the only publisher. One exact command uses one initial
+terminal window, even when the prepared slice contains many commands.
+The padded cubic route must have one entry marker and a stationary constant
+tail. At most one spindle event is eligible, at ordinal zero on a single
+constant normal polynomial. Charge output work to traversal and present
+the effect at selected packet entry. Continuous normal motion remains
+quintic and event-free. Local and peer writers independently verify payload,
+limits, PVA, IDs, route structure, capacity and traversal before publication.
+Retain exact inputs until activation. A revoked attempt spends physical
+IDs without advancing logical coverage. Synchronous and worker scheduling
+share these rules.
+
+Drain service effects and await a servo-acknowledged stationary handoff
+before window execution. Drain all window tickets and ordered route effects
+before returning to service ownership. During a registered program, only
+its probe approaches may use triggered ingress. Exclude homing and jogging
+until the epoch ends, including at supply hold. Await registration
 before Run and keep protective demand independent. Resolve each pending
 reservation or Finish before relinquishing the writer. Only acknowledged
 private cancellation releases an upload without a disposition. Apply ordered
 proxy deliveries before the next service pass and require transport drain
 in addition to the epoch fence.
 
-Linux Machine IPC uses ABI 13 for both modes. A fresh connection binds the
-mapping, session, mode and independently resolved servo period before Running.
-Legacy remains the default. Only the hardware-free test peer accepts explicit
-shared connections. The Linux manager's explicit `SharedMachinePeerForTesting`
-constructor selects that peer independently of Simulation and omits the
-physical backend configuration. Configured shared RT verification uses the
-hardware-free peer directly with a fingerprinted host policy. Keep the
+Linux Machine IPC uses ABI 14. Both the configured Mesa backend and the
+hardware-free peer bind a fresh connection session, configuration fingerprints
+and independently resolved servo period and trajectory limits. Reject
+incompatible peers. The explicit `MachinePeerForTesting` constructor selects
+the test peer and omits physical configuration. Keep the
 test peer's capture delays exclusive to ordinary scheduling. The session
 keeps one stable motion endpoint across power cycles and acquires the
 connection-specific window backend at epoch start.
-The peer's sole NRT publisher services legacy ingress, independent demand and
+The peer's sole NRT publisher services triggered ingress, independent demand and
 window traffic against one hosted core. Keep ordinary and window snapshot
 consumers separate. Count only core events toward delivery dependencies.
 An item overtaken by epoch closure can settle its wire index without earning
@@ -597,11 +599,11 @@ Prepared piece endpoints carry the last fully covered source command.
 Interior splits leave that obligation on the right. The NRT driver settles
 only selected, executed packets. Release protected work only after ordered
 terminal rest or confirmed exhaustion at supply rest, ticket and effect drain,
-and acknowledged return to legacy ownership. An empty open remainder keeps
+and acknowledged return to service ownership. An empty open remainder keeps
 the chain outstanding. Require the matching continuous end before closing an
 exhausted supply boundary without motion.
 
-For opt-in continuous planning, `WindowPlanningCoordinator` borrows the
+For continuous planning, `WindowPlanningCoordinator` borrows the
 epoch planner for one chain. Keep the unsplit moving suffix independent
 of the exact stationary remainder and retain later prepared slices until
 selection. Only activation and the matching moving decision promote a
@@ -622,7 +624,7 @@ matching chain end. Inspect only ordered closure records while held.
 Defer further geometry and commands until Run. Stationary closure grants
 no restart authority.
 
-In shared Simulation, preflight intrinsic packet, marker and traversal
+Before publication, preflight intrinsic packet, marker and traversal
 limits before upload. Retry an oversized rolling result from the same
 prepared entry with bounded earlier legal moving cuts and fresh physical
 IDs. Whole-chain mode never switches to rolling. Recheck resource limits
@@ -630,7 +632,7 @@ at publication and admission. Keep NRT diagnostics separate for attempted
 solves, entered routes and completely executed chunks. Derive selection
 from validated effects and retain no plan solely for diagnostics.
 
-In shared window execution, ordinary planning failure uses a separate
+Ordinary planning failure uses a separate
 bounded transaction. The executor checks the failed entry against the
 selected route at consumption. A moving failure after alternative selection
 is stale. A failure of the selected restart or the epoch stream remains
@@ -644,8 +646,8 @@ ownership handoff before terminal cleanup. Reconcile the interpreter to
 the acknowledged stationary position. Producer cancellation alone must
 never abandon protected motion.
 
-In opt-in shared execution, one executor fence covers the entire Program
-or MDI epoch, including legacy items and every window ownership transition.
+One executor fence covers the entire Program
+or MDI epoch, including probes and every window ownership transition.
 Request final Idle before waiting for normal closure. Acquire the matching
 fence before the final drain of ordered effects and dispositions. Join that
 drain and ownership handoff with the matching terminal acknowledgement in
@@ -662,7 +664,7 @@ NGC must not duplicate PathTempo's differential-station reduction into caller-su
 
 Continuous compilation stages verified NRT polynomials and packetizes them into `PlanChunk` values with at most 256 normal execution spans and 16 stop-tail spans. `AxisPolynomialSpan` is a bounded, trivially copyable degree-aware local-coordinate representation for padded cubics and quintics; the backend evaluates position, velocity, acceleration, and jerk directly from it without allocation. Geometry pieces may cross packet boundaries. Every packet must pass the stop-branch gate: the cubic tail starts from the immutable quintic branch state, is position/velocity/acceleration continuous, respects the numerical velocity tolerance and tolerated dynamic-limit verification, matches its declared terminal state, and ends stationary. Selecting a stop tail while an unpublished moving suffix exists is fatal until a proved resume path exists.
 
-The RT-facing contract contains only bounded, allocation-free execution, control, event, and snapshot data transported by SPSC channels. `ExecutionItem` contains `PlanChunk`, axis-space `TriggeredMove`, or joint-space `TriggeredJointMove`. Do not add G-code entities, prepared curves, UI strings, TOML objects, simulated-input policy, debug geometry, or unbounded ownership to `MotionBackend`. Planning diagnostics are NRT-only and may be exposed through `SimulationSnapshot` or mock-only diagnostic interfaces, never the generic backend.
+The RT-facing contract contains only bounded, allocation-free execution, control, event, and snapshot data transported by SPSC channels. `ExecutionItem` contains `PlanChunk`, axis-space `TriggeredMove`, or joint-space `TriggeredJointMove`. Only the latter two may enter the fixed-size `ServiceMove` queue. Direct `tryPublish` of a `PlanChunk` must fail. Do not add G-code entities, prepared curves, UI strings, TOML objects, simulated-input policy, debug geometry, or unbounded ownership to `MotionBackend`. Planning diagnostics are NRT-only and may be exposed through `SimulationSnapshot` or mock-only diagnostic interfaces, never the generic backend.
 
 ## Triggered motion, homing, and jogging
 
@@ -684,7 +686,7 @@ Mock probing and homing policy stay outside `MotionBackend`. Synthetic mock inpu
 
 Jogging uses the bounded backend control/event channel, never generated G-code or `ExecutionItem`. Continuous jogs require renewal of a stable token before a fixed-tick dead-man lease expires; expiry and UI release request a constrained stop. Axis, coupled-joint-group, and individual-joint targets are mutually exclusive with other motion ownership. `MachineSessionManager` is the sole NRT producer of mock jog controls; the GUI must not write directly to the backend. The backend lease remains authoritative if UI renewal stops.
 
-Program feed hold is backend-owned motion, not a frozen NRT scheduler or servo clock. A hold request begins on-path braking on the next servo tick by retiming the precomputed trajectory, reports `Holding` while moving, and reports `Paused` only after `BackendHeld` establishes zero velocity and acceleration. Resume from a feed hold retains the normal-branch execution cursor and ramps the reference execution rate back to one; it must not reconstruct geometry, reset span progress, or replay events. During an axis-space triggered probe approach, feed hold uses the executor's constrained-stop machinery while retaining the active `TriggeredMove`, target, and input transition; it must not report probe completion or select the probe branch. Continue sampling the probe input while feed-hold braking: a detected transition latches the servo-sampled trigger state, supersedes the feed hold, and completes the probe through its ordinary constrained-stop result. If no transition occurs, Resume regenerates the remaining approach from the held zero-PVA state. Reaching a stop branch while normal-path feed-hold braking or resume retiming remains active is a fatal backend condition, not permission to enter the stop tail or resume from it. Both ordinary-plan retimers constrain acceleration and use the requested tangential braking/acceleration jerk to shape the scalar rate profile. Executed per-axis and aggregate jerk remain diagnostic; feed hold does not establish or enforce a full coupled jerk guarantee.
+Program feed hold is backend-owned motion, not a frozen NRT scheduler or servo clock. A hold request begins on-path braking on the next servo tick by retiming the precomputed trajectory, reports `Holding` while moving, and reports `Paused` only after `BackendHeld` establishes zero velocity and acceleration. Resume from a feed hold retains the normal-branch execution cursor and ramps the reference execution rate back to one; it must not reconstruct geometry, reset span progress, or replay events. During an axis-space triggered probe approach, feed hold uses the executor's constrained-stop machinery while retaining the active `TriggeredMove`, target, and input transition; it must not report probe completion or select the probe branch. Continue sampling the probe input while feed-hold braking: a detected transition latches the servo-sampled trigger state, supersedes the feed hold, and completes the probe through its ordinary constrained-stop result. If no transition occurs, Resume regenerates the remaining approach from the held zero-PVA state. Reaching a stop branch while normal-path feed-hold braking or resume retiming remains active is a fatal backend condition, not permission to enter the stop tail or resume from it. The ordinary-plan retimer constrains acceleration at the advanced reference position and uses the requested tangential braking/acceleration jerk to shape the scalar rate profile. Executed per-axis and aggregate jerk remain diagnostic; feed hold does not establish or enforce a full coupled jerk guarantee.
 
 Session Stop is a controlled, non-resumable operation stop, not an immediate
 Simulation reset. Moving program and triggered motion must brake through the

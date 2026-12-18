@@ -134,7 +134,7 @@ namespace ngc {
         // Isolated window mode. The sole publisher uses the pool writer API
         // instead of tryPublish. Lifecycle events retain their own channel.
         ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration, std::uint64_t windowSession);
-        enum class WindowMode { Isolated, Shared };
+        enum class WindowMode { ResidentTest, Session };
         ProductionExecutorCore(double servoPeriod, ProductionExecutorConfiguration configuration, std::uint64_t windowSession, WindowMode mode);
         PlanningWindowBackend *planningWindows() noexcept override;
         PlanningWindowPool *windowPool() noexcept;
@@ -216,7 +216,7 @@ namespace ngc {
             std::uint64_t requestFailure(WindowFailureTarget target) noexcept override;
             bool pollFailure(WindowFailureReply &reply) noexcept override;
             bool requestWindows(EpochId epoch) noexcept override;
-            bool requestLegacy(EpochId epoch, std::uint64_t completedSupply) noexcept override;
+            bool releaseWindows(EpochId epoch, std::uint64_t completedSupply) noexcept override;
             std::expected<Pool::Handle, Pool::Failure> reserve(std::shared_ptr<const PlannedExecution> plan, Pool::Identity id) override;
             Pool::Status stage(Pool::Handle handle, unsigned index) override { return pool.stage(handle, index); }
             Pool::Status commit(Pool::Handle handle, const TrajectoryPlanner &planner) override {
@@ -245,7 +245,7 @@ namespace ngc {
             std::optional<WindowFailureRequest> failure;
             EpochId failedEpoch = 0;
             Pool pool;
-            std::atomic<WindowOwnership> owner{WindowOwnership::Legacy};
+            std::atomic<WindowOwnership> owner{WindowOwnership::Service};
             EpochId requestedEpoch = 0;
             EpochId ownedEpoch = 0;
             std::uint64_t completedSupply = 0;
@@ -264,12 +264,12 @@ namespace ngc {
         std::unique_ptr<WindowRuntime> m_windowStorage;
         // Servo-owned selection. The publisher observes only the atomic owner.
         WindowRuntime *m_windows = nullptr;
-        bool m_sharedWindows = false;
+        bool m_sessionManaged = false;
 
         bool registeredProgram() const noexcept;
         void rememberPartial() noexcept;
         void sealProgram() noexcept;
-        bool legacyPublicationAllowed() const noexcept;
+        bool servicePublicationAllowed() const noexcept;
         void serviceWindowOwnership() noexcept;
 
         bool hasExecution() const noexcept;
@@ -289,8 +289,7 @@ namespace ngc {
 
         struct PlanSlot {
             std::atomic<bool> occupied{false};
-            ExecutionItem item{};
-            std::uint64_t normalMotionNanoseconds = 0;
+            ServiceMove item{};
         };
 
         enum class IngressKind : std::uint8_t {
@@ -451,7 +450,6 @@ namespace ngc {
         void abandonJog(JogStopReason reason) noexcept;
         void faultJog() noexcept;
         void completeSpan() noexcept;
-        void selectContinuationOrStop() noexcept;
         void applyScheduledEventsForCurrentSpan() noexcept;
         void emitExecutionMarkersThrough(double parameter) noexcept;
         void emit(const ExecutionEvent &event) noexcept;
@@ -461,7 +459,7 @@ namespace ngc {
         void discardExecution() noexcept;
         void discardIngress() noexcept;
         void release(std::uint8_t index) noexcept;
-        void accountForDequeued(std::uint8_t index) noexcept;
+        void accountForDequeued() noexcept;
         void publishSnapshot() noexcept;
         void refreshSnapshot() noexcept;
 
@@ -500,7 +498,6 @@ namespace ngc {
         SpscChannel<ExecutionEvent, EVENT_CAPACITY> m_events;
         // A delayed observer must still see the terminal pose after ticking stops.
         LatestValueMailbox<ExecutionSnapshot> m_snapshots;
-        std::atomic<std::uint64_t> m_queuedNormalMotionNanoseconds{0};
         std::atomic<std::uint32_t> m_queuedExecutionItems{0};
         std::atomic<std::uint32_t> m_controlTickets{0};
         std::atomic<DemandGeneration> m_lastPublishedDemandGeneration{0};

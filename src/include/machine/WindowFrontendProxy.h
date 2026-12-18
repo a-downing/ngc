@@ -4,7 +4,7 @@
 
 namespace ngc::window_transport {
     // Sole NRT publisher for one mapping. Posting Ok means queued only.
-    // Apply each delivery before servicing again, including legacy events
+    // Apply each delivery before servicing again, including service events
     // supplied by the host. Demand and emergency stop bypass this endpoint.
     class FrontendProxy {
     public:
@@ -22,7 +22,7 @@ namespace ngc::window_transport {
 
         // Absolute connection counts. Include ingress still pending at the peer.
         struct Ingress {
-            Sequence legacyItems;
+            Sequence serviceItems;
             Sequence controls;
         };
         Status registerEpoch(EpochId epoch, DemandGeneration previous, Ingress ingress);
@@ -36,7 +36,7 @@ namespace ngc::window_transport {
 
         // One lookahead per channel, both returns, at most one delivery.
         // An error invalidates the connection. Empty delivery means retry.
-        std::optional<Delivery> service(Sequence legacyDelivered);
+        std::optional<Delivery> service(Sequence serviceDelivered);
         bool snapshot(WindowSnapshot &value);
         bool returned(Pool::Handle handle) const;
         bool drained() const;
@@ -59,7 +59,7 @@ namespace ngc::window_transport {
         EpochId m_epoch = 0;
         EpochId m_lastEpoch = 0;
         Sequence m_lastWindow = 0;
-        WindowOwnership m_owner = WindowOwnership::Legacy;
+        WindowOwnership m_owner = WindowOwnership::Service;
         Ingress m_ingress{};
         Progress m_delivered{};
         Sequence m_requests = 0;

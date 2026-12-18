@@ -32,6 +32,7 @@ namespace ngc {
         WindowWorkerOptions m_worker;
         std::unique_ptr<WindowExecution> m_chain;
         bool m_entering = false;
+        std::optional<ContinuousChainId> m_exactChain;
         DemandGeneration m_precedingDemand = 0;
         bool m_registering = false;
         bool m_unregistered = false;
@@ -41,11 +42,11 @@ namespace ngc {
         std::uint64_t m_session = 0;
         std::uint64_t m_failedRequest = 0;
         std::optional<ExecutionEpochFence> m_fence;
+        PlanningWindowPool::Cursor m_retired{};
         bool m_drained = false;
         bool m_abandoning = false;
-        std::deque<std::pair<ChunkId, PreparedCommandId>> m_legacyCommands;
-        std::unique_ptr<PlannedExecution> m_pending;
-        std::size_t m_pendingItem = 0;
+        std::optional<std::pair<ChunkId, PreparedCommandId>> m_probe;
+        std::unique_ptr<PlannedExecution> m_pendingProbe;
         std::optional<PreparedStreamMessage> m_deferredMessage;
         std::optional<TrajectoryCommandPresentation> m_presentationUpdate;
         std::optional<std::string> m_error;
@@ -54,7 +55,6 @@ namespace ngc {
         std::optional<std::uint64_t> m_probeFence;
         std::optional<ProgramPauseId> m_programPause;
         std::optional<SynchronizationFenceId> m_synchronizationFence;
-        bool m_waitingForHeld = false;
         GeometryEpoch m_epoch = 0;
         GeometrySequence m_nextSequence = 1;
         bool m_backendReady = false;
@@ -135,40 +135,6 @@ namespace ngc {
             return true;
         }
 
-        bool publishPlanned(std::unique_ptr<PlannedExecution> planned) {
-            if(!planned || planned->items.empty()) {
-                fail("prepared trajectory planner produced an empty execution packet batch");
-                return false;
-            }
-            if (!planned->hasItemCoverage()) {
-                fail("execution packet count does not match command coverage");
-                return false;
-            }
-            m_pending = std::move(planned);
-            m_pendingItem = 0;
-            return true;
-        }
-
-        bool planWindow(const bool allowTerminalStop = true) {
-            auto planned = m_planner.planWindow(allowTerminalStop);
-            if(!planned) {
-                fail(planned.error());
-                return false;
-            }
-            if(*planned) return publishPlanned(std::move(*planned));
-            return true;
-        }
-
-        bool appendSlice(const PreparedGeometrySlice &slice) {
-            if(!m_planner.enqueuePrepared(slice)) {
-                fail("prepared trajectory planner rejected a geometry slice: "
-                    +m_planner.lastPreparedEnqueueError());
-                return false;
-            }
-            if(m_planner.shouldPlanRollingPrefix()) return planWindow(false);
-            return true;
-        }
-
         bool processMessage(PreparedStreamMessage message,
                             auto &&observeLifecycle, auto &&observeStatus,
                             const bool sequenceAlreadyValidated = false) {
@@ -184,17 +150,7 @@ namespace ngc {
             return std::visit([&](auto &&value) -> bool {
                 using T = std::decay_t<decltype(value)>;
                 if constexpr(std::same_as<T, PreparedGeometrySlice>) {
-                    if (m_windows && !value.commands.empty() && value.commands.front().metadata.pathMode == ExecutablePathMode::Continuous) {
-                        if (!m_chain) {
-                            m_deferredMessage = std::move(message);
-                            if (m_planner.windowSize()) {
-                                return planWindow();
-                            }
-                            if (m_legacyCommands.empty() && !m_probePending && m_demand.mode() == ExecutorDemandMode::Run) {
-                                m_entering = m_windows->requestWindows(m_epoch);
-                            }
-                            return false;
-                        }
+                    if (m_chain) {
                         const auto accepted = m_chain->append(std::move(value));
                         if (!accepted) {
                             streamFailure(accepted.error());
@@ -203,45 +159,53 @@ namespace ngc {
                         if (!*accepted) {
                             m_deferredMessage = std::move(message);
                         }
+
                         return *accepted;
                     }
-                    if (m_chain) {
-                        streamFailure("non-continuous slice in active planning window");
+                    if (!value.commands.empty() && value.commands.front().metadata.pathMode == ExecutablePathMode::Continuous) {
+                        m_deferredMessage = std::move(message);
+                        m_entering = m_windows->requestWindows(m_epoch);
+
                         return false;
                     }
-                    if(m_planner.windowSize()!=0&&m_planner.preparedChainEnded()) {
-                        m_deferredMessage=std::move(message);
-                        return planWindow();
+                    m_exactChain = value.chain;
+                    if (!m_planner.enqueuePrepared(value)) {
+                        fail("invalid exact-stop slice: " + m_planner.lastPreparedEnqueueError());
+                        return false;
                     }
-                    if(!appendSlice(value)) {
-                        m_deferredMessage = std::move(message);
-                        return planWindow();
-                    }
+
                     return true;
-                } else if constexpr(std::same_as<T, PreparedStandaloneCommand>) {
-                    if(m_planner.windowSize() != 0) {
-                        m_deferredMessage = std::move(message);
-                        return planWindow();
-                    }
-                    auto input = inputFrom(value.command);
-                    if(!m_planner.enqueue(std::move(input))) {
+                } else if constexpr (std::same_as<T, PreparedStandaloneCommand>) {
+                    if (!m_planner.enqueue(inputFrom(value.command))) {
                         fail("bounded prepared lookahead rejected a standalone command");
                         return false;
                     }
-                    return planWindow();
-                } else if constexpr(std::same_as<T, PreparedContinuousEnd>) {
-                    if (m_chain) {
-                        if (auto result = m_chain->end(value); !result) {
-                            streamFailure(result.error());
+                    if (std::holds_alternative<ProbeMove>(value.command.command)) {
+                        auto probe = m_planner.planOne();
+                        if (!probe || !*probe || !(*probe)->hasItemCoverage() || (*probe)->items.size() != 1
+                                || !std::holds_alternative<TriggeredMove>((*probe)->items.front())) {
+                            fail(probe ? "invalid probe plan" : probe.error());
                             return false;
                         }
-                        return true;
+                        m_pendingProbe = std::move(*probe);
                     }
-                    if(!m_planner.endPreparedChain(value.chain)) {
-                        fail("prepared trajectory planner received an end for the wrong geometry chain");
+
+                    return true;
+                } else if constexpr (std::same_as<T, PreparedContinuousEnd>) {
+                    if (!m_chain) {
+                        if (m_exactChain == value.chain) {
+                            m_exactChain.reset();
+                            return true;
+                        }
+                        fail("unexpected continuous chain end");
                         return false;
                     }
-                    return planWindow();
+                    if (auto result = m_chain->end(value); !result) {
+                        streamFailure(result.error());
+                        return false;
+                    }
+
+                    return true;
                 } else if constexpr(std::same_as<T, PreparedBlockLifecycleMessage>) {
                     if constexpr (std::invocable<decltype(observeLifecycle), const InterpreterBlockLifecycle &, PreparedCommandId>) {
                         observeLifecycle(value.lifecycle, value.throughCommand);
@@ -250,16 +214,12 @@ namespace ngc {
                     }
                     return true;
                 } else if constexpr(std::same_as<T, PreparedSynchronizationFence>) {
-                    if(m_planner.windowSize() != 0 && !planWindow()) return false;
                     m_synchronizationFence = value.fence;
                     return releaseSynchronizationIfHeld();
                 } else if constexpr(std::same_as<T, PreparedProbeFence>) {
                     m_probeFence = value.commandId;
                     return true;
                 } else if constexpr (std::same_as<T, PreparedProgramPause>) {
-                    if (m_planner.windowSize() != 0 && !planWindow()) {
-                        return false;
-                    }
                     m_programPause = value.pause;
                     return true;
                 } else if constexpr(std::same_as<T, PreparedStatusMessage>) {
@@ -268,7 +228,7 @@ namespace ngc {
                         observeStatus(value.status);
                     return true;
                 } else if constexpr (std::same_as<T, PreparedPresentationUpdate>) {
-                    if (m_pending || m_planner.windowSize() != 0
+                    if (m_pendingProbe || m_planner.windowSize() != 0
                         || m_synchronizationFence || m_probePending) {
                         fail("tool-change modal presentation was restored before its ordered boundary");
                         return false;
@@ -280,7 +240,6 @@ namespace ngc {
                     m_presentationUpdate = std::move(value.presentation);
                     return true;
                 } else if constexpr(std::same_as<T, PreparedProgramEnd>) {
-                    if(m_planner.windowSize() != 0 && !planWindow()) return false;
                     m_forwardComplete = true;
                     return true;
                 } else if constexpr(std::same_as<T, PreparedFailure>) {
@@ -291,10 +250,10 @@ namespace ngc {
         }
 
         bool releaseSynchronizationIfHeld() {
-            if (m_windows && (m_abandoning || m_fence || m_error)) {
+            if (m_abandoning || m_fence || m_error) {
                 return true;
             }
-            if (!m_synchronizationFence || windowOutstanding() || m_pending || !m_legacyCommands.empty() || m_planner.windowSize() != 0) {
+            if (!m_synchronizationFence || windowOutstanding() || m_pendingProbe || m_probe || m_planner.windowSize() != 0) {
                 return true;
             }
             if(!m_feedback.tryPush(std::make_unique<const GeometryFeedback>(
@@ -319,30 +278,29 @@ namespace ngc {
         bool begin(const GeometryEpoch epoch = 1, const position_t &position = {}) {
             // External window endpoints live for one powered connection.
             m_windows = m_backend.planningWindows();
-            if (windowOutstanding() || (m_windows && m_windows->ownership() != WindowOwnership::Legacy)) {
+            if (!m_windows || windowOutstanding() || m_windows->ownership() != WindowOwnership::Service) {
                 return false;
             }
-            if (m_windows) {
-                if (m_session && !m_drained) {
-                    return false;
-                }
-                m_precedingDemand = m_demand.lastGeneration();
-                m_session = m_windows->registerEpoch(epoch, m_precedingDemand);
-                if (!m_session) {
-                    return false;
-                }
-                m_registering = m_windows->registrationStatus() == PlanningWindowPool::Status::Pending;
-                m_unregistered = false;
-                m_startHeld = false;
-                m_fence.reset();
-                m_failedRequest = 0;
-                m_drained = false;
-                m_abandoning = false;
+            if (m_session && !m_drained) {
+                return false;
             }
-            m_legacyCommands.clear();
+            m_precedingDemand = m_demand.lastGeneration();
+            m_session = m_windows->registerEpoch(epoch, m_precedingDemand);
+            if (!m_session) {
+                return false;
+            }
+            m_registering = m_windows->registrationStatus() == PlanningWindowPool::Status::Pending;
+            m_unregistered = false;
+            m_startHeld = false;
+            m_fence.reset();
+            m_failedRequest = 0;
+            m_retired = {};
+            m_drained = false;
+            m_abandoning = false;
+            m_probe.reset();
+            m_exactChain.reset();
             m_backend.discardPendingOutput();
-            m_pending.reset();
-            m_pendingItem = 0;
+            m_pendingProbe.reset();
             m_deferredMessage.reset();
             m_presentationUpdate.reset();
             m_error.reset();
@@ -356,14 +314,11 @@ namespace ngc {
             m_probeFence.reset();
             m_programPause.reset();
             m_synchronizationFence.reset();
-            m_waitingForHeld = false;
             m_backendReady = false;
             m_epoch = epoch;
             m_nextSequence = 1;
             m_planner.clearDiagnostics();
-            if (m_windows) {
-                m_planner.m_diagnostics.windows.epoch = epoch;
-            }
+            m_planner.m_diagnostics.windows.epoch = epoch;
             m_planner.reset(epoch, position);
             if (m_registering) {
                 return true;
@@ -371,7 +326,7 @@ namespace ngc {
             m_backendReady = m_demand.request(
                 epoch, ExecutorDemandMode::Run);
 
-            if (!m_backendReady && m_windows) {
+            if (!m_backendReady) {
                 m_windows->cancelRegistration(epoch);
                 m_session = 0;
             }
@@ -398,7 +353,7 @@ namespace ngc {
         }
 
         std::optional<TrajectoryCommandPresentation> takePresentationUpdate() {
-            if (m_abandoning || windowOutstanding() || !m_legacyCommands.empty() || m_pending
+            if (m_abandoning || windowOutstanding() || m_probe || m_pendingProbe
                 || m_planner.windowSize() != 0 || m_synchronizationFence
                 || m_probePending) {
                 return std::nullopt;
@@ -407,7 +362,7 @@ namespace ngc {
         }
 
         bool canInspectHeldEnd() const {
-            return m_windows && m_demand.mode() == ExecutorDemandMode::FeedHold && !m_programPause && !m_forwardComplete
+            return m_demand.mode() == ExecutorDemandMode::FeedHold && !m_programPause && !m_forwardComplete
                 && !m_deferredMessage && (m_chain ? m_chain->canInspectHeldEnd() : m_stationaryClosure);
         }
 
@@ -428,12 +383,12 @@ namespace ngc {
                  typename ObserveStatus = std::nullptr_t>
         bool pumpOne(Observe &&observe, ObserveLifecycle &&observeLifecycle = nullptr,
                      ObserveStatus &&observeStatus = nullptr) {
-            if (m_abandoning || publicationClosed() || m_error || !m_backendReady || m_waitingForHeld
+            if (m_abandoning || publicationClosed() || m_error || !m_backendReady
                 || m_presentationUpdate) {
                 return false;
             }
-            if (m_entering || (m_windows && (m_cancelled.load(std::memory_order_acquire)
-                    || (m_demand.mode() != ExecutorDemandMode::Run && !canInspectHeldEnd())))) {
+            if (m_entering || m_cancelled.load(std::memory_order_acquire)
+                    || (m_demand.mode() != ExecutorDemandMode::Run && !canInspectHeldEnd())) {
                 return false;
             }
             if (canInspectHeldEnd()) {
@@ -472,51 +427,37 @@ namespace ngc {
                     return *progress;
                 }
             }
-            if(m_pending) {
-                if(m_pendingItem >= m_pending->items.size()) {
-                    fail("prepared trajectory driver retained an invalid packet index");
+            if (m_pendingProbe) {
+                const auto &item = m_pendingProbe->items.front();
+                const auto publication = m_backend.tryPublish(item);
+                if (publication == PublishResult::Full) {
                     return false;
                 }
-                const auto publication = m_backend.tryPublish(m_pending->items[m_pendingItem]);
-                if(publication == PublishResult::Full) return false;
-                if(publication != PublishResult::Published) {
-                    fail("motion backend rejected a prepared planner-produced item");
+                if (publication != PublishResult::Published) {
+                    fail("motion backend rejected the triggered move");
                     return false;
                 }
-                observePlanned(*m_pending, m_pendingItem, std::forward<Observe>(observe));
-                auto activation=std::ranges::lower_bound(
-                    m_pending->activations,m_pendingItem,{},&TimedCommandActivation::chunk);
-                for(;activation!=m_pending->activations.end()
-                        &&activation->chunk==m_pendingItem;++activation)
-                    if(std::holds_alternative<ProbeMove>(
-                            m_pending->inputs[activation->input].command))
-                        m_probePending = true;
-                // Legacy continuous motion can finish a command several packets
-                // after its activation. Only the selected normal route is published.
-                const auto id = std::visit([](const auto &item) { return item.id; }, m_pending->items[m_pendingItem]);
-                m_legacyCommands.emplace_back(id, m_pending->completesThrough[m_pendingItem]);
-                ++m_pendingItem;
-                if(m_pendingItem == m_pending->items.size()) {
-                    m_pending.reset();
-                    m_pendingItem = 0;
-                    (void)releaseSynchronizationIfHeld();
-                }
+                observePlanned(*m_pendingProbe, 0, std::forward<Observe>(observe));
+                m_probePending = true;
+                m_probe.emplace(std::get<TriggeredMove>(item).id, m_pendingProbe->completesThrough.front());
+                m_pendingProbe.reset();
+
                 return true;
+            }
+            if (!m_chain && m_planner.windowSize()) {
+                m_entering = m_windows->requestWindows(m_epoch);
+
+                return false;
             }
 
             if(m_deferredMessage) {
                 auto deferred = std::move(*m_deferredMessage);
                 m_deferredMessage.reset();
-                if(m_planner.windowSize() != 0) {
-                    m_deferredMessage = std::move(deferred);
-                    return planWindow();
-                }
                 if(!processMessage(std::move(deferred), std::forward<ObserveLifecycle>(observeLifecycle),
                                     std::forward<ObserveStatus>(observeStatus), true)) return false;
                 return true;
             }
 
-            if(m_planner.shouldPlanImmediately()) return planWindow();
 
             PreparedForwardMessage message;
             if(!m_forward.tryPop(message)) return false;
@@ -535,31 +476,29 @@ namespace ngc {
         void serviceBackend(Observe &&observe, const WindowExecutionAccounting::Observer &selected = {}, bool abandon = false) {
             // Acquire before draining. Earlier empty polls cannot prove that
             // all effects preceding this fence have reached their consumers.
-            if (m_windows) {
-                if (m_disconnected) {
-                    return;
-                }
-                if (!m_windows->serviceFrontend()) {
-                    m_disconnected = true;
-                    m_entering = false;
-                    m_registering = false;
-                    m_chain.reset();
-                    fail("planning window connection lost");
-                    observe(ExecutionEvent{BackendUnavailable{BackendUnavailableReason::PeerLost}});
-                    return;
-                }
-                ExecutionEpochFence fence;
-                if (!m_fence && m_windows->pollFence(fence)) {
-                    if (fence.session != m_session || fence.epoch != m_epoch) {
-                        fail("unexpected execution epoch fence");
-                        return;
-                    }
-                    m_fence = fence;
-                }
-                const bool protective = m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled;
-                m_abandoning |= abandon || (protective && m_demand.lastGeneration() > m_precedingDemand)
-                    || (m_fence && m_fence->result != EpochResult::Completed && m_fence->result != EpochResult::PlanningFailed);
+            if (m_disconnected) {
+                return;
             }
+            if (!m_windows->serviceFrontend()) {
+                m_disconnected = true;
+                m_entering = false;
+                m_registering = false;
+                m_chain.reset();
+                fail("planning window connection lost");
+                observe(ExecutionEvent{BackendUnavailable{BackendUnavailableReason::PeerLost}});
+                return;
+            }
+            ExecutionEpochFence fence;
+            if (!m_fence && m_windows->pollFence(fence)) {
+                if (fence.session != m_session || fence.epoch != m_epoch) {
+                    fail("unexpected execution epoch fence");
+                    return;
+                }
+                m_fence = fence;
+            }
+            const bool protective = m_demand.mode() == ExecutorDemandMode::Stop || m_demand.mode() == ExecutorDemandMode::Disabled;
+            m_abandoning |= abandon || (protective && m_demand.lastGeneration() > m_precedingDemand)
+                || (m_fence && m_fence->result != EpochResult::Completed && m_fence->result != EpochResult::PlanningFailed);
             ExecutionEvent event;
             while(m_backend.tryTakeEvent(event)) {
                 observe(event);
@@ -586,13 +525,12 @@ namespace ngc {
                         m_probePending = false;
                     }
                 } else if(const auto *retired = std::get_if<ChunkRetired>(&event)) {
-                    if (retired->epoch == m_epoch && !m_legacyCommands.empty()) {
-                        const auto [chunk, command] = m_legacyCommands.front();
-                        m_legacyCommands.pop_front();
+                    if (retired->epoch == m_epoch && m_probe) {
+                        const auto [chunk, command] = *m_probe;
+                        m_probe.reset();
                         if (chunk != retired->chunk) {
-                            fail("unexpected legacy command retirement");
-                        } else if (selected && command && (m_windows || !abandon)) {
-                            // Legacy Stop also retires discarded items without executing them.
+                            fail("unexpected triggered move retirement");
+                        } else if (selected && command && !m_abandoning && !m_probePending) {
                             selected({.completed = command});
                         }
                     }
@@ -601,31 +539,14 @@ namespace ngc {
                     fail("motion backend fault " + std::to_string(fault->code));
                 } else if (std::holds_alternative<BackendUnavailable>(event)) {
                     fail("motion backend became unavailable");
-                    if (m_windows) {
-                        m_disconnected = true;
-                        m_entering = false;
-                        m_registering = false;
-                        m_chain.reset();
-                        return;
-                    }
+                    m_disconnected = true;
+                    m_entering = false;
+                    m_registering = false;
+                    m_chain.reset();
+                    return;
                 } else if(const auto *rejected = std::get_if<ChunkRejected>(&event)) {
                     if(rejected->epoch == m_epoch)
                         fail("motion backend rejected chunk " + std::to_string(rejected->chunk));
-                } else if(const auto *branch = std::get_if<BranchSelected>(&event)) {
-                    if(branch->epoch == m_epoch && branch->choice == BranchChoice::Stop)
-                        m_waitingForHeld = true;
-                } else if(const auto *held = std::get_if<BackendHeld>(&event)) {
-                    if(held->epoch == m_epoch) {
-                        m_waitingForHeld = false;
-                        if(held->reason == BackendHoldReason::FeedHold
-                           || held->reason == BackendHoldReason::ControlledStop) {
-                            continue;
-                        }
-                        (void)releaseSynchronizationIfHeld();
-                        if(m_planner.hasRollingContinuation()) {
-                            fail("motion stopped on a rolling-horizon packet branch with retained prepared geometry");
-                        }
-                    }
                 }
             }
             if (m_registering) {
@@ -655,7 +576,7 @@ namespace ngc {
                     }
                 }
             }
-            if (m_windows && !m_abandoning && !m_fence && !m_error && !m_observedCancellation
+            if (!m_abandoning && !m_fence && !m_error && !m_observedCancellation
                     && m_cancelled.load(std::memory_order_acquire)) {
                 // Preparation failure publishes its cause before signalling
                 // cancellation. Never resume publication to reach that record.
@@ -681,7 +602,7 @@ namespace ngc {
                 if (owner == WindowOwnership::Windows) {
                     m_chain = std::make_unique<WindowExecution>(*m_windows, m_planner, m_epoch, m_demand, m_worker);
                     m_entering = false;
-                } else if (owner == WindowOwnership::Legacy) {
+                } else if (owner == WindowOwnership::Service) {
                     m_entering = false;
                 }
             }
@@ -700,6 +621,7 @@ namespace ngc {
                     fail(*m_chain->error());
                 }
                 if (m_chain->finished()) {
+                    m_retired = m_chain->retiredCursor();
                     m_failedRequest = m_chain->failedRequest();
                     m_failedPosition = m_chain->failedPosition();
                     if (m_failedPosition && !m_error) {
@@ -709,17 +631,19 @@ namespace ngc {
                     m_chain.reset();
                 }
             }
-            if (m_fence && !m_drained && m_windows->deliveryDrained() && !windowOutstanding() && m_windows->ownership() == WindowOwnership::Legacy) {
+            if (m_fence && !m_drained && m_windows->deliveryDrained() && !windowOutstanding() && m_windows->ownership() == WindowOwnership::Service) {
                 if (m_fence->result == EpochResult::Completed) {
-                    if (state() != PreparedDriverState::Completed || !m_legacyCommands.empty()) {
+                    if (state() != PreparedDriverState::Completed || m_probe) {
                         fail("execution completed with unresolved prepared work");
                     }
                 } else {
-                    if (m_fence->partial.chunk && (m_legacyCommands.empty() || m_legacyCommands.front().first != m_fence->partial.chunk)) {
+                    const auto partial = m_fence->partial;
+                    if (partial.chunk && (m_probe ? m_probe->first != partial.chunk
+                            : partial.chunk != m_retired.chunk || partial.polynomial != m_retired.polynomial || partial.parameter != m_retired.parameter)) {
                         fail("unmatched abandoned execution cursor");
                     }
-                    m_legacyCommands.clear();
-                    m_pending.reset();
+                    m_probe.reset();
+                    m_pendingProbe.reset();
                     m_deferredMessage.reset();
                     m_presentationUpdate.reset();
                     m_probePending = false;
@@ -735,7 +659,6 @@ namespace ngc {
         const auto &epochFence() const { return m_fence; }
         bool epochDrained() const { return m_drained; }
         std::uint64_t failedRequest() const { return m_failedRequest; }
-        bool windowEnabled() const { return m_windows != nullptr; }
         bool publicationClosed() const { return m_fence || (m_windows && m_windows->sealed()); }
         bool registering() const { return m_registering; }
         void holdAtStart() { m_startHeld = true; }
@@ -750,7 +673,7 @@ namespace ngc {
             if (m_error) {
                 return PreparedDriverState::Error;
             }
-            if (windowOutstanding() || m_pending || m_deferredMessage || m_planner.windowSize() != 0 || !m_legacyCommands.empty()
+            if (windowOutstanding() || m_pendingProbe || m_deferredMessage || m_planner.windowSize() != 0 || m_probe
                 || m_probePending || m_synchronizationFence || m_presentationUpdate) {
                 return PreparedDriverState::Running;
             }
@@ -771,11 +694,7 @@ namespace ngc {
         const std::string &lastContinuousCorrectionHistory() const {
             return m_planner.lastContinuousCorrectionHistory();
         }
-        bool hasPendingPublication() const { return m_pending != nullptr || (m_chain && m_chain->uploading()); }
-        bool hasUnpublishedRollingContinuation() const {
-            // Window progress can depend on an executor tick at every handoff.
-            return !m_windows && m_planner.hasRollingContinuation();
-        }
+        bool hasPendingPublication() const { return m_pendingProbe != nullptr || (m_chain && m_chain->uploading()); }
         std::string activity() const {
             if(m_error) return "error: "+*m_error;
             if (m_registering) {
@@ -791,35 +710,12 @@ namespace ngc {
             if (state() == PreparedDriverState::ProgramPaused) {
                 return "waiting for operator Resume after M0";
             }
-            if(m_waitingForHeld) return std::format(
-                "waiting for backend held event: outstanding={} retained_commands={} "
-                "retained_pieces={} retained_nominal={:.3f}s rolling_continuation={}",
-                m_legacyCommands.size(),m_planner.windowSize(),m_planner.preparedPieceCount(),
-                m_planner.preparedNominalDuration(),m_planner.hasRollingContinuation());
-            if(m_pending) return std::format(
-                "publishing planned packet batch: packet={}/{} outstanding={} forward_queue={}",
-                m_pendingItem+1,m_pending->items.size(),m_legacyCommands.size(),m_forward.size());
-            if(m_planner.windowSize()!=0) return std::format(
-                "retaining prepared work: commands={} pieces={} nominal={:.3f}s "
-                "chain_ended={} rolling_ready={} rolling_continuation={} "
-                "rolling_candidates={} suffix_failures={} prefix_failures={} "
-                "outstanding={} forward_queue={} last_rolling_failure='{}'",
-                m_planner.windowSize(),m_planner.preparedPieceCount(),
-                m_planner.preparedNominalDuration(),m_planner.preparedChainEnded(),
-                m_planner.shouldPlanRollingPrefix(),m_planner.hasRollingContinuation(),
-                m_planner.diagnostics().rollingBoundaryCandidates,
-                m_planner.diagnostics().rollingSuffixProbeFailures,
-                m_planner.diagnostics().rollingPrefixProbeFailures,
-                m_legacyCommands.size(),m_forward.size(),
-                m_planner.lastRollingFailure());
-            if(m_forwardComplete) return std::format(
-                "forward stream complete; outstanding={} probe_pending={} synchronization={}",
-                m_legacyCommands.size(),m_probePending,m_synchronizationFence.has_value());
-            return std::format(
-                "waiting for prepared stream: forward_queue={} outstanding={} deferred={} "
-                "probe_pending={} synchronization={}",
-                m_forward.size(),m_legacyCommands.size(),m_deferredMessage.has_value(),
-                m_probePending,m_synchronizationFence.has_value());
+            if (m_pendingProbe || m_probe) {
+                return "servicing triggered move";
+            }
+
+            return std::format("prepared stream: queued={} retained={} deferred={} synchronization={}",
+                m_forward.size(), m_planner.windowSize(), m_deferredMessage.has_value(), m_synchronizationFence.has_value());
         }
     };
 }

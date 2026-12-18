@@ -315,6 +315,7 @@ namespace ngc {
                 && position <= envelope.maximum[joint] + tolerance);
     }
 
+    using ServiceMove = std::variant<TriggeredMove, TriggeredJointMove>;
     using ExecutionItem = std::variant<PlanChunk, TriggeredMove, TriggeredJointMove>;
     static_assert(std::is_trivially_copyable_v<ExecutionItem>);
 

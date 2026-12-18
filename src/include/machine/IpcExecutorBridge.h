@@ -28,9 +28,9 @@ namespace ngc {
             IpcSharedRegion &region,
             BackendRuntime &runtime,
             MotionBackend &backend,
-            IpcExecutorPolicy *policy = nullptr, window_transport::PeerBridge *windows = nullptr) noexcept;
+            window_transport::PeerBridge &windows, IpcExecutorPolicy *policy = nullptr) noexcept;
 
-        // One NRT bridge thread must own service(true), which serializes plan
+        // One NRT bridge thread must own service(true), which serializes service move
         // publication and ordinary controls into the executor's shared ingress.
         bool service(bool consume);
         [[nodiscard]] BackendStopResult shutdown();
@@ -48,7 +48,7 @@ namespace ngc {
         SharedLatestValueConsumer<ExecutorDemand> m_demandConsumer;
         SharedLatestValueProducer<ExecutionSnapshot> m_snapshotProducer;
         IpcExecutorPolicy *m_policy = nullptr;
-        window_transport::PeerBridge *m_windows;
+        window_transport::PeerBridge &m_windows;
         ExecutionSnapshot m_latestSnapshot;
         std::optional<ExecutorDemand> m_pendingDemand;
         std::optional<ExecutionItem> m_pendingItem;

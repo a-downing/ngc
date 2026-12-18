@@ -6,12 +6,13 @@ namespace ngc::window_transport {
     PublishResult FrontendBackend::tryPublish(const ExecutionItem &item) noexcept {
         const auto epoch = std::visit([](const auto &value) { return value.epoch; }, item);
         const bool live = m_registration == Status::Ok && !deliveryDrained();
-        if (m_lost || m_owner != WindowOwnership::Legacy || m_registration == Status::Pending
+        if (std::holds_alternative<PlanChunk>(item) || (live && !std::holds_alternative<TriggeredMove>(item))
+                || m_lost || m_owner != WindowOwnership::Service || m_registration == Status::Pending
                 || (live ? epoch != m_epoch || sealed() : epoch <= m_epoch)) {
             return PublishResult::Invalid;
         }
-        const auto result = m_legacy.tryPublish(item);
-        if (result == PublishResult::Published && !advance(m_ingress.legacyItems)) {
+        const auto result = m_service.tryPublish(item);
+        if (result == PublishResult::Published && !advance(m_ingress.serviceItems)) {
             m_lost = true;
         }
 
@@ -21,11 +22,11 @@ namespace ngc::window_transport {
     SubmitResult FrontendBackend::trySubmit(const ControlRequest &request) noexcept {
         // A control refused by the registered core would otherwise pin
         // the peer's pending control and every subsequent entry request.
-        if (m_lost || m_owner != WindowOwnership::Legacy || m_registration == Status::Pending
+        if (m_lost || m_owner != WindowOwnership::Service || m_registration == Status::Pending
                 || (m_registration == Status::Ok && !deliveryDrained() && !std::holds_alternative<FaultResetRequest>(request))) {
             return SubmitResult::Full;
         }
-        const auto result = m_legacy.trySubmit(request);
+        const auto result = m_service.trySubmit(request);
         if (result == SubmitResult::Submitted && !advance(m_ingress.controls)) {
             m_lost = true;
         }
@@ -34,7 +35,7 @@ namespace ngc::window_transport {
     }
 
     bool FrontendBackend::tryTakeEvent(ExecutionEvent &event) noexcept {
-        if (m_lost || !m_legacy.tryTakeEvent(event)) {
+        if (m_lost || !m_service.tryTakeEvent(event)) {
             return false;
         }
         if (std::holds_alternative<BackendUnavailable>(event) || !advance(m_events)) {
@@ -74,7 +75,7 @@ namespace ngc::window_transport {
         return true;
     }
 
-    bool FrontendBackend::requestLegacy(EpochId epoch, Sequence completedSupply) noexcept {
+    bool FrontendBackend::releaseWindows(EpochId epoch, Sequence completedSupply) noexcept {
         if (epoch != m_epoch || m_proxy.leave(completedSupply) != Status::Ok) {
             return false;
         }

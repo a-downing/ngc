@@ -5,15 +5,15 @@
  #include "machine/InProcessSimulationRuntime.h"
  
  #include <algorithm>
-@@ -1042,6 +1043,7 @@
+@@ -1034,6 +1035,7 @@
                      static_cast<std::uint64_t>(m_servoTicksPerSchedulerPeriod) * multiplier;
  
                  if (multiplier > 1) {
 +                    const auto waiting = benchmark::Clock::now();
                      for (;;) {
-                         while ((m_nrtRefillActive.load(std::memory_order_acquire)
-                                 || m_rollingSupplyActive.load(std::memory_order_acquire))
-@@ -1062,6 +1064,7 @@
+                         while (m_nrtRefillActive.load(std::memory_order_acquire)
+                                && m_timedExecutionActive.load(std::memory_order_relaxed)) {
+@@ -1052,6 +1054,7 @@
                          m_executorBatchActive.store(false, std::memory_order_release);
                          continue;
                      }
@@ -21,15 +21,15 @@
                  } else {
                      m_executorBatchActive.store(true, std::memory_order_release);
                  }
-@@ -1081,6 +1084,7 @@
+@@ -1071,6 +1074,7 @@
                      updateMaximum(m_maximumTickExecution, duration);
                      m_servoTicks.fetch_add(1, std::memory_order_relaxed);
                      if (crossedChunk && tick + 1 < ticksThisPeriod) {
 +                        const auto waiting = benchmark::Clock::now();
                          m_executorRefillRequested.store(true, std::memory_order_release);
                          m_executorBatchActive.store(false, std::memory_order_release);
-                         // One accelerated batch may consume several short rolling
-@@ -1094,6 +1098,7 @@
+                         while (m_executorRefillRequested.load(std::memory_order_acquire)
+@@ -1081,6 +1085,7 @@
                              break;
                          }
                          m_executorBatchActive.store(true, std::memory_order_release);
@@ -44,7 +44,7 @@
  #include "machine/ProductionExecutorCore.h"
  
  #include <algorithm>
-@@ -509,6 +510,7 @@
+@@ -520,6 +521,7 @@
              }
          }
  
@@ -52,7 +52,7 @@
          m_tickObservation.crossedChunk = startingChunk != 0
              && startingChunk != m_snapshot.activeChunk;
  
-@@ -1527,6 +1529,7 @@
+@@ -1529,6 +1531,7 @@
          const auto duration = stop.trajectory.get_duration();
          const auto consumed =
              std::min(seconds, std::max(duration - stop.elapsed, 0.0));
@@ -60,7 +60,7 @@
          stop.elapsed += consumed;
  
          std::array<double, 6> position{};
-@@ -1642,6 +1645,14 @@
+@@ -1636,6 +1639,14 @@
                  if (!applyAxisMotionState(reference.state)) {
                      return;
                  }
@@ -75,7 +75,7 @@
              }
              const auto observedProgramSeconds = retiming
                  ? m_tickObservation.plannedMotion
-@@ -1842,6 +1853,7 @@
+@@ -1836,6 +1847,7 @@
          }
          const auto consumed =
              std::min(seconds, std::max(duration - m_triggered.elapsed, 0.0));
@@ -83,7 +83,7 @@
          m_triggered.elapsed += consumed;
          const auto stopping = m_triggered.stopping;
          const auto origin = stopping
-@@ -2700,6 +2712,11 @@
+@@ -2694,6 +2706,11 @@
      }
  
      void ProductionExecutorCore::completeSpan() noexcept {
@@ -95,41 +95,23 @@
          m_spanElapsed = 0.0;
          ++m_span;
          const auto count = m_stopping
-@@ -2912,6 +2929,7 @@
-             } else {
-                 emit(reached);
-             }
+@@ -2790,6 +2807,7 @@
+                 .parameter = marker.parameter,
+             };
+             emitWindow({chunk.epoch, m_windows->id, reached});
 +            ++benchmark::servo.markers;
              ++m_nextMarker;
              if (m_snapshot.state == BackendState::Faulted) {
                  return;
-@@ -2921,11 +2939,13 @@
- 
-     void ProductionExecutorCore::emit(
-         const ExecutionEvent &event) noexcept {
-+        ++benchmark::servo.events;
-         if (!m_events.tryPush(event)) {
-             fault(EVENT_OVERFLOW_FAULT);
-         } else if (m_sharedWindows && m_windowStorage->pool.m_legacy != UINT64_MAX) {
-             ++m_windowStorage->pool.m_legacy;
+@@ -2804,6 +2822,8 @@
+         } else if (m_sessionManaged && m_windowStorage->pool.m_serviceEvents != UINT64_MAX) {
+             ++m_windowStorage->pool.m_serviceEvents;
          }
-+        benchmark::servo.peakLegacy = std::max<std::uint64_t>(benchmark::servo.peakLegacy, m_events.occupied());
++        ++benchmark::servo.events;
++        benchmark::servo.peakService = std::max<std::uint64_t>(benchmark::servo.peakService, m_events.occupied());
      }
  
      void ProductionExecutorCore::faultSoftLimit() noexcept {
-@@ -3083,6 +3103,12 @@
-             ? m_snapshot.activeNormalMotionRemainingSeconds
-                 + m_snapshot.queuedNormalMotionSeconds
-             : 0.0;
-+        const auto buffered = m_snapshot.committedNormalMotionSeconds;
-+        auto &minimum = benchmark::servo.minimumLegacy;
-+        if (!m_windows && executingPlan() && activeChunk().stopTailPolicy == StopTailPolicy::ContinuationRequired
-+                && buffered > 0 && (!minimum || buffered < minimum)) {
-+            minimum = buffered;
-+        }
-     }
- 
-     bool ProductionExecutorCore::hasExecution() const noexcept {
 --- a/src/ProductionExecutorWindows.cpp
 +++ b/src/ProductionExecutorWindows.cpp
 @@ -1,3 +1,4 @@
@@ -137,7 +119,7 @@
  #include "machine/ProductionExecutorCore.h"
  
  #include <stdexcept>
-@@ -278,6 +279,8 @@
+@@ -258,6 +259,8 @@
          if (m_windows->pool.m_routes != UINT64_MAX) {
              ++m_windows->pool.m_routes;
          }
@@ -146,7 +128,7 @@
          ++m_windows->emitted;
      }
  
-@@ -422,6 +425,14 @@
+@@ -402,6 +405,14 @@
  
              return;
          }
@@ -161,7 +143,7 @@
          w.active = w.pool.active(*handle);
          w.id = w.active->id.window;
          w.phase = WindowPhase::Normal;
-@@ -510,6 +521,12 @@
+@@ -493,6 +504,12 @@
          if (rest) {
              choice = WindowChoice::Complete;
          } else if (fork) {
@@ -174,7 +156,7 @@
              choice = successor ? WindowChoice::Successor : WindowChoice::Alternative;
          }
  
-@@ -558,6 +575,7 @@
+@@ -541,6 +558,7 @@
              resetFeedRetiming();
              m_snapshot.state = BackendState::Held;
              if (supply) {
@@ -190,7 +172,7 @@
              }
 +        }
 +        const auto buffered = m_stats.remainingNormal + m_stats.readySuccessor;
-+        auto &minimum = benchmark::planning.minimumShared;
++        auto &minimum = benchmark::planning.minimumWindow;
 +        if (stop && !m_alternative && buffered > 0 && (!minimum || buffered < minimum)) {
 +            minimum = buffered;
          }
@@ -213,7 +195,16 @@
          m_stats.restartCommits += m_restartSubmitted;
 --- a/src/WindowPlanningCoordinator.cpp
 +++ b/src/WindowPlanningCoordinator.cpp
-@@ -435,6 +435,9 @@
+@@ -337,6 +337,8 @@
+             // A revoked candidate spends physical IDs but leaves its input
+             // and single-command diagnostics pending until activation.
+             auto result = m_planner.compileOne(true);
++            // recordSingle already accounts for the exact solve time.
++            benchmark::planning.solve(result, 0);
+             m_planner.m_continuousBoundary = origin;
+             m_planner.m_compiler.selectBoundary(origin.position, predecessor);
+             collect(m_planner, std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+@@ -661,6 +663,9 @@
          m_excess.reset();
          m_retryTarget = 0;
          m_retries = 0;
@@ -225,14 +216,14 @@
          } else if (m_next) {
 --- a/src/include/machine/PreparedTrajectoryExecutionDriver.h
 +++ b/src/include/machine/PreparedTrajectoryExecutionDriver.h
-@@ -474,6 +474,7 @@
-                     fail("motion backend rejected a prepared planner-produced item");
+@@ -437,6 +437,7 @@
+                     fail("motion backend rejected the triggered move");
                      return false;
                  }
-+                benchmark::planning.publish(m_pending->items[m_pendingItem]);
-                 observePlanned(*m_pending, m_pendingItem, std::forward<Observe>(observe));
-                 auto activation=std::ranges::lower_bound(
-                     m_pending->activations,m_pendingItem,{},&TimedCommandActivation::chunk);
++                benchmark::planning.publish(item);
+                 observePlanned(*m_pendingProbe, 0, std::forward<Observe>(observe));
+                 m_probePending = true;
+                 m_probe.emplace(std::get<TriggeredMove>(item).id, m_pendingProbe->completesThrough.front());
 --- a/src/include/machine/TrajectoryPlanner.h
 +++ b/src/include/machine/TrajectoryPlanner.h
 @@ -1,4 +1,6 @@
@@ -242,7 +233,7 @@
  
  #include <algorithm>
  #include <array>
-@@ -1371,6 +1373,18 @@
+@@ -1410,6 +1412,18 @@
  
          std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindowImpl(bool allowTerminalStop, bool speculative,
                  std::size_t retryTarget = 0, std::size_t upper = 0) {
@@ -261,7 +252,7 @@
              if(!m_preparedWindow&&m_window.empty())
                  return std::unique_ptr<PlannedExecution>{};
              if(m_preparedWindow&&(m_preparedWindow->commands.empty()
-@@ -1400,6 +1414,8 @@
+@@ -1439,6 +1453,8 @@
              const auto routeEntry = m_emittedExit.value_or(m_continuousBoundary);
              const auto finalize = [&](std::unique_ptr<ContinuousTrajectoryPlan> continuous,
                      std::vector<TrajectoryPlannerInput> inputs, std::optional<OnPathStop> alternative) {

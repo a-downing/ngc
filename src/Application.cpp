@@ -3080,7 +3080,6 @@ public:
                     ImGui::TextUnformatted(std::format("Peak prepared history {} bytes | {} timing pieces | {} commands",
                         windows.peakBytes, windows.peakTimingPieces, windows.peakCommands).c_str());
                     ImGui::Separator();
-                    ImGui::TextUnformatted("Legacy item planning");
                 }
                 ImGui::Text(
                     "Commands: %llu | Chunks: %llu | Planned duration: %.6f s",

@@ -45,12 +45,12 @@ namespace ngc {
     }
 
     class ExternalExecutorRuntime::Impl {
-        class LegacyEndpoint final : public MotionBackend {
+        class ServiceEndpoint final : public MotionBackend {
         public:
-            explicit LegacyEndpoint(Impl &owner) : m_owner(owner) { }
+            explicit ServiceEndpoint(Impl &owner) : m_owner(owner) { }
 
             PublishResult tryPublish(const ExecutionItem &item) noexcept override {
-                if (!execution_item::valid(item)) {
+                if (std::holds_alternative<PlanChunk>(item) || !execution_item::valid(item)) {
                     return PublishResult::Invalid;
                 }
 
@@ -58,7 +58,7 @@ namespace ngc {
                 if (!m_owner.running()) {
                     return PublishResult::Invalid;
                 }
-                if (!ipcTryPush(m_owner.m_region->executionItems, item)) {
+                if (!ipcTryPush(m_owner.m_region->executionItems, execution_item::serviceMove(item))) {
                     return PublishResult::Full;
                 }
 
@@ -144,7 +144,7 @@ namespace ngc {
         };
 
         // The session captures this endpoint before start. Each mapping
-        // owns its own adapter and all legacy traffic passes through it.
+        // owns its own adapter and all service traffic passes through it.
         class Endpoint final : public MotionBackend {
             Impl &m_owner;
 
@@ -156,7 +156,7 @@ namespace ngc {
             }
 
             PublishResult tryPublish(const ExecutionItem &item) noexcept override {
-                return m_owner.m_windows ? m_owner.m_windows->tryPublish(item) : m_owner.m_legacy.tryPublish(item);
+                return m_owner.m_windows ? m_owner.m_windows->tryPublish(item) : PublishResult::Invalid;
             }
 
             SubmitResult trySubmit(const ControlRequest &request) noexcept override {
@@ -171,11 +171,11 @@ namespace ngc {
                     return SubmitResult::Submitted;
                 }
 
-                return m_owner.m_windows ? m_owner.m_windows->trySubmit(request) : m_owner.m_legacy.trySubmit(request);
+                return m_owner.m_windows ? m_owner.m_windows->trySubmit(request) : SubmitResult::Full;
             }
 
             DemandPublishResult publishDemand(const ExecutorDemand &demand) noexcept override {
-                return m_owner.m_legacy.publishDemand(demand);
+                return m_owner.m_service.publishDemand(demand);
             }
 
             bool tryTakeEvent(ExecutionEvent &event) noexcept override {
@@ -186,17 +186,17 @@ namespace ngc {
                     return true;
                 }
 
-                return m_owner.m_windows ? m_owner.m_windows->tryTakeEvent(event) : m_owner.m_legacy.tryTakeEvent(event);
+                return m_owner.m_windows ? m_owner.m_windows->tryTakeEvent(event) : m_owner.m_service.tryTakeEvent(event);
             }
 
             bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override {
-                return m_owner.m_legacy.tryTakeSnapshot(snapshot);
+                return m_owner.m_service.tryTakeSnapshot(snapshot);
             }
         };
 
     public:
         explicit Impl(ExternalExecutorRuntimeConfiguration configuration)
-            : m_configuration(std::move(configuration)), m_legacy(*this), m_endpoint(*this) {
+            : m_configuration(std::move(configuration)), m_service(*this), m_endpoint(*this) {
             if (emptyIdentity(m_configuration.peerExpectedIdentity)) {
                 m_configuration.peerExpectedIdentity = m_configuration.identity;
             }
@@ -217,7 +217,7 @@ namespace ngc {
             m_lastStopResult = std::unexpected(BackendStopFailure{});
 
             m_lastRejection = IpcRejection::None;
-            const auto offer = m_connections.issue(m_configuration.mode, m_configuration.servoPeriod);
+            const auto offer = m_connections.issue(m_configuration.servoPeriod);
             if (!offer) {
                 throw std::runtime_error("invalid IPC connection settings or exhausted identity");
             }
@@ -241,9 +241,6 @@ namespace ngc {
                 "--authority", std::to_string(
                     m_configuration.peerExpectedIdentity.authorityGeneration),
             };
-            if (offer->connection.mode == window_transport::Mode::Shared) {
-                arguments.push_back("--shared-windows");
-            }
             arguments.insert(
                 arguments.end(), m_configuration.peerArguments.begin(),
                 m_configuration.peerArguments.end());
@@ -387,15 +384,13 @@ namespace ngc {
                 const auto state = ipcConnectionState(*m_region);
                 if (state == IpcConnectionState::PeerReady) {
                     m_lastRejection = validateIpcSharedRegion(*m_region, m_configuration.identity);
-                    if (m_lastRejection == IpcRejection::None && !window_transport::accepts(m_region->answer, expected, true)) {
+                    if (m_lastRejection == IpcRejection::None && !window_transport::accepts(m_region->answer, expected)) {
                         m_lastRejection = IpcRejection::WindowContract;
                     }
                     if (m_lastRejection != IpcRejection::None) {
                         throw std::runtime_error(rejectionMessage(m_lastRejection));
                     }
-                    if (expected.mode == window_transport::Mode::Shared) {
-                        m_windows.emplace(m_legacy, m_region->windows, expected, m_region->answer, [this] { return connected(); });
-                    }
+                    m_windows.emplace(m_service, m_region->windows, expected, m_region->answer, [this] { return connected(); });
                     setIpcConnectionState(*m_region, IpcConnectionState::Running);
 
                     return;
@@ -459,7 +454,7 @@ namespace ngc {
         ipc_detail::ChildProcess m_process;
         IpcSharedRegion *m_region = nullptr;
         window_transport::Connections m_connections;
-        LegacyEndpoint m_legacy;
+        ServiceEndpoint m_service;
         std::optional<window_transport::FrontendBackend> m_windows;
         Endpoint m_endpoint;
         std::optional<SharedLatestValueConsumer<ExecutionSnapshot>> m_snapshotConsumer;

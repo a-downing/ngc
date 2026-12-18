@@ -16,20 +16,7 @@ namespace ngc {
     }
 
     ProductionExecutorCore::ProductionExecutorCore(const double period, ProductionExecutorConfiguration configuration,
-            const std::uint64_t session) : ProductionExecutorCore(period, configuration, session, WindowMode::Isolated) { }
-
-    ProductionExecutorCore::ProductionExecutorCore(double period, ProductionExecutorConfiguration configuration,
-            const std::uint64_t session, WindowMode mode) : ProductionExecutorCore(period, configuration) {
-        if (!session) {
-            throw std::invalid_argument("window execution requires a nonzero session");
-        }
-        m_windowStorage = std::make_unique<WindowRuntime>(session, period);
-        m_sharedWindows = mode == WindowMode::Shared;
-        if (!m_sharedWindows) {
-            m_windows = m_windowStorage.get();
-            m_windows->owner.store(WindowOwnership::Windows, std::memory_order_relaxed);
-        }
-    }
+            const std::uint64_t session) : ProductionExecutorCore(period, configuration, session, WindowMode::ResidentTest) { }
 
     ProductionExecutorCore::WindowRuntime::~WindowRuntime() {
         // Both threads have quiesced. Return any interrupted upload or
@@ -42,11 +29,11 @@ namespace ngc {
     }
 
     PlanningWindowBackend *ProductionExecutorCore::planningWindows() noexcept {
-        return m_sharedWindows ? m_windowStorage.get() : nullptr;
+        return m_sessionManaged ? m_windowStorage.get() : nullptr;
     }
 
     std::uint64_t ProductionExecutorCore::WindowRuntime::registerEpoch(EpochId epoch, DemandGeneration previous) noexcept {
-        if (!epoch || registered.load(std::memory_order_acquire) || !fences.empty() || closed(epoch) || ownership() != WindowOwnership::Legacy) {
+        if (!epoch || registered.load(std::memory_order_acquire) || !fences.empty() || closed(epoch) || ownership() != WindowOwnership::Service) {
             return 0;
         }
         precedingDemand.store(previous, std::memory_order_relaxed);
@@ -79,16 +66,12 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::registeredProgram() const noexcept {
-        return m_sharedWindows && m_snapshot.epoch && m_windowStorage->registered.load(std::memory_order_acquire) == m_snapshot.epoch;
+        return m_sessionManaged && m_snapshot.epoch && m_windowStorage->registered.load(std::memory_order_acquire) == m_snapshot.epoch;
     }
 
     void ProductionExecutorCore::rememberPartial() noexcept {
         if (m_active && registeredProgram() && !m_windowStorage->partial.chunk) {
-            if (executingPlan() && !m_snapshot.activeSpan) {
-                m_windowStorage->partial = {m_snapshot.activeChunk, activeChunk().normalMotion[0].id, 0};
-            } else {
-                m_windowStorage->partial = {m_snapshot.activeChunk, m_snapshot.activeSpan, m_snapshot.spanProgress};
-            }
+            m_windowStorage->partial = {m_snapshot.activeChunk, m_snapshot.activeSpan, m_snapshot.spanProgress};
         }
     }
 
@@ -140,8 +123,8 @@ namespace ngc {
         }
     }
 
-    bool ProductionExecutorCore::legacyPublicationAllowed() const noexcept {
-        return !m_windowStorage || m_windowStorage->ownership() == WindowOwnership::Legacy;
+    bool ProductionExecutorCore::servicePublicationAllowed() const noexcept {
+        return !m_windowStorage || m_windowStorage->ownership() == WindowOwnership::Service;
     }
 
     std::uint64_t ProductionExecutorCore::WindowRuntime::requestFailure(WindowFailureTarget target) noexcept {
@@ -184,7 +167,7 @@ namespace ngc {
     }
 
     bool ProductionExecutorCore::WindowRuntime::requestWindows(const EpochId epoch) noexcept {
-        if (!epoch || ownership() != WindowOwnership::Legacy || epoch == failedEpoch || !publicationAllowed(epoch)) {
+        if (!epoch || ownership() != WindowOwnership::Service || epoch == failedEpoch || !publicationAllowed(epoch)) {
             return false;
         }
         requestedEpoch = epoch;
@@ -193,7 +176,7 @@ namespace ngc {
         return true;
     }
 
-    bool ProductionExecutorCore::WindowRuntime::requestLegacy(const EpochId epoch, const std::uint64_t completed) noexcept {
+    bool ProductionExecutorCore::WindowRuntime::releaseWindows(const EpochId epoch, const std::uint64_t completed) noexcept {
         if (ownership() != WindowOwnership::Windows || epoch != ownedEpoch || outstandingFailure || pool.hasTickets() || !events.empty()) {
             return false;
         }
@@ -213,13 +196,13 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::serviceWindowOwnership() noexcept {
-        if (!m_sharedWindows) {
+        if (!m_sessionManaged) {
             return;
         }
         auto &w = *m_windowStorage;
         const auto owner = w.ownership();
         if (owner == WindowOwnership::Entering) {
-            // The writer stopped publishing legacy items before requesting
+            // The writer stopped publishing service items before requesting
             // entry. Include any item still waiting for the next ingress batch.
             const bool allowed = stationary() && m_snapshot.state == BackendState::Held
                 && !hasExecution() && !m_queuedExecutionItems.load(std::memory_order_acquire)
@@ -227,14 +210,11 @@ namespace ngc {
                 && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation()
                 && m_snapshot.epoch == w.requestedEpoch && w.requestedEpoch != w.failedEpoch;
             if (allowed) {
-                // A completed legacy StopAllowed tail leaves this cursor
-                // selected until the next ordinary activation.
-                m_stopping = false;
                 w.ownedEpoch = w.requestedEpoch;
                 m_windows = &w;
             }
             w.handoff = w.pool.progress();
-            w.owner.store(allowed ? WindowOwnership::Windows : WindowOwnership::Legacy, std::memory_order_release);
+            w.owner.store(allowed ? WindowOwnership::Windows : WindowOwnership::Service, std::memory_order_release);
         } else if (owner == WindowOwnership::Leaving) {
             // The publisher has drained all tickets and route effects. A
             // supply hold still owns the path even after the slot returned.
@@ -251,12 +231,12 @@ namespace ngc {
                 m_windows = nullptr;
             }
             w.handoff = w.pool.progress();
-            w.owner.store(allowed ? WindowOwnership::Legacy : WindowOwnership::Windows, std::memory_order_release);
+            w.owner.store(allowed ? WindowOwnership::Service : WindowOwnership::Windows, std::memory_order_release);
         }
     }
 
     PlanningWindowPool *ProductionExecutorCore::windowPool() noexcept {
-        return !m_sharedWindows && m_windowStorage ? &m_windowStorage->pool : nullptr;
+        return !m_sessionManaged && m_windowStorage ? &m_windowStorage->pool : nullptr;
     }
 
     bool ProductionExecutorCore::tryTakeWindowEvent(WindowEvent &event) noexcept {
@@ -364,7 +344,7 @@ namespace ngc {
             w.pool.admit({});
             return;
         }
-        const bool running = (!m_sharedWindows || w.ownedEpoch == m_snapshot.epoch)
+        const bool running = (!m_sessionManaged || w.ownedEpoch == m_snapshot.epoch)
             && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation() && m_snapshot.state != BackendState::Faulted;
         const bool moving = w.phase == WindowPhase::Normal && !w.active->terminal()
             && !m_planStop && !m_stopTailFaultCode && m_demand.epoch == m_snapshot.epoch
@@ -479,6 +459,9 @@ namespace ngc {
             reportWindowFailure(WindowFailureStatus::Interrupted);
         }
         if (w.active) {
+            if (registeredProgram()) {
+                w.partial = w.cursor;
+            }
             returnWindow();
         }
         if (const auto ready = w.pool.ready()) {

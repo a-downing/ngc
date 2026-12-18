@@ -25,6 +25,7 @@ namespace ngc {
         MockMotionBackend(const MockMotionBackend &) = delete;
         MockMotionBackend &operator=(const MockMotionBackend &) = delete;
 
+        PlanningWindowBackend *planningWindows() noexcept override;
         PublishResult tryPublish(const ExecutionItem &item) noexcept override;
         DemandPublishResult publishDemand(
             const ExecutorDemand &demand) noexcept override;

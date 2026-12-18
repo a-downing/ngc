@@ -93,6 +93,9 @@ namespace ngc {
                 for (const auto &marker : chunk.markers) {
                     ++work[marker.span].markers;
                 }
+                for (const auto &event : chunk.events) {
+                    ++work[event.span].outputs;
+                }
                 for (unsigned i = 0; i < chunk.normalMotion.size; ++i) {
                     work[i].intervals = 1;
                     work[i].transitions = i + 1 == chunk.normalMotion.size;
@@ -166,10 +169,13 @@ namespace ngc {
             const auto count = d.normal.chunks + d.alternative.chunks;
             for (unsigned i = 0; i < count; ++i) {
                 const auto &chunk = chunks[i];
-                if (chunk.events.size || !execution_item::valid(chunk) || chunk.epoch != d.id.epoch || chunk.id != chunk.branch
+                if (!execution_item::valid(chunk) || chunk.epoch != d.id.epoch || chunk.id != chunk.branch
                         || chunk.predecessorBranch != branch || chunk.id <= branch || chunk.id <= ids.chunk
                         || (chunk.stopTailPolicy == StopTailPolicy::StopAllowed) != (i + 1 == count)
-                        || !TrajectoryPlanner::verifiedContinuousPacket(chunk, policy)) {
+                        || !(count == 1 && d.id.entry == Pool::Entry::Initial
+                            && chunk.normalMotion[0].degree == ExecutionPolynomialDegree::Cubic
+                            ? TrajectoryPlanner::verifiedExactPacket(chunk, policy)
+                            : TrajectoryPlanner::verifiedContinuousPacket(chunk, policy))) {
                     return Status::Invalid;
                 }
                 ids.chunk = chunk.id;
@@ -224,6 +230,16 @@ namespace ngc {
                     d.normalSuffix = path.suffix;
                 }
             }
+            double remaining = 0;
+            for (unsigned i = count; i > 0; --i) {
+                if (i == d.normal.chunks) {
+                    remaining = 0;
+                }
+                d.remaining[i - 1] = remaining;
+                for (const auto &span : chunks[i - 1].normalMotion) {
+                    remaining += span.duration;
+                }
+            }
             d.prefix = path.incoming();
             if (!stationary(previous) || !stationary(d.rest) || !continuous(previous, d.rest)) {
                 return Status::Invalid;
@@ -251,20 +267,24 @@ namespace ngc {
             return Failure{Status::ChunkCapacity, count, chunks};
         }
         std::size_t markers = 0;
+        const auto inspect = [&](const PlanChunk &chunk) {
+            markers += chunk.markers.size;
+
+            return chunk.markers.validSize() && chunk.events.validSize() && chunk.normalMotion.validSize()
+                && chunk.stopTail.validSize() && std::ranges::all_of(chunk.events, [&](const auto &event) {
+                    return event.span < chunk.normalMotion.size;
+                }) && std::ranges::all_of(chunk.markers, [&](const auto &marker) {
+                    return marker.span < chunk.normalMotion.size;
+                });
+        };
         for (const auto &item : plan.items) {
             const auto *chunk = std::get_if<PlanChunk>(&item);
-            if (!chunk || !chunk->markers.validSize()) {
+            if (!chunk || !inspect(*chunk)) {
                 return Failure{Status::Invalid};
             }
-            markers += chunk->markers.size;
         }
-        if (stop) {
-            for (const auto &chunk : stop->chunks) {
-                if (!chunk.markers.validSize()) {
-                    return Failure{Status::Invalid};
-                }
-                markers += chunk.markers.size;
-            }
+        if (stop && !std::ranges::all_of(stop->chunks, inspect)) {
+            return Failure{Status::Invalid};
         }
         if (markers > markerLimit) {
             return Failure{Status::MarkerCapacity, markers, markerLimit};
@@ -275,6 +295,9 @@ namespace ngc {
 
     std::expected<Pool::Work, std::string> Pool::measure(const PlannedExecution &plan, double tick,
             Work predecessor, unsigned chunks, unsigned markers) {
+        if (!plan.window) {
+            return std::unexpected("missing window descriptor");
+        }
         const auto &stop = plan.window->alternative;
         const auto count = plan.items.size() + (stop ? stop->chunks.size() : 0);
         const auto excess = [](const char *name, std::size_t required, std::size_t allowed) {

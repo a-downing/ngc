@@ -1677,8 +1677,22 @@ namespace ngc {
                             m_ids.span, state(from), state(to), duration);
                         spans.assign(chain.begin(), chain.end());
                     } else {
-                        spans.push_back(hermite(m_ids.span, sample(from.distance),
-                            sample(to.distance), from.velocity, to.velocity, duration));
+                        const auto start = sample(from.distance);
+                        auto span = hermite(m_ids.span, start, sample(to.distance), from.velocity, to.velocity, duration);
+                        // The first and last constant-jerk line phases start or
+                        // end at rest. Use the solved derivative directly. Taking
+                        // differences of nearby absolute positions here magnifies
+                        // roundoff by inverse duration squared at slow feeds.
+                        if (phase == 1 && begin.velocity == 0 && begin.acceleration == 0 && u0 == 0) {
+                            span.coefficients[1] = {};
+                            span.coefficients[2] = scaled(start.tangent, to.velocity * duration / 3);
+                        } else if (phase + 1 == boundaries.size() && end.velocity == 0 && end.acceleration == 0 && u1 == 1) {
+                            const auto cubic = scaled(start.tangent, from.velocity * duration / 3);
+                            span.coefficients[0] = scaled(cubic, 3);
+                            span.coefficients[1] = scaled(cubic, -3);
+                            span.coefficients[2] = cubic;
+                        }
+                        spans.push_back(span);
                     }
                     auto accepted = true;
                     for(std::size_t index = 0; index < spans.size(); ++index) {

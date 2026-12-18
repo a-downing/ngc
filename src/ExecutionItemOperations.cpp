@@ -208,21 +208,6 @@ namespace ngc::execution_item {
                 || triggeredJoints == move.joints;
         }
 
-        std::uint64_t secondsToNanoseconds(const double seconds) noexcept {
-            constexpr auto scale = 1.0e9;
-            if (!std::isfinite(seconds) || seconds <= 0.0) {
-                return 0;
-            }
-
-            const auto maximum = static_cast<double>(
-                std::numeric_limits<std::uint64_t>::max());
-            if (seconds >= maximum / scale) {
-                return std::numeric_limits<std::uint64_t>::max();
-            }
-
-            return static_cast<std::uint64_t>(
-                std::llround(seconds * scale));
-        }
     }
 
     bool valid(const PlanChunk &chunk) noexcept {
@@ -242,20 +227,6 @@ namespace ngc::execution_item {
         }, item);
     }
 
-    std::uint64_t normalMotionNanoseconds(const ExecutionItem &item) noexcept {
-        const auto *chunk = std::get_if<PlanChunk>(&item);
-        if (chunk == nullptr) {
-            return 0;
-        }
-
-        auto seconds = 0.0;
-        for (const auto &span : chunk->normalMotion) {
-            seconds += std::max(span.duration, 0.0);
-        }
-
-        return secondsToNanoseconds(seconds);
-    }
-
     EpochId epoch(const ExecutionItem &item) noexcept {
         return std::visit([](const auto &value) {
             return value.epoch;
@@ -268,9 +239,19 @@ namespace ngc::execution_item {
         }, item);
     }
 
-    BranchSequence predecessor(const ExecutionItem &item) noexcept {
-        return std::visit([](const auto &value) {
-            return value.predecessorBranch;
-        }, item);
+    EpochId epoch(const ServiceMove &item) noexcept {
+        return std::visit([](const auto &move) { return move.epoch; }, item);
+    }
+
+    ChunkId id(const ServiceMove &item) noexcept {
+        return std::visit([](const auto &move) { return move.id; }, item);
+    }
+
+    ServiceMove serviceMove(const ExecutionItem &item) noexcept {
+        if (const auto *axis = std::get_if<TriggeredMove>(&item)) {
+            return *axis;
+        }
+
+        return std::get<TriggeredJointMove>(item);
     }
 }

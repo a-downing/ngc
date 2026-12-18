@@ -290,10 +290,6 @@ namespace ngc {
             auto &update = result.update;
             const bool terminating = update.state == ProgramOperationState::StopComplete
                 || update.state == ProgramOperationState::Error;
-            if (!m_driver.windowEnabled() && (terminating || update.state == ProgramOperationState::Completed)) {
-                withPresentationLock([&] { m_presentationTracker.finishOrderedProgram(); });
-                return result;
-            }
             if (!backendWorkAllowed()) {
                 if (terminating) {
                     update.state = ProgramOperationState::Holding;
@@ -339,7 +335,7 @@ namespace ngc {
                 update.state = ProgramOperationState::Holding;
                 return result;
             }
-            if (m_driver.windowEnabled() && (update.state == ProgramOperationState::Completed
+            if ((update.state == ProgramOperationState::Completed
                     || update.state == ProgramOperationState::StopComplete || update.state == ProgramOperationState::Error)) {
                 withPresentationLock([&] { m_presentationTracker.finishOrderedProgram(); });
             }

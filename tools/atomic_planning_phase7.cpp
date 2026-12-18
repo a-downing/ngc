@@ -18,12 +18,12 @@ int main(int argc, char **argv) {
     using namespace ngc;
     using namespace std::string_view_literals;
     if (argc != 5 || (argv[2] != "20"sv && argv[2] != "86400"sv)
-            || (argv[3] != "1"sv && argv[3] != "50"sv) || (argv[4] != "legacy"sv && argv[4] != "shared"sv)) {
-        std::println(stderr, "Expected program, limit (20 or 86400), multiplier (1 or 50), mode (legacy or shared)");
+            || (argv[3] != "1"sv && argv[3] != "50"sv) || argv[4] != "sync"sv) {
+        std::println(stderr, "Expected program, limit (20 or 86400), multiplier (1 or 50), mode (sync)");
         return 2;
     }
     const auto limit = argv[2] == "20"sv ? 20.0 : 86400.0;
-    const auto windows = argv[4] == "shared"sv ? SimulationWindowMode::Shared : SimulationWindowMode::Legacy;
+
     auto configuration = loadMachineConfiguration("machine.toml");
     ToolTable tools;
     if (!configuration || !tools.load()) {
@@ -42,7 +42,7 @@ int main(int argc, char **argv) {
         programs.emplace_back(std::move(*source), path.string());
     }
 
-    MachineSessionManager worker(*configuration, windows);
+    MachineSessionManager worker(*configuration);
     const auto authority = worker.state().authority;
     worker.setTickMultiplier(argv[3] == "1"sv ? 1 : 50);
     ContinuousPlanningEffort effort;
@@ -88,9 +88,9 @@ int main(int argc, char **argv) {
         status, observed, elapsed(), finalSnapshot.programElapsedSeconds, automaticResumes,
         finalSnapshot.geometryStream.preparationSeconds, finalSnapshot.maximumTickExecutionSeconds, finalSnapshot.servoTicks);
     std::println("METRIC x={} y={} z={} a={} b={} c={}", point.x, point.y, point.z, point.a, point.b, point.c);
-    std::println("METRIC singleSeconds={} singlePlanned={} shared={}",
+    std::println("METRIC singleSeconds={} singlePlanned={} registered={}",
         p.totalPlanningSeconds - p.totalContinuousHorizonSeconds - p.rollingSearchSeconds,
-        p.plannedDuration - (w.epoch ? 0 : planning.normal.seconds), w.epoch != 0);
+        p.plannedDuration - w.normalSeconds, w.epoch != 0);
     planning.normal.report("normal");
     planning.alternative.report("alternative");
     planning.published.report("published");
@@ -106,14 +106,14 @@ int main(int argc, char **argv) {
         planning.verified, planning.unsuccessful, planning.fingerprint, planning.peakChunks);
     std::println("METRIC peakMarkers={} successfulSeconds={} unsuccessfulSeconds={} maximumSolve={}",
         planning.peakMarkers, planning.successfulSeconds, planning.unsuccessfulSeconds, planning.maximumSolve);
-    std::println("METRIC firstVerified={} firstPublication={} obsoleteSeconds={} minimumShared={}",
-        planning.firstVerified, planning.firstPublication, planning.obsoleteSeconds, planning.minimumShared);
-    std::println("METRIC firstMotion={} minimumLegacy={} waitBatch={} waitRefill={}",
-        servo.firstMotion, servo.minimumLegacy, servo.waitBatch, servo.waitRefill);
+    std::println("METRIC firstVerified={} firstPublication={} obsoleteSeconds={} minimumWindow={}",
+        planning.firstVerified, planning.firstPublication, planning.obsoleteSeconds, planning.minimumWindow);
+    std::println("METRIC firstMotion={} waitBatch={} waitRefill={}",
+        servo.firstMotion, servo.waitBatch, servo.waitRefill);
     std::println("METRIC restartSum={} restartMax={} restarts={} spans={}",
         servo.restartSum, servo.restartMax, servo.restarts, servo.spans);
-    std::println("METRIC markers={} chunks={} events={} peakLegacy={}",
-        servo.markers, servo.chunks, servo.events, servo.peakLegacy);
+    std::println("METRIC markers={} chunks={} events={} peakService={}",
+        servo.markers, servo.chunks, servo.events, servo.peakService);
     std::println("METRIC peakRoute={} maxSpans={} maxMarkers={} maxEvents={}",
         servo.peakRoute, servo.maxSpans, servo.maxMarkers, servo.maxEvents);
     std::println("METRIC rollingBoundaryCandidates={} rollingPrefixCacheHits={} rollingPrefixProbeFailures={} rollingSuffixProbeFailures={}",

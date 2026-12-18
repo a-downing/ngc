@@ -88,7 +88,7 @@
 @@ -412,7 +433,11 @@
          copyRuntimeTimingSnapshot();
          m_machineSession.presentationTracker().reset(sessionPresentation());
-         if (peer || (target == MachineControlTarget::Simulation && windows == SimulationWindowMode::Shared)) {
+         if (peer || target == MachineControlTarget::Simulation) {
 -            m_machineSession.driver().configureWindowWorker(peer ? peer->worker : std::move(worker));
 +            auto options = peer ? peer->worker : std::move(worker);
 +            if (options.enabled) {
@@ -291,11 +291,11 @@
 --- a/src/IpcTests.cpp
 +++ b/src/IpcTests.cpp
 @@ -873,7 +873,7 @@
-     void testSharedManagerLoss(const std::filesystem::path &peer, const bool pause) {
+     void testIpcManagerLoss(const std::filesystem::path &peer, const bool pause) {
          using namespace ngc;
          const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
--        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
-+        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms, .worker = {.enabled = true}}, machine);
+-        MachineSessionManager manager(MachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
++        MachineSessionManager manager(MachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms, .worker = {.enabled = true}}, machine);
          const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
          require(manager.powerOn(authority) && manager.start(authority, {{"G90 G64 P0.001\nG1 X5 F60\n", "loss.ngc"}}, {}),
              "start Machine before peer loss");
@@ -320,12 +320,12 @@
 +            });
 +            wake.wait(3s);
 +            require(std::chrono::steady_clock::now() - after < 2s, "wake waiting thread");
-+            testSharedManagerLoss(argv[1], true);
++            testIpcManagerLoss(argv[1], true);
 +            testWorkerPeerLoss(argv[1]);
 +            std::cout << "Worker wake and peer loss passed\n";
 +
 +            return 0;
 +        }
          if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
-             testSharedManagerLoss(argv[1], false);
-             testSharedManagerLoss(argv[1], true);
+             testIpcManagerLoss(argv[1], false);
+             testIpcManagerLoss(argv[1], true);

@@ -5,14 +5,14 @@
 #include "machine/WindowFrontendProxy.h"
 
 namespace ngc::window_transport {
-    // One session publisher for a fresh connection. All legacy traffic must
+    // One session publisher for a fresh connection. All service traffic must
     // use this endpoint so the proxy sees absolute ingress and delivery counts.
     class FrontendBackend final : public MotionBackend, public PlanningWindowBackend {
         using Status = Pool::Status;
         using Plan = FrontendProxy::Plan;
         enum class Operation { None, Register, CancelRegistration, Enter, Leave, Reserve, Commit, Cancel };
 
-        MotionBackend &m_legacy;
+        MotionBackend &m_service;
         Connection m_connection;
         FrontendProxy m_proxy;
         FrontendProxy::Ingress m_ingress{};
@@ -21,7 +21,7 @@ namespace ngc::window_transport {
         DemandGeneration m_previous = 0;
         Status m_registration = Status::Closed;
         Operation m_operation = Operation::None;
-        WindowOwnership m_owner = WindowOwnership::Legacy;
+        WindowOwnership m_owner = WindowOwnership::Service;
         FrontendProxy::Delivery m_delivery;
         bool m_lost = false;
         std::function<bool()> m_connected;
@@ -40,16 +40,16 @@ namespace ngc::window_transport {
         }
 
     public:
-        FrontendBackend(MotionBackend &legacy, Channels &channels, Connection connection, const Handshake &peer, std::function<bool()> connected = {})
-            : m_legacy(legacy), m_connection(connection), m_proxy(channels, connection, peer), m_connected(std::move(connected)) { }
+        FrontendBackend(MotionBackend &service, Channels &channels, Connection connection, const Handshake &peer, std::function<bool()> connected = {})
+            : m_service(service), m_connection(connection), m_proxy(channels, connection, peer), m_connected(std::move(connected)) { }
         void disconnect();
 
         PlanningWindowBackend *planningWindows() noexcept override { return this; }
         PublishResult tryPublish(const ExecutionItem &item) noexcept override;
         SubmitResult trySubmit(const ControlRequest &request) noexcept override;
-        DemandPublishResult publishDemand(const ExecutorDemand &demand) noexcept override { return m_legacy.publishDemand(demand); }
+        DemandPublishResult publishDemand(const ExecutorDemand &demand) noexcept override { return m_service.publishDemand(demand); }
         bool tryTakeEvent(ExecutionEvent &event) noexcept override;
-        bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override { return m_legacy.tryTakeSnapshot(snapshot); }
+        bool tryTakeSnapshot(ExecutionSnapshot &snapshot) noexcept override { return m_service.tryTakeSnapshot(snapshot); }
 
         double referencePeriod() const noexcept override { return m_connection.referencePeriod; }
         bool serviceFrontend() override;
@@ -60,7 +60,7 @@ namespace ngc::window_transport {
         void cancelRegistration(EpochId epoch) noexcept override;
         WindowOwnership ownership() const noexcept override { return m_owner; }
         bool requestWindows(EpochId epoch) noexcept override;
-        bool requestLegacy(EpochId epoch, Sequence completedSupply) noexcept override;
+        bool releaseWindows(EpochId epoch, Sequence completedSupply) noexcept override;
         Sequence requestFailure(WindowFailureTarget target) noexcept override;
         std::expected<Pool::Handle, Pool::Failure> reserve(Plan plan, Pool::Identity id) override;
         Status stage(Pool::Handle handle, unsigned index) override { return m_proxy.stage(handle, index); }

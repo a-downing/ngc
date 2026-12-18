@@ -1,4 +1,4 @@
-"""Run isolated Linux Simulation pairs. See docs/atomic_planning_phase7.md."""
+"""Run isolated synchronous Linux Simulation instrumentation. See docs/atomic_planning_phase7.md."""
 import argparse
 import csv
 import hashlib
@@ -52,7 +52,7 @@ def run(directory, fixture, rate, mode, executable):
     print(log.stem, row.get("status"), row.get("wall"), row.get("executed"), row.get("window_supplyRests"), flush=True)
     if child.returncode != int(row.get("status") == "Error"):
         raise RuntimeError(log)
-    if row.get("shared") != str(mode == "shared").lower():
+    if row.get("registered") != "true":
         raise RuntimeError(log)
     return row
 
@@ -64,7 +64,7 @@ def main():
     parser.add_argument("--rates", nargs="+", type=int, choices=(50, 1), default=(50, 1))
     build = parser.add_mutually_exclusive_group()
     build.add_argument("--history", action="store_true", help="use prepared history probes")
-    parser.add_argument("--modes", nargs="+", choices=("legacy", "shared"), default=("legacy", "shared"))
+    parser.add_argument("--modes", nargs="+", choices=("sync",), default=("sync",))
     build.add_argument("--trace", action="store_true", help="use separate investigative build")
     build.add_argument("--payload", action="store_true", help="use executable payload probes")
     args = parser.parse_args()

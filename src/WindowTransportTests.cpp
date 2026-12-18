@@ -82,37 +82,35 @@ namespace {
 
     void handshake() {
         Connections connections;
-        const auto first = connections.issue(Mode::Shared, 0.001);
-        require(!connections.issue(Mode::Shared, 0), "bad period issued");
-        const auto second = connections.issue(Mode::Shared, 0.001);
+        const auto first = connections.issue(0.001);
+        require(!connections.issue(0), "bad period issued");
+        const auto second = connections.issue(0.001);
         require(first && second && second->connection.session == first->connection.session + 2
-            && !accepts(*first, second->connection, true), "connection lifetime reused");
+            && !accepts(*first, second->connection), "connection lifetime reused");
 
-        const Connection machine{17, Mode::Shared, 0.001};
-        const Connection legacy{17, Mode::Legacy, 0.001};
-        require(accepts({legacy}, legacy, false), "legacy refused");
-        require(accepts({machine}, machine, true), "shared refused");
-        require(!accepts({machine}, machine, false), "unsupported mode accepted");
-        require(!accepts({legacy}, machine, true), "silent downgrade");
-        require(!accepts({machine}, legacy, true), "unsolicited upgrade");
-        require(!accepts({machine}, {18, Mode::Shared, 0.001}, true), "stale session");
-        require(!accepts({machine}, {17, Mode::Shared, 0.002}, true), "wrong servo period");
-        for (auto bad : {Connection{0, Mode::Shared, 0.001}, Connection{17, Mode::Shared, 0},
-                         Connection{17, Mode::Shared, INFINITY}, Connection{17, static_cast<Mode>(9), 0.001}}) {
-            require(!accepts({bad}, bad, true), "invalid connection");
+        const Connection machine{17, 0.001};
+        require(accepts({machine}, machine), "valid handshake refused");
+        Handshake stale{machine};
+        stale.contract.abi = 13;
+        require(!accepts(stale, machine), "incompatible ABI accepted");
+        require(!accepts({machine}, {18, 0.001}), "stale session");
+        require(!accepts({machine}, {17, 0.002}), "wrong servo period");
+        for (auto bad : {Connection{0, 0.001}, Connection{17, 0},
+                         Connection{17, INFINITY}}) {
+            require(!accepts({bad}, bad), "invalid connection");
         }
 
         for (auto member : {&Contract::abi, &Contract::bytes, &Contract::snapshot, &Contract::packet,
                             &Contract::slots, &Contract::chunks, &Contract::markers, &Contract::routeEvents}) {
             Handshake wrong{machine};
             ++(wrong.contract.*member);
-            require(!accepts(wrong, machine, true), "incompatible layout");
+            require(!accepts(wrong, machine), "incompatible layout");
         }
         for (unsigned i = 0; i < Contract{}.rings.size(); ++i) {
             for (unsigned field = 0; field < 2; ++field) {
                 Handshake wrong{machine};
                 ++wrong.contract.rings[i][field];
-                require(!accepts(wrong, machine, true), "incompatible channel");
+                require(!accepts(wrong, machine), "incompatible channel");
             }
         }
 
@@ -200,7 +198,7 @@ namespace {
         require(ngc::ipcTryPush(channels.routes, event) && ngc::ipcTryPop(channels.routes, event), "pending event lost");
         ++drained.routes;
         require(drained.covers(fence.through), "fence unreachable");
-        for (auto field : {&Progress::legacy, &Progress::routes, &Progress::dispositions, &Progress::failures}) {
+        for (auto field : {&Progress::serviceEvents, &Progress::routes, &Progress::dispositions, &Progress::failures}) {
             auto behind = drained;
             --(behind.*field);
             require(!behind.covers(fence.through), "early closure");

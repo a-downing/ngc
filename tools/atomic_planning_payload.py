@@ -23,7 +23,7 @@ def payload(directory, raw, baseline, layout):
             abs(float(row[k]) - float(legacy[k])) <= 1e-8 for k in "xyzabc"), "endpoint or marker mismatch")
         if not int(row["window_alternatives"]):
             check(row["fingerprint"] == legacy["fingerprint"], "uninterrupted normal fingerprint mismatch")
-    if row["mode"] != "shared":
+    if row["mode"] not in ("sync", "shared"):
         return None
 
     lines = (directory / (name + ".log")).read_text().splitlines()

@@ -9,10 +9,10 @@ namespace ngc::window_transport {
 #endif
 
     PeerBridge::PeerBridge(ProductionExecutorCore &core, Channels &channels, const Handshake &offer, const TrajectoryLimits &limits)
-        : m_windows(core.m_sharedWindows ? *core.m_windowStorage : throw std::invalid_argument("shared window core required")),
+        : m_windows(core.m_sessionManaged ? *core.m_windowStorage : throw std::invalid_argument("session window core required")),
           m_core(core), m_channels(channels), m_snapshots(channels.snapshots) {
-        const Connection expected{m_windows.sessionId, Mode::Shared, m_windows.referencePeriod()};
-        if (!accepts(offer, expected, true) || m_windows.ownership() != WindowOwnership::Legacy
+        const Connection expected{m_windows.sessionId, m_windows.referencePeriod()};
+        if (!accepts(offer, expected) || m_windows.ownership() != WindowOwnership::Service
                 || m_windows.registered.load(std::memory_order_acquire) || m_windows.pool.bindPeer(channels.returns, limits) != Status::Ok) {
             throw std::invalid_argument("incompatible window peer connection");
         }
@@ -157,7 +157,7 @@ namespace ngc::window_transport {
         m_handoff = false;
     }
 
-    bool PeerBridge::abandonLegacy(EpochId epoch) noexcept {
+    bool PeerBridge::abandonService(EpochId epoch) noexcept {
         return epoch && (m_windows.closed(epoch) || m_windows.closing.load(std::memory_order_acquire) == epoch)
             && advance(m_abandoned);
     }
@@ -179,11 +179,11 @@ namespace ngc::window_transport {
         }
 
         const auto &r = *m_request;
-        if (ingress.legacyItems > UINT64_MAX - m_abandoned) {
+        if (ingress.serviceItems > UINT64_MAX - m_abandoned) {
             m_failed = true;
             return;
         }
-        if (r.legacyItemsThrough > ingress.legacyItems + m_abandoned || r.controlsThrough > ingress.controls) {
+        if (r.serviceItemsThrough > ingress.serviceItems + m_abandoned || r.controlsThrough > ingress.controls) {
             return;
         }
         const auto epoch = r.epoch;
@@ -199,7 +199,7 @@ namespace ngc::window_transport {
             return respond(m_windows.registerEpoch(epoch, registration->previous) ? Status::Ok : Status::Busy);
         }
         if (std::holds_alternative<CancelRegistration>(r.operation)) {
-            if (m_windows.ownership() != WindowOwnership::Legacy || m_windows.registered.load(std::memory_order_acquire) != epoch
+            if (m_windows.ownership() != WindowOwnership::Service || m_windows.registered.load(std::memory_order_acquire) != epoch
                     || m_core.m_lastPublishedDemandGeneration.load(std::memory_order_acquire) != m_windows.precedingDemand.load(std::memory_order_relaxed)) {
                 return respond(Status::Stale);
             }
@@ -259,7 +259,7 @@ namespace ngc::window_transport {
                 }
             } else {
                 const auto &leave = std::get<Leave>(r.operation);
-                if (m_route || m_disposition || m_failureReply || !m_windows.requestLegacy(epoch, leave.completedSupply)) {
+                if (m_route || m_disposition || m_failureReply || !m_windows.releaseWindows(epoch, leave.completedSupply)) {
                     return respond(Status::Busy);
                 }
             }
@@ -274,7 +274,7 @@ namespace ngc::window_transport {
             m_failed = true;
             return;
         }
-        const auto expected = entering ? WindowOwnership::Windows : WindowOwnership::Legacy;
+        const auto expected = entering ? WindowOwnership::Windows : WindowOwnership::Service;
 
         respond(owner == expected ? Status::Ok : Status::Busy, {}, through);
     }

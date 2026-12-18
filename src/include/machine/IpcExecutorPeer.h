@@ -20,7 +20,6 @@ namespace ngc {
         std::string mapping;
         IpcIdentity expected{};
         std::uint64_t connection = 0;
-        window_transport::Mode mode = window_transport::Mode::Legacy;
         bool consume = true;
         bool validateConfigurationOnly = false;
         std::optional<std::uint64_t> exitAfterControls;
@@ -42,6 +41,6 @@ namespace ngc {
     [[nodiscard]] int runIpcExecutorPeer(
         const IpcExecutorPeerOptions &options,
         std::uint64_t configurationFingerprint,
-        double servoPeriod, const TrajectoryLimits *windowLimits,
+        double servoPeriod, const TrajectoryLimits &windowLimits,
         IpcExecutorPeerRuntimeFactory makeRuntime);
 }

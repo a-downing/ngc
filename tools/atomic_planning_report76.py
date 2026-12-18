@@ -252,6 +252,8 @@ def compare(first, second, rate=50, name='linear'):
 
     def prefix(arm):
         variant, mode = arm.split('-')
+        if mode == 'sync' and not any('-sync-' in key for key in lookup):
+            mode = 'shared'  # Archived Phase 7 trial names.
         return variant + tail.format(mode)
 
     left, right = prefix(first), prefix(second)
@@ -276,26 +278,26 @@ if args.supply:
         sys.exit()
     write('slices.csv', slices)
     for rate, name in [(1, 'linear'), (3, 'linear'), (50, 'linear'), (50, 'long')]:
-        compare('trace10-worker', 'trace10-shared', rate, name)
+        compare('trace10-worker', 'trace10-sync', rate, name)
         for variant in ('proof', 'input'):
             compare(variant + '10-worker', 'trace10-worker', rate, name)
     for rate in (3, 50):
-        for mode in ('worker', 'shared'):
+        for mode in ('worker', 'sync'):
             compare('repeat10-' + mode, 'light10-' + mode, rate)
     write('pairs.csv', differences)
     sys.exit()
 
 for rate, name in [(1, 'linear'), (50, 'linear'), (50, 'long')]:
-    compare('base10-worker', 'base10-shared', rate, name)
+    compare('base10-worker', 'base10-sync', rate, name)
     compare('trial10-worker', 'base10-worker', rate, name)
-    compare('trial10-shared', 'base10-shared', rate, name)
+    compare('trial10-sync', 'base10-sync', rate, name)
 for period in (2, 5, 10):
-    compare(f'trace{period}-worker', f'trace{period}-shared')
-compare('bypass10-shared', 'guarded10-shared')
-compare('guarded10-worker', 'guarded10-shared')
-for mode in ('worker', 'shared'):
+    compare(f'trace{period}-worker', f'trace{period}-sync')
+compare('bypass10-sync', 'guarded10-sync')
+compare('guarded10-worker', 'guarded10-sync')
+for mode in ('worker', 'sync'):
     compare(f'repeat10-{mode}', f'light10-{mode}')
     compare(f'latetrace10-{mode}', f'latelight10-{mode}')
 for tag in ('light', 'repeat', 'latelight', 'latetrace'):
-    compare(f'{tag}10-worker', f'{tag}10-shared')
+    compare(f'{tag}10-worker', f'{tag}10-sync')
 write('pairs.csv', differences)

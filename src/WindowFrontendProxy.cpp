@@ -10,7 +10,7 @@ namespace ngc::window_transport {
 
     FrontendProxy::FrontendProxy(Channels &channels, Connection expected, const Handshake &peer)
         : m_channels(channels), m_session(expected.session), m_snapshots(channels.snapshots) {
-        if (expected.mode != Mode::Shared || !accepts(peer, expected, true)) {
+        if (!accepts(peer, expected)) {
             throw std::invalid_argument("incompatible window frontend connection");
         }
     }
@@ -24,7 +24,7 @@ namespace ngc::window_transport {
     }
 
     bool FrontendProxy::drained() const {
-        return m_connected && m_epoch && m_epoch == m_sealedEpoch && !m_fence && m_owner == WindowOwnership::Legacy
+        return m_connected && m_epoch && m_epoch == m_sealedEpoch && !m_fence && m_owner == WindowOwnership::Service
             && idleWriter() && m_acquired == m_issued && !m_route && !m_disposition && !m_failure;
     }
 
@@ -35,7 +35,7 @@ namespace ngc::window_transport {
         if (m_request) {
             return Status::Busy;
         }
-        if (!epoch || ingress.legacyItems < m_ingress.legacyItems || ingress.controls < m_ingress.controls) {
+        if (!epoch || ingress.serviceItems < m_ingress.serviceItems || ingress.controls < m_ingress.controls) {
             return Status::Invalid;
         }
         if (m_requests == UINT64_MAX) {
@@ -43,7 +43,7 @@ namespace ngc::window_transport {
             disconnect();
             return Status::Exhausted;
         }
-        const Request request{m_session, m_requests + 1, epoch, ingress.legacyItems, ingress.controls, operation};
+        const Request request{m_session, m_requests + 1, epoch, ingress.serviceItems, ingress.controls, operation};
         if (!ipcTryPush(m_channels.requests, request)) {
             return Status::Busy;
         }
@@ -69,7 +69,7 @@ namespace ngc::window_transport {
     }
 
     Status FrontendProxy::cancelRegistration() {
-        if (!open() || m_owner != WindowOwnership::Legacy) {
+        if (!open() || m_owner != WindowOwnership::Service) {
             return Status::Stale;
         }
 
@@ -77,7 +77,7 @@ namespace ngc::window_transport {
     }
 
     Status FrontendProxy::enter(Ingress ingress) {
-        if (!open() || m_owner != WindowOwnership::Legacy) {
+        if (!open() || m_owner != WindowOwnership::Service) {
             return Status::Stale;
         }
 
@@ -198,7 +198,7 @@ namespace ngc::window_transport {
         if (ok && std::holds_alternative<Enter>(op)) {
             owner = WindowOwnership::Windows;
         } else if (ok && std::holds_alternative<Leave>(op)) {
-            owner = WindowOwnership::Legacy;
+            owner = WindowOwnership::Service;
         }
         if (reply.owner != owner || (!ok && std::holds_alternative<Registration>(op) && m_fence)) {
             return false;
@@ -277,7 +277,7 @@ namespace ngc::window_transport {
         }
     }
 
-    std::optional<FrontendProxy::Delivery> FrontendProxy::service(Sequence legacyDelivered) {
+    std::optional<FrontendProxy::Delivery> FrontendProxy::service(Sequence serviceDelivered) {
         if (!m_connected) {
             return std::nullopt;
         }
@@ -307,8 +307,8 @@ namespace ngc::window_transport {
         acquire(m_channels.failureReplies, m_failure);
         acquire(m_channels.routes, m_route);
 
-        if (legacyDelivered >= m_delivered.legacy && legacyDelivered != UINT64_MAX) {
-            m_delivered.legacy = legacyDelivered;
+        if (serviceDelivered >= m_delivered.serviceEvents && serviceDelivered != UINT64_MAX) {
+            m_delivered.serviceEvents = serviceDelivered;
             if (auto result = deliver()) {
                 return result;
             }

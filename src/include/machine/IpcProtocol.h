@@ -83,7 +83,7 @@ namespace ngc {
         IpcStopReport stopReport;
         EmergencyStopControlBlock emergencyStop;
         SharedLatestValueMailboxStorage<ExecutorDemand> demand;
-        IpcRingStorage<ExecutionItem, IPC_EXECUTION_CAPACITY> executionItems;
+        IpcRingStorage<ServiceMove, IPC_EXECUTION_CAPACITY> executionItems;
         IpcRingStorage<ControlRequest, IPC_CONTROL_CAPACITY> controls;
         IpcRingStorage<ExecutionEvent, IPC_EVENT_CAPACITY> events;
         SharedLatestValueMailboxStorage<ExecutionSnapshot> snapshots;
@@ -155,7 +155,7 @@ namespace ngc {
         region.magic = IPC_MAGIC;
         region.abiVersion = IPC_ABI_VERSION;
         region.regionSize = sizeof(IpcSharedRegion);
-        region.executionItemSize = sizeof(ExecutionItem);
+        region.executionItemSize = sizeof(ServiceMove);
         region.controlRequestSize = sizeof(ControlRequest);
         region.executorDemandSize = sizeof(ExecutorDemand);
         region.executionEventSize = sizeof(ExecutionEvent);
@@ -177,7 +177,7 @@ namespace ngc {
             return IpcRejection::AbiVersion;
         }
         if (region.capacities != IPC_CAPACITIES || region.regionSize != sizeof(IpcSharedRegion)
-            || region.executionItemSize != sizeof(ExecutionItem)
+            || region.executionItemSize != sizeof(ServiceMove)
             || region.controlRequestSize != sizeof(ControlRequest)
             || region.executorDemandSize != sizeof(ExecutorDemand)
             || region.executionEventSize != sizeof(ExecutionEvent)

@@ -35,12 +35,12 @@ namespace ngc {
         if (snapshot.state == BackendState::Faulted) {
             m_error = m_error.value_or(std::format("motion backend fault {}", snapshot.faultCode));
             m_backendTerminated = true;
-            m_state = m_driver.windowEnabled() ? ProgramExecutionState::Holding : ProgramExecutionState::Error;
+            m_state = ProgramExecutionState::Holding;
 
             return;
         }
 
-        if (m_driver.windowEnabled() && snapshot.state == BackendState::Disabled && snapshot.demandAccepted
+        if (snapshot.state == BackendState::Disabled && snapshot.demandAccepted
                 && snapshot.demandedMode == ExecutorDemandMode::Disabled && snapshot.acknowledgedDemandGeneration >= m_demand.lastGeneration()) {
             m_backendTerminated = true;
             m_error = "motion backend disabled during program";
@@ -50,7 +50,7 @@ namespace ngc {
             return;
         }
 
-        if ((!m_driver.windowEnabled() || !m_stopRequested)
+        if (!m_stopRequested
                 && snapshot.acknowledgedDemandGeneration == m_demand.lastGeneration()
             && !snapshot.demandAccepted) {
             fail(std::format(
@@ -110,17 +110,9 @@ namespace ngc {
         } else if (snapshot.queuedExecutionItems == 0) {
             if (m_stopRequested && snapshot.demandedMode == ExecutorDemandMode::Stop) {
                 m_stoppedPosition = snapshot.commanded.position;
-                if (m_driver.windowEnabled()) {
-                    m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
-                } else {
-                    m_state = m_error ? ProgramExecutionState::Error : ProgramExecutionState::StopComplete;
-                }
+                m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
             } else if (snapshot.demandedMode == ExecutorDemandMode::Idle && m_driver.state() == PreparedDriverState::Completed) {
-                if (m_driver.windowEnabled()) {
-                    m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
-                } else {
-                    m_state = ProgramExecutionState::Completed;
-                }
+                m_stationaryGeneration = snapshot.acknowledgedDemandGeneration;
             }
         }
     }
@@ -139,7 +131,7 @@ namespace ngc {
                 }
                 continue;
             }
-            if (m_driver.windowEnabled() && (m_driver.publicationClosed() || m_demand.mode() == ExecutorDemandMode::Idle)) {
+            if ((m_driver.publicationClosed() || m_demand.mode() == ExecutorDemandMode::Idle)) {
                 continue;
             }
             if (std::holds_alternative<FeedHold>(*command) && m_state == ProgramExecutionState::Running
@@ -206,7 +198,7 @@ namespace ngc {
         if (const auto *fault = std::get_if<BackendFault>(&event)) {
             m_error = m_error.value_or(std::format("motion backend fault {}", fault->code));
             m_backendTerminated = true;
-            m_state = m_driver.windowEnabled() ? ProgramExecutionState::Holding : ProgramExecutionState::Error;
+            m_state = ProgramExecutionState::Holding;
         }
     }
 
@@ -272,13 +264,7 @@ namespace ngc {
         }
         const auto state = m_driver.state();
         if (state == PreparedDriverState::Error && m_driver.error()) {
-            if (m_driver.failedPosition()) {
-                if (!m_stopRequested && !m_driver.windowEnabled()) {
-                    m_stoppedPosition = m_driver.failedPosition();
-                    m_error = *m_driver.error();
-                    m_state = ProgramExecutionState::Error;
-                }
-            } else {
+            if (!m_driver.failedPosition()) {
                 beginFailureStop(*m_driver.error());
             }
         } else if (m_stopRequested) {
@@ -409,7 +395,7 @@ namespace ngc {
         if (!m_error) {
             m_error = std::move(error);
         }
-        if (m_driver.windowEnabled() && !m_stopRequested) {
+        if (!m_stopRequested) {
             requestStop();
         } else {
             m_state = ProgramExecutionState::Error;

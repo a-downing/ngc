@@ -11,7 +11,7 @@ args = parser.parse_args()
 root = args.root.resolve()
 out = root / args.group
 out.mkdir()
-cases = [('base', 'shared'), ('base', 'worker'), ('trial', 'worker'), ('trial', 'shared')]
+cases = [('base', 'sync'), ('base', 'worker'), ('trial', 'worker'), ('trial', 'sync')]
 
 
 def run(variants, count, name='linear', rate=50, period=10, action='none', target='complete'):
@@ -40,42 +40,40 @@ elif args.group == 'sweep':
     for rate in (2, 3, 4, 5, 6, 8, 10):
         run([('base', 'worker')], 2, rate=rate)
 elif args.group == 'supply':
-    arms = [('trace', 'shared'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
+    arms = [('trace', 'sync'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
     for rate in (3, 50):
         run(arms, 24, rate=rate)
-        run([('light', 'worker'), ('repeat', 'worker'), ('light', 'shared'), ('repeat', 'shared')], 8, rate=rate)
-        run([('base', 'legacy')], 4, rate=rate)
-    run(arms + [('base', 'legacy')], 4, rate=1)
+        run([('light', 'worker'), ('repeat', 'worker'), ('light', 'sync'), ('repeat', 'sync')], 8, rate=rate)
+        run(arms, 4, rate=1)
     path = root / 'runs' / 'long.nc'
     path.write_text('G20 G64 P0.00001\nF180\n' + ''.join(f'G1 X{i/10000:.5f}\n' for i in range(1, 8401)) + 'M30\n')
-    run(arms + [('base', 'legacy')], 4, 'long')
+    run(arms, 4, 'long')
 elif args.group == 'responses':
-    arms = [('trace', 'shared'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
+    arms = [('trace', 'sync'), ('trace', 'worker'), ('input', 'worker'), ('proof', 'worker')]
     for name, rate, target in [('linear', 1, t) for t in ('moving', 'busy', 'outside', 'obsolete', 'recovery')] + [
             ('linear', 50, 'recovery'), ('linear', 50, 'supply'), ('gentle', 1, 'ended'), ('gentle', 1, 'late'),
             ('adaptive', 50, 'initial'), ('3600', 50, 'relief'), ('100k', 50, 'busy'), ('100k', 50, 'outside')]:
         for action in ('hold', 'stop'):
             run(arms, 2, name, rate, action=action, target=target)
 elif args.group == 'normal':
-    run([('guarded', 'shared'), ('guarded', 'worker')], 2, rate=1)
+    run([('guarded', 'sync'), ('guarded', 'worker')], 2, rate=1)
 elif args.group in ('observer', 'late'):
-    run([('light', 'shared'), ('trace', 'worker'), ('light', 'worker'), ('trace', 'shared')], 8 if args.group == 'observer' else 16)
+    run([('light', 'sync'), ('trace', 'worker'), ('light', 'worker'), ('trace', 'sync')], 8 if args.group == 'observer' else 16)
 elif args.group == 'guard':
-    run([('guarded', 'shared'), ('bypass', 'shared'), ('guarded', 'worker')], 12)
-    run([('base', 'legacy')], 4)
+    run([('guarded', 'sync'), ('bypass', 'sync'), ('guarded', 'worker')], 12)
 elif args.group == 'phase':
     for period in (10, 5, 2):
-        run([('trace', 'shared'), ('trace', 'worker')], 8, period=period)
-    run([('trace', 'shared'), ('trace', 'worker')], 2, rate=1)
+        run([('trace', 'sync'), ('trace', 'worker')], 8, period=period)
+    run([('trace', 'sync'), ('trace', 'worker')], 2, rate=1)
 elif args.group == 'main':
     run(cases, 24)
-    run(cases + [('base', 'legacy')], 4, rate=1)
+    run(cases, 4, rate=1)
 elif args.group == 'long':
     path = root / 'runs' / 'long.nc'
     path.write_text('G20 G64 P0.00001\nF180\n' + ''.join(f'G1 X{i/10000:.5f}\n' for i in range(1, 8401)) + 'M30\n')
-    run(cases + [('base', 'legacy')], 4, 'long')
+    run(cases, 4, 'long')
 else:
     for target, rate in [('moving', 1), ('obsolete', 1), ('recovery', 1), ('recovery', 50), ('supply', 50)]:
         for action in ('hold', 'stop'):
             run([('trace', 'worker'), ('detail', 'worker')], 2, rate=rate, action=action, target=target)
-    run([('detail', 'worker'), ('detail', 'shared')], 8)
+    run([('detail', 'worker'), ('detail', 'sync')], 8)

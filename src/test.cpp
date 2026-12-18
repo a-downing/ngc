@@ -1,3 +1,5 @@
+#include "TestWindow.h"
+#include "WindowTestProgram.h"
 #include <array>
 #include <bit>
 #include <chrono>
@@ -42,6 +44,7 @@
 #ifdef __linux__
 #include "machine/HostedExecutorRuntime.h"
 #include "machine/IpcExecutorBridge.h"
+#include "machine/WindowPeerBridge.h"
 #endif
 #include "machine/SpscChannel.h"
 #include "machine/SplineHandleOptimization.h"
@@ -936,6 +939,21 @@ sub _tool_change[#tool_number] {
         require(epoch.has_value(), epoch ? "" : epoch.error());
         require(!session.setToolTable(initial),
                 "an active epoch must reject replacement of the session-owned live tool table");
+        const auto settle = [&](ngc::ProgramOperationState expected) {
+            for (unsigned pass = 0; pass < 10000; ++pass) {
+                runtime.serviceImmediate();
+                ngc::ExecutionSnapshot snapshot;
+                runtime.endpoint().tryTakeSnapshot(snapshot);
+                const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
+                    [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) {});
+                if (result.update.state == expected) {
+                    return;
+                }
+                std::this_thread::yield();
+            }
+            throw std::runtime_error("controller data epoch did not settle");
+        };
+        settle(ngc::ProgramOperationState::Completed);
         const auto finished =
             session.finishExecutionEpoch(ngc::ExecutionEpochOutcome::Completed);
         require(!finished.persistenceError,
@@ -965,6 +983,8 @@ sub _tool_change[#tool_number] {
         require(start, "the same session should dispatch its later MDI epoch");
         require(session.beginExecutionEpoch(std::move(*start), {}).has_value(),
                 "the later MDI epoch should reuse session-owned controller data");
+        require(session.coordinator().commands().tryPush(ngc::Stop{}), "stop controller data epoch");
+        settle(ngc::ProgramOperationState::StopComplete);
         const auto stopped =
             session.finishExecutionEpoch(ngc::ExecutionEpochOutcome::Stopped);
         require(!stopped.persistenceError
@@ -2035,48 +2055,8 @@ sub _tool_change[#tool_number] {
         ngc::HostedExecutorRuntime runtime(
             configuration, std::move(io));
         auto &backend = runtime.endpoint();
-        const auto submit = [&](const ngc::ControlRequest &request) {
-            require(backend.trySubmit(request)
-                        == ngc::SubmitResult::Submitted,
-                    "execution-readiness setup control should fit");
-            runtime.serviceImmediate();
-        };
-
-        submit(ngc::ResetRequest{1, 81});
-        submit(ngc::EnableRequest{2});
-
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 81;
-        chunk.id = 811;
-        chunk.branch = 1;
-        ngc::AxisPolynomialSpan motion;
-        motion.id = 1;
-        motion.duration = 1.0;
-        motion.inverseDuration = 1.0;
-        motion.inverseDurationSquared = 1.0;
-        motion.inverseDurationCubed = 1.0;
-        motion.coefficients[0].x = 1.0;
-        require(chunk.normalMotion.push(motion),
-                "execution-readiness motion should fit");
-        auto stop = motion;
-        stop.id = 2;
-        stop.duration = 0.25;
-        stop.inverseDuration = 4.0;
-        stop.inverseDurationSquared = 16.0;
-        stop.inverseDurationCubed = 64.0;
-        stop.origin.x = 1.0;
-        stop.coefficients[0].x = 0.0;
-        require(chunk.stopTail.push(stop),
-                "execution-readiness stop tail should fit");
-        chunk.branchState.position.x = 1.0;
-        chunk.stopState.position.x = 1.0;
-        require(backend.tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "execution-readiness plan should publish");
-        require(backend.trySubmit(ngc::StartRequest{3, chunk.epoch})
-                    == ngc::SubmitResult::Submitted,
-                "execution-readiness start should fit");
+        const auto chunk = ngc::test::packet(81, 811, 0, 1, 1);
+        ngc::test::publish(backend, [&] { runtime.serviceImmediate(); }, {chunk});
 
         require(runtime.advanceServiceMotionPeriod() == 1,
                 "blocked execution-readiness tick did not run");
@@ -2086,7 +2066,7 @@ sub _tool_change[#tool_number] {
             foundSnapshot = true;
         }
         require(foundSnapshot
-                    && snapshot.state == ngc::BackendState::Running
+                    && snapshot.state == ngc::BackendState::Held && snapshot.queuedExecutionItems == 1
                     && snapshot.activeChunk == 0
                     && snapshot.commanded.position.x == 0.0,
                 "unready physical I/O allowed logical motion to advance");
@@ -2226,8 +2206,9 @@ sub _tool_change[#tool_number] {
         ngc::HostedExecutorRuntimeConfiguration configuration;
         ngc::HostedExecutorRuntime runtime(configuration);
         auto region = std::make_unique<ngc::IpcSharedRegion>();
-        ngc::initializeIpcSharedRegion(*region, {}, 1, {{1, ngc::window_transport::Mode::Legacy, 0.001}});
-        ngc::IpcExecutorBridge bridge(*region, runtime, runtime.endpoint());
+        ngc::initializeIpcSharedRegion(*region, {}, 1, {{1, 0.001}});
+        ngc::window_transport::PeerBridge windows(runtime.endpoint(), region->windows, region->offer, {});
+        ngc::IpcExecutorBridge bridge(*region, runtime, runtime.endpoint(), windows);
 
         // Leave observations unread while lifecycle demands cross the bridge.
         runtime.serviceImmediate();
@@ -3703,12 +3684,11 @@ G1 F60 X2
     }
 
     void testTimedSimulationPublishesSnapshotsDuringPlanning() {
-        std::string source="G0 X100\nG64 P0.001\n";
+        std::string source="G64 P0.001\n";
         constexpr int COMMANDS=800;
         for(int command=1;command<=COMMANDS;++command)
-            source+=std::format("G1 F60 X{:.6f}\n",100.0+static_cast<double>(command)*0.001);
-        // Keep the planner occupied even when the first solve finishes
-        // before the rapid has accelerated past the observation point.
+            source+=std::format("G1 F60 X{:.6f}\n",static_cast<double>(command)*0.001);
+        // Hold NRT diagnostic delivery during the selected continuous route.
         std::atomic<bool> planning{}, observed{};
         ngc::MachineSessionManager worker;
         const auto authority = worker.state().authority;
@@ -3729,7 +3709,7 @@ G1 F60 X2
         auto sawMotionDuringPlanning = false;
         double previous = 0;
         for (int attempt = 0; attempt < 5000 && snapshot.status != ngc::SimulationStatus::Error
-                && snapshot.trajectoryPlanning.continuousHorizons == 0; ++attempt) {
+                && (!observed || snapshot.trajectoryPlanning.continuousHorizons == 0); ++attempt) {
             std::this_thread::sleep_for(std::chrono::milliseconds(1));
             const auto snapshotStarted = std::chrono::steady_clock::now();
             snapshot = worker.snapshot();
@@ -4437,11 +4417,11 @@ G1 F60 X2
         worker.join();
     }
 
-    void testSharedWindowPlayback(bool asynchronous = false) {
+    void testWindowPlayback(bool asynchronous = false) {
         ngc::MachineConfiguration configuration;
-        ngc::MachineSessionManager worker(configuration, ngc::SimulationWindowMode::Shared, {.enabled = asynchronous});
+        ngc::MachineSessionManager worker(configuration, {.enabled = asynchronous});
         const auto authority = worker.state().authority;
-        require(worker.powerOn(authority), "shared Simulation power on");
+        require(worker.powerOn(authority), "Simulation power on");
         ngc::EpochId previous = 0;
         for (const int multiplier : {1, 1000}) {
             worker.setTickMultiplier(multiplier);
@@ -4451,7 +4431,7 @@ G1 F60 X2
                 program += "X0.01\n";
             }
             program += "M5\nG1 X0.01\nM2\n";
-            require(worker.start(authority, {{program, "shared-playback.ngc"}}, ngc::ToolTable{}), "start shared playback");
+            require(worker.start(authority, {{program, "window-playback.ngc"}}, ngc::ToolTable{}), "start window playback");
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
             auto snapshot = worker.snapshot();
             while (snapshot.status != ngc::SimulationStatus::Error && std::chrono::steady_clock::now() < deadline
@@ -4461,9 +4441,9 @@ G1 F60 X2
             }
             const auto &stats = snapshot.trajectoryPlanning.windows;
             require(snapshot.status == ngc::SimulationStatus::Completed && stats.epoch > previous
-                    && stats.fence == ngc::EpochResult::Completed && !stats.liveTickets && stats.markers == moves + 1
-                    && stats.terminalRests + stats.exhaustedClosures == 2 && stats.completedChunks == stats.enteredChunks,
-                std::format("shared playback x{} epoch={} markers={} rests={} activations={} status={} activity={} error={}",
+                    && stats.fence == ngc::EpochResult::Completed && !stats.liveTickets && stats.markers == moves + 2
+                    && stats.terminalRests + stats.exhaustedClosures == 3 && stats.completedChunks == stats.enteredChunks,
+                std::format("window playback x{} epoch={} markers={} rests={} activations={} status={} activity={} error={}",
                     multiplier, stats.epoch, stats.markers, stats.terminalRests, stats.activations,
                     static_cast<int>(snapshot.status), snapshot.trajectoryDriverActivity, snapshot.error));
             previous = stats.epoch;
@@ -5744,19 +5724,6 @@ G1 F60 X2
                 "the final deferred retained section must meet its incoming blend directly");
     }
 
-    ngc::AxisPolynomialSpan linearSpan(const ngc::SpanId id, const double from, const double to,
-                                       const double duration) {
-        ngc::AxisPolynomialSpan span;
-        span.id = id;
-        span.duration = duration;
-        span.inverseDuration = 1.0 / duration;
-        span.inverseDurationSquared = span.inverseDuration * span.inverseDuration;
-        span.inverseDurationCubed = span.inverseDurationSquared * span.inverseDuration;
-        span.origin.x = from;
-        span.coefficients[0].x = to - from;
-        return span;
-    }
-
     void testProgramControlsRequireFreshAcknowledgement() {
         ngc::SimulationExecutor executor(0.001);
         ngc::ExecutorDemandController demand(executor);
@@ -5782,18 +5749,15 @@ G1 F60 X2
         const auto beforeMotion = executor.currentSnapshot();
         controller.service(beforeMotion, false);
 
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 7;
-        chunk.id = 11;
-        chunk.branch = 21;
-        require(chunk.normalMotion.push(linearSpan(100, 0.0, 1.0, 1.0))
-                    && chunk.stopTail.push(linearSpan(101, 1.0, 1.0, 0.005)),
-                "control fixture motion should fit");
-        chunk.branchState.position.x = 1.0;
-        chunk.stopState.position.x = 1.0;
-        require(executor.tryPublish(chunk) == ngc::PublishResult::Published, "motion should publish");
-        executor.advanceTick();
+        ngc::PreparedStandaloneCommand line{.epoch = 7, .sequence = 1, .command = {}, .displayGeometry = {}};
+        line.command.id = 1;
+        line.command.command = ngc::MoveLine{{}, {1, 0, 0, 0, 0, 0}, 60};
+        require(forward.tryPush(std::make_unique<ngc::PreparedStreamMessage>(std::move(line))), "motion should publish");
+        for (unsigned pass = 0; pass < 100 && executor.currentSnapshot().commanded.position.x == 0; ++pass) {
+            driver.serviceBackend();
+            driver.pumpOne([](const auto &, const auto &) {});
+            executor.advanceTick();
+        }
         require(executor.currentSnapshot().commanded.position.x > 0.0, "motion should have started");
         require(commands.tryPush(ngc::Stop{}), "stop should queue");
         controller.service(beforeMotion, false);
@@ -5801,7 +5765,9 @@ G1 F60 X2
                 "stale Held must not complete Stop or leave Run active");
         for (int i = 0; i < 5000 && controller.active(); ++i) {
             executor.advanceTick();
+            driver.serviceBackend();
             controller.service(executor.currentSnapshot(), false);
+            controller.observeDriverState();
         }
         require(controller.state() == ngc::ProgramExecutionState::StopComplete && controller.stoppedPosition(),
                 "controlled stop must converge");
@@ -5825,33 +5791,19 @@ G1 F60 X2
                 "a held snapshot preceding program end must not complete the epoch");
         executor.serviceImmediate();
         controller.service(executor.currentSnapshot(), false);
+        driver.serviceBackend();
+        controller.observeDriverState();
         require(controller.state() == ngc::ProgramExecutionState::Completed,
                 "a fresh Idle acknowledgement should release completion");
     }
 
     void testDelayedSnapshotReaderSeesCompletedMotion() {
         ngc::SimulationExecutor executor(0.001);
-        const auto submit = [&](const ngc::ControlRequest &request) {
-            require(executor.trySubmit(request) == ngc::SubmitResult::Submitted,
-                    "delayed snapshot reader setup should accept control");
-            executor.serviceImmediate();
-        };
-        submit(ngc::ResetRequest{1, 7});
-        submit(ngc::EnableRequest{2});
-
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 7;
-        chunk.id = 11;
-        chunk.branch = 21;
-        require(chunk.normalMotion.push(linearSpan(100, 0.0, 1.0, 0.025))
-                    && chunk.stopTail.push(linearSpan(101, 1.0, 1.0, 0.005)),
-                "delayed snapshot reader plan should fit");
-        chunk.branchState.position.x = 1.0;
-        chunk.stopState.position.x = 1.0;
-        require(executor.tryPublish(chunk) == ngc::PublishResult::Published,
-                "delayed snapshot reader plan should publish");
-        submit(ngc::StartRequest{3, chunk.epoch});
+        const auto chunk = ngc::test::packet(7, 11, 0, 1, 0.025, 0.005);
+        ngc::TrajectoryLimits limits;
+        limits.pathAcceleration = 10000;
+        limits.pathJerk = 5e6;
+        ngc::test::publish(executor, [&] { executor.serviceImmediate(); }, {chunk}, limits);
 
         // Simulate a reader descheduled until the entire batch has finished.
         for (int tick = 0; tick < 40; ++tick) {
@@ -5876,22 +5828,9 @@ G1 F60 X2
         require(backend.tryPublish(invalid) == ngc::PublishResult::Invalid,
                 "backend should reject an incomplete trajectory chunk");
 
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 7;
-        chunk.id = 11;
-        chunk.branch = 21;
-        require(chunk.normalMotion.push(linearSpan(100, 0.0, 1.0, 1.0)),
-                "test normal span should fit in a chunk");
-        auto stop = linearSpan(101, 1.0, 1.0, 0.25);
-        require(chunk.stopTail.push(stop), "test stop tail should fit in a chunk");
-        chunk.branchState.position.x = 1.0;
-        chunk.stopState.position.x = 1.0;
-
-        require(backend.tryPublish(chunk) == ngc::PublishResult::Published,
-                "NRT should publish a validated chunk without invoking execution");
-        require(backend.trySubmit(ngc::StartRequest { 1, 7 }) == ngc::SubmitResult::Submitted,
-                "NRT should submit control through its independent SPSC channel");
+        const auto chunk = ngc::test::packet(7, 11, 0, 1, 1);
+        require(backend.tryPublish(chunk) == ngc::PublishResult::Invalid, "ordinary ingress bypassed verification");
+        ngc::test::publishMock(backend, {chunk});
 
         backend.advance(0.5);
         ngc::ExecutionSnapshot snapshot;
@@ -5900,143 +5839,49 @@ G1 F60 X2
         requireNear(snapshot.commanded.position.x, 0.5, "mock RT backend should evaluate the timed polynomial");
 
         backend.runUntilIdle();
-        bool sawStopBranch = false;
-        bool sawHeld = false;
-        ngc::ExecutionEvent event;
-        while(backend.tryTakeEvent(event)) {
-            if(const auto *branch = std::get_if<ngc::BranchSelected>(&event)) {
-                sawStopBranch = branch->choice == ngc::BranchChoice::Stop;
+        bool completed = false;
+        bool held = false;
+        ngc::WindowEvent event;
+        while (backend.planningWindows()->tryTakeWindowEvent(event)) {
+            if (const auto *decision = std::get_if<ngc::WindowDecision>(&event.effect)) {
+                completed = decision->choice == ngc::WindowChoice::Complete;
             }
-            if(std::holds_alternative<ngc::BackendHeld>(event)) sawHeld = true;
+            if (const auto *rest = std::get_if<ngc::WindowRest>(&event.effect)) {
+                held = completed && !rest->supply && rest->commanded.velocity.length() == 0;
+            }
         }
-        require(sawStopBranch, "backend should irrevocably select its stop tail without a continuation");
-        require(sawHeld, "backend should report held only after completing the stop tail");
+        require(completed && held, "terminal route should report rest after its decision");
         const auto trajectory = backend.trajectorySnapshot();
-        require(trajectory.revision > 0 && trajectory.spans.size() == 2,
-                "normal and stop-tail execution should retain backend-calculated position buffers");
+        require(trajectory.revision > 0 && trajectory.spans.size() == 1,
+                "a terminal window should execute only its normal polynomial");
         require(trajectory.spans.front().positions.size() >= 2,
                 "mock diagnostics should retain backend-calculated positions");
         requireNear(trajectory.spans.front().positions.back().x, 1.0,
                     "mock diagnostics should end normal motion at its terminal position");
-        require(trajectory.spans.back().stopTail,
-                "mock diagnostics should distinguish the executed stop tail");
+        require(!trajectory.spans.back().stopTail, "the unused safety tail was executed");
     }
 
-    void testImmediateDrainFaultsWithStaleDescendants() {
+    void testRejectsStaleDescendantsBeforeActivation() {
         ngc::MockMotionBackend backend;
-        require(backend.trySubmit(ngc::ResetRequest { 1, 6 }) == ngc::SubmitResult::Submitted,
-                "stale-descendant test reset should publish");
-        require(backend.trySubmit(ngc::StartRequest { 2, 6 }) == ngc::SubmitResult::Submitted,
-                "stale-descendant test start should publish");
-        backend.advance(0.0);
-        ngc::ExecutionEvent event;
-        while (backend.tryTakeEvent(event)) { }
-
-        ngc::PlanChunk first;
-        first.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        first.epoch = 6;
-        first.id = 1;
-        first.branch = 1;
-        require(first.normalMotion.push(linearSpan(1, 0.0, 1.0, 0.01)),
-                "stale-descendant lead motion should fit");
-        require(first.stopTail.push(linearSpan(2, 1.0, 1.0, 1e-6)),
-                "stale-descendant lead stop tail should fit");
-        first.branchState.position.x = 1.0;
-        first.stopState.position.x = 1.0;
-
-        auto stale = first;
-        stale.id = 2;
-        stale.predecessorBranch = 999;
-        stale.branch = 2;
-        stale.normalMotion[0] = linearSpan(3, 1.0, 2.0, 0.01);
-        stale.branchState.position.x = 2.0;
-        stale.stopState.position.x = 2.0;
-        require(stale.markers.push({ 200, 0, 0.0 }),
-                "rejected stale-descendant marker should fit");
-
-        auto staleBehindIt = stale;
-        staleBehindIt.id = 3;
-        staleBehindIt.predecessorBranch = 2;
-        staleBehindIt.branch = 3;
-        staleBehindIt.normalMotion[0] = linearSpan(4, 2.0, 3.0, 0.01);
-        staleBehindIt.branchState.position.x = 3.0;
-        staleBehindIt.stopState.position.x = 3.0;
-        staleBehindIt.markers[0].id = 300;
-
-        require(backend.tryPublish(first) == ngc::PublishResult::Published,
-                "stale-descendant lead chunk should publish");
-        require(backend.tryPublish(stale) == ngc::PublishResult::Published,
-                "mismatched stale descendant should publish");
-        require(backend.tryPublish(staleBehindIt) == ngc::PublishResult::Published,
-                "a second stale descendant should queue behind the mismatched chunk");
-
-        const auto started = std::chrono::steady_clock::now();
-        backend.runUntilIdle();
-        const auto elapsed = std::chrono::duration<double>(
-            std::chrono::steady_clock::now() - started).count();
-
-        require(elapsed < 0.1,
-                "immediate draining must not spin while held with stale queued descendants");
-        bool rejectedStale = false;
-        bool selectedStop = false;
-        bool faulted = false;
-        bool acceptedStale = false;
-        bool emittedStaleMarker = false;
-        while (backend.tryTakeEvent(event)) {
-            if (const auto *rejected = std::get_if<ngc::ChunkRejected>(&event)) {
-                rejectedStale = rejectedStale || rejected->chunk == stale.id;
-            } else if (const auto *branch = std::get_if<ngc::BranchSelected>(&event)) {
-                selectedStop = selectedStop || (branch->choice == ngc::BranchChoice::Stop
-                    && branch->branch == first.branch);
-            } else if (const auto *accepted = std::get_if<ngc::ChunkAccepted>(&event)) {
-                acceptedStale = acceptedStale || accepted->chunk == stale.id
-                    || accepted->chunk == staleBehindIt.id;
-            } else if (const auto *marker = std::get_if<ngc::ExecutionMarkerReached>(&event)) {
-                emittedStaleMarker = emittedStaleMarker || marker->marker == 200
-                    || marker->marker == 300;
-            } else if (const auto *fault = std::get_if<ngc::BackendFault>(&event)) {
-                faulted = faulted
-                    || fault->code
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT;
-            }
-        }
-        require(rejectedStale && selectedStop && faulted,
-                "a mismatched continuation should fault after its predecessor stop tail");
-        require(!acceptedStale && !emittedStaleMarker,
-                "stale descendants must not execute or emit presentation markers");
-
+        auto first = ngc::test::packet(6, 1, 0, 1, 1);
+        auto stale = ngc::test::packet(6, 2, 1, 2, 1);
+        auto child = ngc::test::packet(6, 3, 2, 3, 1);
+        first.stopTailPolicy = stale.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        child.predecessorBranch = stale.branch;
+        ngc::test::publishMock(backend, {first, stale, child}, {}, ngc::PlanningWindowPool::Status::Invalid);
+        backend.advance(1);
         ngc::ExecutionSnapshot snapshot;
-        ngc::ExecutionSnapshot latest;
-        while (backend.tryTakeSnapshot(snapshot)) {
-            latest = snapshot;
-        }
-        require(latest.state == ngc::BackendState::Faulted
-                    && latest.faultCode
-                        == ngc::PLAN_CONTINUATION_DISCONTINUITY_FAULT
-                    && latest.activeChunk == first.id
-                    && latest.queuedExecutionItems == 0,
-                "continuation fault should abandon every stale descendant");
-        requireNear(latest.commanded.position.x, 1.0,
-                    "immediate draining must stop at the lead chunk's proved stop state");
+        ngc::WindowEvent event;
+        require(backend.tryTakeSnapshot(snapshot) && snapshot.commanded.position.x == 0 && !snapshot.activeChunk
+                && !snapshot.queuedExecutionItems && !backend.planningWindows()->tryTakeWindowEvent(event),
+                "rejected descendants must not expose even the leading packet");
     }
 
     void testMockBackendEmitsOrderedInSpanExecutionMarkers() {
         ngc::MockMotionBackend backend;
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 8;
-        chunk.id = 12;
-        chunk.branch = 22;
-        require(chunk.normalMotion.push(
-                    linearSpan(110, 0.0, 1.0, 1.0))
-                && chunk.normalMotion.push(
-                    linearSpan(111, 1.0, 2.0, 1.0)),
-                "execution-marker test normal spans should fit");
-        auto stop = linearSpan(112, 2.0, 2.0, 1e-6);
-        require(chunk.stopTail.push(stop),
-                "execution-marker test stop tail should fit");
-        chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[1]);
-        chunk.stopState.position.x = 2.0;
+        auto chunk = ngc::test::packet(8, 56, 0, 2, 1);
+        chunk.normalMotion[0] = ngc::test::smooth(110, 0, 1, 1);
+        require(chunk.normalMotion.push(ngc::test::smooth(111, 1, 2, 1)), "marker motion should fit");
         const std::array markers{
             ngc::ExecutionMarker{1, 0, 0.0},
             ngc::ExecutionMarker{2, 0, 0.25},
@@ -6052,20 +5897,16 @@ G1 F60 X2
 
         auto unordered = chunk;
         std::swap(unordered.markers[1], unordered.markers[4]);
-        require(backend.tryPublish(unordered) == ngc::PublishResult::Invalid,
-                "backend should reject unordered execution markers");
-        require(backend.tryPublish(chunk) == ngc::PublishResult::Published,
-                "backend should accept ordered in-span execution markers");
-        require(backend.trySubmit(ngc::StartRequest{1, 8})
-                    == ngc::SubmitResult::Submitted,
-                "execution-marker test should submit start");
+        ngc::MockMotionBackend invalid;
+        ngc::test::publishMock(invalid, {unordered}, {}, ngc::PlanningWindowPool::Status::Invalid);
+        ngc::test::publishMock(backend, {chunk});
 
         const auto takeMarkers = [&] {
             std::vector<ngc::ExecutionMarkerReached> result;
-            ngc::ExecutionEvent event;
-            while (backend.tryTakeEvent(event)) {
+            ngc::WindowEvent event;
+            while (backend.planningWindows()->tryTakeWindowEvent(event)) {
                 if (const auto *marker =
-                        std::get_if<ngc::ExecutionMarkerReached>(&event)) {
+                        std::get_if<ngc::ExecutionMarkerReached>(&event.effect)) {
                     result.push_back(*marker);
                 }
             }
@@ -6211,36 +6052,25 @@ G1 F60 X2
                 "packet marker arrays should retain every prepared activation");
 
         ngc::MockMotionBackend backend({}, limits);
-        for (const auto &packet : (*planned)->chunks) {
-            require(backend.tryPublish(packet)
-                        == ngc::PublishResult::Published,
-                    "mock backend should accept every dependent continuous "
-                    "packet");
-        }
-        require(backend.trySubmit(ngc::StartRequest{
-                    (*planned)->chunks.front().id,
-                    (*planned)->chunks.front().epoch,
-                }) == ngc::SubmitResult::Submitted,
-                "marker-bound continuous execution should start");
-
+        ngc::test::publishMock(backend, (*planned)->chunks, limits);
         backend.runUntilIdle();
         std::vector<ngc::ExecutionMarkerId> reachedMarkers;
         auto intermediateStops = std::size_t{0};
         auto faults = std::size_t{0};
-        ngc::ExecutionEvent event;
-        while (backend.tryTakeEvent(event)) {
-            if (const auto *marker =
-                    std::get_if<ngc::ExecutionMarkerReached>(&event)) {
+        ngc::WindowEvent event;
+        while (backend.planningWindows()->tryTakeWindowEvent(event)) {
+            if (const auto *marker = std::get_if<ngc::ExecutionMarkerReached>(&event.effect)) {
                 reachedMarkers.push_back(marker->marker);
-            } else if (const auto *branch =
-                           std::get_if<ngc::BranchSelected>(&event);
-                       branch && branch->choice == ngc::BranchChoice::Stop
-                       && branch->branch
-                           != (*planned)->chunks.back().branch) {
-                ++intermediateStops;
-            } else if (std::holds_alternative<ngc::BackendFault>(event)) {
-                ++faults;
+            } else if (const auto *decision = std::get_if<ngc::WindowDecision>(&event.effect)) {
+                if (decision->choice != (decision->branch == (*planned)->chunks.back().branch
+                        ? ngc::WindowChoice::Complete : ngc::WindowChoice::Internal)) {
+                    ++intermediateStops;
+                }
             }
+        }
+        ngc::ExecutionEvent service;
+        while (backend.tryTakeEvent(service)) {
+            faults += std::holds_alternative<ngc::BackendFault>(service);
         }
 
         require(reachedMarkers == expectedMarkers,
@@ -6258,33 +6088,17 @@ G1 F60 X2
         ngc::MockMotionBackend backend(
             ngc::FeedHoldConfiguration { 2.0, 10.0 }, limits);
 
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 17;
-        chunk.id = 31;
-        chunk.branch = 41;
-        require(chunk.normalMotion.push(linearSpan(201, 0.0, 10.0, 10.0)),
-                "feed-hold test normal span should fit");
-        auto stop = linearSpan(202, 10.0, 10.0, 1e-6);
-        require(chunk.stopTail.push(stop), "feed-hold test stop tail should fit");
-        chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[0]);
-        chunk.stopState.position.x = 10.0;
-        require(chunk.markers.push({7, 0, 0.2}),
-                "feed-hold execution marker should fit");
-
-        require(backend.tryPublish(chunk) == ngc::PublishResult::Published,
-                "feed-hold test chunk should publish");
-        require(backend.trySubmit(ngc::StartRequest { 1, 17 }) == ngc::SubmitResult::Submitted,
-                "feed-hold test should submit start");
+        auto chunk = ngc::test::packet(17, 31, 0, 10, 10);
+        require(chunk.markers.push({7, 0, 0.2}), "feed-hold execution marker should fit");
+        ngc::test::publishMock(backend, {chunk}, limits);
         backend.advanceTick(0.5, true);
         ngc::ExecutionSnapshot snapshot;
         while(backend.tryTakeSnapshot(snapshot)) { }
         const auto holdStart = snapshot.commanded;
-        requireNear(holdStart.position.x, 0.5,
+        requireNear(holdStart.position.x, 0.01158125,
                     "feed hold should begin from the currently executed position");
 
-        require(backend.trySubmit(ngc::FeedHoldRequest { 2 }) == ngc::SubmitResult::Submitted,
-                "feed-hold request should fit in the control channel");
+        ngc::test::request(backend, 2, 17, ngc::ExecutorDemandMode::FeedHold);
         bool sawHolding = false;
         bool sawVelocityReduction = false;
         for(int tick = 0; tick < 5000 && snapshot.state != ngc::BackendState::Held; ++tick) {
@@ -6318,10 +6132,12 @@ G1 F60 X2
         while(backend.tryTakeEvent(event)) {
             if(const auto *held = std::get_if<ngc::BackendHeld>(&event))
                 sawFeedHeld = held->reason == ngc::BackendHoldReason::FeedHold;
-            if(const auto *branch = std::get_if<ngc::BranchSelected>(&event))
-                selectedStopTail = branch->choice == ngc::BranchChoice::Stop;
+        }
+        ngc::WindowEvent window;
+        while (backend.planningWindows()->tryTakeWindowEvent(window)) {
+            selectedStopTail |= std::holds_alternative<ngc::WindowDecision>(window.effect);
             if (const auto *marker =
-                    std::get_if<ngc::ExecutionMarkerReached>(&event)) {
+                    std::get_if<ngc::ExecutionMarkerReached>(&window.effect)) {
                 markerReachedBeforeResume =
                     markerReachedBeforeResume || marker->marker == 7;
             }
@@ -6334,8 +6150,7 @@ G1 F60 X2
                 "trajectory cursor");
 
         const auto heldPosition = snapshot.commanded.position.x;
-        require(backend.trySubmit(ngc::ResumeRequest { 3, 17 }) == ngc::SubmitResult::Submitted,
-                "held normal motion should accept a resume request");
+        ngc::test::request(backend, 3, 17, ngc::ExecutorDemandMode::Run);
         bool sawResumeAcceleration = false;
         bool resumeAccepted = false;
         auto markerReachCount = 0U;
@@ -6353,17 +6168,16 @@ G1 F60 X2
                 require(std::abs(snapshot.commanded.acceleration.x) <= 4.0 + 1e-8,
                         "feed resume should preserve the configured X acceleration limit");
             }
-            while(backend.tryTakeEvent(event)) {
-                if(const auto *completed = std::get_if<ngc::RequestCompleted>(&event))
-                    if(completed->request == 3) resumeAccepted = completed->succeeded;
+            while(backend.planningWindows()->tryTakeWindowEvent(window)) {
                 if (const auto *marker =
-                        std::get_if<ngc::ExecutionMarkerReached>(&event)) {
+                        std::get_if<ngc::ExecutionMarkerReached>(&window.effect)) {
                     if (marker->marker == 7) {
                         ++markerReachCount;
                     }
                 }
             }
         }
+        resumeAccepted = snapshot.demandAccepted && snapshot.acknowledgedDemandGeneration == 3;
         require(resumeAccepted, "backend should acknowledge feed resume");
         require(sawResumeAcceleration,
                 "feed resume should accelerate through an intermediate execution rate");
@@ -6374,9 +6188,9 @@ G1 F60 X2
                 "feed resume should advance along the retained normal branch");
         for (auto tick = 0; tick < 5000 && markerReachCount == 0; ++tick) {
             backend.advanceTick(0.001, true);
-            while (backend.tryTakeEvent(event)) {
+            while (backend.planningWindows()->tryTakeWindowEvent(window)) {
                 if (const auto *marker =
-                        std::get_if<ngc::ExecutionMarkerReached>(&event)) {
+                        std::get_if<ngc::ExecutionMarkerReached>(&window.effect)) {
                     if (marker->marker == 7) {
                         ++markerReachCount;
                     }
@@ -6407,44 +6221,17 @@ G1 F60 X2
         ngc::MockMotionBackend backend(
             ngc::FeedHoldConfiguration { 2.0, 10.0 }, limits);
 
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 27;
-        chunk.id = 51;
-        chunk.branch = 61;
-        require(chunk.normalMotion.push(linearSpan(301, 0.0, 10.0, 10.0)),
-                "controlled-stop normal span should fit");
-        require(chunk.stopTail.push(linearSpan(302, 10.0, 10.0, 1e-6)),
-                "controlled-stop tail should fit");
-        chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[0]);
-        chunk.stopState.position.x = 10.0;
-
-        ngc::PlanChunk queued;
-        queued.epoch = chunk.epoch;
-        queued.id = 52;
+        auto chunk = ngc::test::packet(27, 51, 0, 10, 10);
+        auto queued = ngc::test::packet(27, 52, 10, 20, 10);
+        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
         queued.predecessorBranch = chunk.branch;
-        queued.branch = 62;
-        require(queued.normalMotion.push(linearSpan(303, 10.0, 20.0, 10.0)),
-                "controlled-stop queued span should fit");
-        require(queued.stopTail.push(linearSpan(304, 20.0, 20.0, 1e-6)),
-                "controlled-stop queued tail should fit");
-        queued.branchState = ngc::executionSpanEnd(queued.normalMotion[0]);
-        queued.stopState.position.x = 20.0;
-
-        require(backend.tryPublish(chunk) == ngc::PublishResult::Published
-                    && backend.tryPublish(queued) == ngc::PublishResult::Published,
-                "controlled-stop horizon should publish");
-        require(backend.trySubmit(ngc::StartRequest { 1, chunk.epoch })
-                    == ngc::SubmitResult::Submitted,
-                "controlled-stop test should submit start");
+        ngc::test::publishMock(backend, {chunk, queued}, limits);
         backend.advanceTick(0.5, true);
 
         ngc::ExecutionSnapshot snapshot;
         while (backend.tryTakeSnapshot(snapshot)) { }
         const auto stopStart = snapshot.commanded;
-        require(backend.trySubmit(ngc::ControlledStopRequest { 2 })
-                    == ngc::SubmitResult::Submitted,
-                "controlled-stop request should fit in the control channel");
+        ngc::test::request(backend, 2, 27, ngc::ExecutorDemandMode::Stop);
 
         bool sawHolding = false;
         for (auto tick = 0; tick < 5000
@@ -6468,34 +6255,21 @@ G1 F60 X2
         require(snapshot.queuedExecutionItems == 0,
                 "controlled stop should discard the unpublished execution horizon at rest");
 
-        bool accepted = false;
+        const bool accepted = snapshot.demandAccepted && snapshot.acknowledgedDemandGeneration == 2;
         bool sawControlledStop = false;
         ngc::ExecutionEvent event;
         while (backend.tryTakeEvent(event)) {
-            if (const auto *completed = std::get_if<ngc::RequestCompleted>(&event)) {
-                if (completed->request == 2) {
-                    accepted = completed->succeeded;
-                }
-            } else if (const auto *held = std::get_if<ngc::BackendHeld>(&event)) {
-                sawControlledStop =
-                    held->reason == ngc::BackendHoldReason::ControlledStop;
+            if (const auto *held = std::get_if<ngc::BackendHeld>(&event)) {
+                sawControlledStop = held->reason == ngc::BackendHoldReason::ControlledStop;
             }
         }
         require(accepted && sawControlledStop,
                 "controlled stop should acknowledge its request and identify completion");
 
-        require(backend.trySubmit(ngc::ResumeRequest { 3, chunk.epoch })
-                    == ngc::SubmitResult::Submitted,
-                "post-stop resume should fit for rejection testing");
-        backend.advanceTick(0.0, true);
-        bool resumeRejected = false;
-        while (backend.tryTakeEvent(event)) {
-            if (const auto *completed = std::get_if<ngc::RequestCompleted>(&event)) {
-                if (completed->request == 3) {
-                    resumeRejected = !completed->succeeded;
-                }
-            }
-        }
+        ngc::test::request(backend, 3, 27, ngc::ExecutorDemandMode::Run);
+        backend.advanceTick(0, true);
+        const bool resumeRejected = backend.tryTakeSnapshot(snapshot)
+            && snapshot.acknowledgedDemandGeneration == 3 && !snapshot.demandAccepted;
         require(resumeRejected,
                 "controlled stop should permanently reject resume for the abandoned epoch");
     }
@@ -6526,22 +6300,8 @@ G1 F60 X2
             controller.observeBackendEvent(event);
         });
 
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = epoch;
-        chunk.id = 61;
-        chunk.branch = 71;
-        require(chunk.normalMotion.push(
-                    linearSpan(401, 0.0, 10.0, 10.0)),
-                "failure-stop normal span should fit");
-        require(chunk.stopTail.push(
-                    linearSpan(402, 10.0, 10.0, 1e-6)),
-                "failure-stop terminal span should fit");
-        chunk.branchState.position.x = 10.0;
-        chunk.stopState.position.x = 10.0;
-        require(backend.tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "failure-stop motion should publish");
+        require(backend.tryPublish(ngc::test::serviceProbe(epoch, 61, 10)) == ngc::PublishResult::Published,
+                "failure-stop approach should publish");
         backend.advanceTick(0.25, true);
 
         ngc::ExecutionSnapshot snapshot;
@@ -6588,6 +6348,7 @@ G1 F60 X2
                 }
             });
             controller.service(snapshot, false);
+            controller.observeDriverState();
         }
 
         require(sawControlledStop && waitedForSnapshot,
@@ -7425,41 +7186,20 @@ G1 F60 X2
 
     void testMockBackendAdvancesOneFixedServoTick() {
         ngc::MockMotionBackend backend;
-        ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-        chunk.epoch = 31;
-        chunk.id = 1;
-        chunk.branch = 1;
-        require(chunk.normalMotion.push(linearSpan(1,0.0,1.0,0.01)),
-                "fixed-tick test motion should fit in its chunk");
-        require(chunk.stopTail.push(linearSpan(2, 1.0, 1.0, 1e-6)),
-                "fixed-tick test stop tail should fit in its chunk");
-        chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[0]);
-        chunk.stopState.position.x = 1.0;
-        require(backend.tryPublish(chunk) == ngc::PublishResult::Published,
-                "fixed-tick test chunk should publish");
-        ngc::PlanChunk continuation;
-        continuation.epoch=31;
-        continuation.id=2;
-        continuation.predecessorBranch=1;
-        continuation.branch=2;
-        require(continuation.normalMotion.push(linearSpan(3,1.0,3.0,0.02)),
-                "fixed-tick continuation should fit in its chunk");
-        require(continuation.stopTail.push(linearSpan(4,3.0,3.0,0.005)),
-                "fixed-tick continuation stop tail should fit in its chunk");
-        continuation.branchState =
-            ngc::executionSpanEnd(continuation.normalMotion[0]);
-        continuation.stopState.position.x=3.0;
-        require(backend.tryPublish(continuation)==ngc::PublishResult::Published,
-                "fixed-tick continuation should publish");
-        require(backend.trySubmit(ngc::StartRequest { 1, 31 }) == ngc::SubmitResult::Submitted,
-                "fixed-tick test backend should start");
+        auto chunk = ngc::test::packet(31, 1, 0, 1, 0.01, 1e-6);
+        auto continuation = ngc::test::packet(31, 2, 1, 3, 0.02);
+        continuation.predecessorBranch = chunk.branch;
+        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        ngc::TrajectoryLimits limits;
+        limits.pathAcceleration = 1e5;
+        limits.pathJerk = 1e8;
+        ngc::test::publishMock(backend, {chunk, continuation}, limits);
 
         backend.advanceTick(0.001, true);
         ngc::ExecutionSnapshot snapshot;
         while(backend.tryTakeSnapshot(snapshot)) { }
-        requireNear(snapshot.commanded.position.x, 0.1,
-                    "one 1 ms servo tick should advance one tenth of a 10 ms linear span");
+        requireNear(snapshot.commanded.position.x, 0.00856,
+                    "one 1 ms servo tick should evaluate a 10 ms quintic at parameter 0.1");
         requireNear(snapshot.activeNormalMotionRemainingSeconds,0.009,
                     "backend status should report the active normal-motion remainder");
         requireNear(snapshot.queuedNormalMotionSeconds,0.02,
@@ -7485,38 +7225,18 @@ G1 F60 X2
                 "continuation activation should decrement the queued item count");
 
         ngc::MockMotionBackend jerkBackend;
-        ngc::PlanChunk jerkChunk;
-        jerkChunk.epoch=32;
-        jerkChunk.id=2;
-        jerkChunk.branch=2;
-        ngc::AxisPolynomialSpan cubic;
-        cubic.id=3;
-        cubic.duration=1.0;
-        cubic.inverseDuration=1.0;
-        cubic.inverseDurationSquared=1.0;
-        cubic.inverseDurationCubed=1.0;
-        cubic.coefficients[2].x = 1.0;
-        require(jerkChunk.normalMotion.push(cubic),
-                "jerk telemetry cubic should fit in its chunk");
-        require(jerkChunk.stopTail.push(linearSpan(4,1.0,1.0,1e-6)),
-                "jerk telemetry stop tail should fit in its chunk");
-        jerkChunk.branchState = ngc::executionSpanEnd(cubic);
-        jerkChunk.stopState.position.x=1.0;
-        require(jerkBackend.tryPublish(jerkChunk)==ngc::PublishResult::Published,
-                "jerk telemetry chunk should publish");
-        require(jerkBackend.trySubmit(ngc::StartRequest{2,32})==ngc::SubmitResult::Submitted,
-                "jerk telemetry backend should start");
+        ngc::test::publishMock(jerkBackend, {ngc::test::packet(32, 2, 0, 1, 1)});
         jerkBackend.advanceTick(0.1,true);
-        requireNear(jerkBackend.currentProgramJerkMagnitude(),6.0,
+        requireNear(jerkBackend.currentProgramJerkMagnitude(),27.6,
                     "mock presentation telemetry should report analytic active-span jerk");
         const auto jerkSamples=jerkBackend.takeExecutedJerkSamples();
         require(jerkSamples.size()==100,
                 std::format("mock jerk diagnostics should retain every calculated servo position (got {})",
                             jerkSamples.size()));
-        requireNear(jerkSamples.back().position.x,0.001,
+        requireNear(jerkSamples.back().position.x,0.00856,
                     "mock jerk diagnostic should use the backend-calculated position");
-        requireNear(jerkSamples.front().magnitude,6.0,
-                    "mock jerk diagnostic should retain the active cubic jerk");
+        requireNear(jerkSamples.front().magnitude,59.64036,
+                    "mock jerk diagnostic should retain the active quintic jerk");
         require(jerkBackend.takeExecutedJerkSamples().empty(),
                 "taking mock jerk diagnostics should consume the incremental samples");
     }
@@ -9197,19 +8917,10 @@ G1 F60 X2
     void testMockDiagnosticPositionsFollowServoPeriod() {
         const auto positionsAtPeriod = [](const double period) {
             ngc::MockMotionBackend backend;
-            ngc::PlanChunk chunk;
-            chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
-            chunk.epoch = 4;
-            chunk.id = 8;
-            chunk.branch = 12;
-            require(chunk.normalMotion.push(linearSpan(20, 0.0, 1.0, 0.1)),
-                    "diagnostic normal span should fit in a chunk");
-            require(chunk.stopTail.push(linearSpan(21, 1.0, 1.0, 0.01)),
-                    "diagnostic stop span should fit in a chunk");
-            require(backend.trySubmit(ngc::StartRequest { 1, 4 }) == ngc::SubmitResult::Submitted,
-                    "diagnostic start request should publish");
-            require(backend.tryPublish(chunk) == ngc::PublishResult::Published,
-                    "diagnostic chunk should publish");
+            ngc::TrajectoryLimits limits;
+            limits.pathAcceleration = 1000;
+            limits.pathJerk = 1e5;
+            ngc::test::publishMock(backend, {ngc::test::packet(4, 8, 0, 1, 0.1, 0.01)}, limits);
             backend.runUntilIdle(period);
             const auto trajectory = backend.trajectorySnapshot();
             require(!trajectory.spans.empty(), "mock backend should retain calculated position buffers");
@@ -10007,8 +9718,8 @@ int main() {
         testMdiToolChangeUsesAutoloadPrograms();
         testMachineSessionManagerPersistsSimulationAcrossPowerCycle();
         testNormalProgramStartsAtRetainedBackendPosition();
-        testSharedWindowPlayback();
-        testSharedWindowPlayback(true);
+        testWindowPlayback();
+        testWindowPlayback(true);
         testSimulationProgramElapsedTimeIsPlaybackSpeedIndependent();
         testInterpreterStatusMessagesPreserveOrder();
         testAlertAndM0RequireExplicitProgramResume();
@@ -10041,7 +9752,7 @@ int main() {
         testSpscChannelIsBoundedAndOrdered();
         testOwningSpscChannelTransfersMoveOnlyValues();
         testMockMotionBackendUsesProductionTransportContract();
-        testImmediateDrainFaultsWithStaleDescendants();
+        testRejectsStaleDescendantsBeforeActivation();
         testMockBackendEmitsOrderedInSpanExecutionMarkers();
         testContinuousMarkerBoundPacketsExecuteWithoutIntermediateStops();
         testJogControlUsesBoundedBackendTransport();

@@ -118,9 +118,9 @@
 --- a/tools/ngc_simulation_diagnostic.cpp
 +++ b/tools/ngc_simulation_diagnostic.cpp
 @@ -93,6 +93,8 @@
-     std::println("METRIC singleSeconds={} singlePlanned={} shared={}",
+     std::println("METRIC singleSeconds={} singlePlanned={} registered={}",
          p.totalPlanningSeconds - p.totalContinuousHorizonSeconds - p.rollingSearchSeconds,
-         p.plannedDuration - (w.epoch ? 0 : planning.normal.seconds), w.epoch != 0);
+         p.plannedDuration - w.normalSeconds, w.epoch != 0);
 +    std::println("METRIC forward={} sources={} slices={}", finalSnapshot.geometryStream.forwardQueueHighWater,
 +        finalSnapshot.geometryStream.retainedSourceHighWater, finalSnapshot.geometryStream.slicesPublished);
      planning.normal.report("normal");

@@ -8,7 +8,7 @@ root = Path.cwd()
 parser = argparse.ArgumentParser(description=__doc__)
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--latency", action="store_true", help="build the Linux Phase 7.3 control diagnostic")
-mode.add_argument("--phase7", action="store_true", help="build the paired Linux Simulation diagnostic")
+mode.add_argument("--phase7", action="store_true", help="build the synchronous Simulation diagnostic under build/phase7")
 mode.add_argument("--trace", action="store_true", help="Phase 7 with branch and sample growth probes")
 mode.add_argument("--history", action="store_true", help="Phase 7 trace with prepared history accounting")
 mode.add_argument("--payload", action="store_true", help="Phase 7 trace with executable payload probes")
@@ -16,8 +16,7 @@ parser.add_argument("--private-tempo", action="store_true", help="copy the PathT
 parser.add_argument("--directory", help="fresh directory name under build")
 args = parser.parse_args()
 trace = args.trace or args.history or args.payload
-phase7 = args.phase7 or trace
-base = "phase7" if phase7 else "atomic"
+base = "phase7" if args.phase7 else "atomic"
 if trace:
     base = "phase7-history" if args.history else "phase7-trace"
 if args.payload:
@@ -30,7 +29,7 @@ for name in ("src", "tools", "tests"):
     shutil.copytree(name, dest / name, ignore=shutil.ignore_patterns("SimulationBenchmark.h"))
 shutil.copyfile("1002_3d.ngc", dest / "1002_3d.ngc")
 
-if phase7:
+if not args.latency:
     shutil.copyfile("tools/SimulationBenchmark.h", dest / "src/include/SimulationBenchmark.h")
     shutil.copyfile("tools/atomic_planning_phase7.cpp", dest / "tools/ngc_simulation_diagnostic.cpp")
 
@@ -47,9 +46,7 @@ for name in ("glfw", "tomlplusplus", "path_tempo"):
         continue
     cmake = cmake.replace(f"add_subdirectory({name}", f'add_subdirectory("{root.as_posix()}/{name}" {name}')
 (dest / "CMakeLists.txt").write_text(cmake)
-patches = ["phase7"] if phase7 else ["trace"]
-if args.latency:
-    patches = ["latency"]
+patches = ["latency" if args.latency else "phase7"]
 if trace:
     patches.append("phase7_trace")
 if args.history:

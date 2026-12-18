@@ -11,7 +11,7 @@ int main(int argc, char **argv) {
     using namespace ngc;
     using namespace std::chrono_literals;
     using namespace std::string_view_literals;
-    if (argc != 6) {
+    if (argc != 6 || (argv[2] != "sync"sv && argv[2] != "worker"sv && argv[2] != "peer"sv && argv[2] != "peerworker"sv)) {
         return 2;
     }
 
@@ -37,14 +37,14 @@ int main(int argc, char **argv) {
     std::atomic<bool> starve{target == "supply"};
     std::unique_ptr<MachineSessionManager> host;
     if (machine) {
-        host = std::make_unique<MachineSessionManager>(SharedMachinePeerForTesting{
+        host = std::make_unique<MachineSessionManager>(MachinePeerForTesting{
             .executable = std::filesystem::absolute("../bin/ngc_ipc_test_peer.exe"),
             .deferPlanningAfterCommit = [&] { return starve.load(); },
             .worker = options
         }, config);
     } else {
         config.machineExecutor.reset();
-        host = std::make_unique<MachineSessionManager>(config, argv[2] == "legacy"sv ? SimulationWindowMode::Legacy : SimulationWindowMode::Shared, options);
+        host = std::make_unique<MachineSessionManager>(config, options);
     }
     auto &worker = *host;
     const auto authority = machine ? worker.selectControlTarget(MachineControlTarget::Machine).value() : worker.state().authority;
@@ -106,7 +106,7 @@ int main(int argc, char **argv) {
                 || (target == "initial" && (solve == 1 || solve == 4))
                 || (target == "ended" && solve == 4)
                 || ((target == "busy" || target == "outside") && !solve && speed > 0
-                    && (argv[1] != "100k.nc"sv || snapshot.trajectoryPlanning.windows.commits >= 12 || (argv[2] == "legacy"sv && snapshot.servoTicks > 15000)))
+                    && (argv[1] != "100k.nc"sv || snapshot.trajectoryPlanning.windows.commits >= 12))
                 || (target == "moving" && solve == 2 && speed > 0)
                 || (target == "relief" && solve == 2 && speed > 0.4)
                 || ((target == "obsolete" || target == "single") && solve == 2 && (route == 2 || route == 4))

@@ -90,6 +90,7 @@ namespace ngc {
         WindowPlanningCoordinator m_coordinator;
         WindowExecutionAccounting m_accounting;
         EpochId m_epoch;
+        Pool::Cursor m_retired{};
         std::optional<Upload> m_upload;
         bool m_pending = false;
         bool m_ended = false;
@@ -143,11 +144,12 @@ namespace ngc {
             return !m_protection && !m_ended && !m_pending && !m_upload && !m_coordinator.candidate() && !m_coordinator.recovery()
                 && !m_restartSubmitted && !m_abandoning;
         }
-        bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Legacy && m_coordinator.ready(); }
+        bool finished() const { return m_leaving && m_backend.ownership() == WindowOwnership::Service && m_coordinator.ready(); }
         bool supplyHeld() const { return m_accounting.rest() && m_accounting.rest()->supply; }
         bool canInspectHeldEnd() const {
             return m_heldAtRest && canRead() && !m_leaving && !m_error && m_coordinator.emptyAtRest();
         }
+        Pool::Cursor retiredCursor() const { return m_retired; }
         bool uploading() const { return m_upload.has_value(); }
         const auto &error() const { return m_error; }
         std::string activity() const;

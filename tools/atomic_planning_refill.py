@@ -10,7 +10,7 @@ parser.add_argument("--first", type=int, default=100)
 parser.add_argument("--repeat", type=int, default=8)
 args = parser.parse_args()
 args.output.mkdir(parents=True)
-cases = [("base", "worker"), ("poll", "worker"), ("wake", "worker"), ("poll", "shared")]
+cases = [("base", "worker"), ("poll", "worker"), ("wake", "worker"), ("poll", "sync")]
 for trial in range(args.repeat):
     for variant, mode in cases:
         root = getattr(args, variant).resolve()

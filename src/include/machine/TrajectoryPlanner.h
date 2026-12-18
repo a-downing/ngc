@@ -96,6 +96,7 @@ namespace ngc {
     };
 
     struct PlannedExecution {
+        std::shared_ptr<const ContinuousTrajectoryPlan> diagnostic;
         MachineCommand command;
         TrajectoryPlanningMetadata metadata;
         std::vector<ExecutionItem> items;
@@ -128,7 +129,7 @@ namespace ngc {
               activations(std::move(activationValues)), completesThrough(std::move(coverage)) { }
     };
 
-    // NRT observations for a shared epoch. No plan or presentation ownership.
+    // NRT observations for a program epoch. No plan or presentation ownership.
     struct WindowExecutionDiagnostics {
         EpochId epoch = 0;
         ContinuousChainId chain = 0;
@@ -783,7 +784,7 @@ namespace ngc {
             return {};
         }
 
-        static std::expected<void, std::string> verifyContinuousNormalMotion(const PlanChunk &chunk, const TrajectoryLimits &limits, double servoPeriod) {
+        static std::expected<void, std::string> verifyNormalMotion(const PlanChunk &chunk, const TrajectoryLimits &limits, double servoPeriod, ExecutionPolynomialDegree degree = ExecutionPolynomialDegree::Quintic) {
             if(chunk.normalMotion.size==0)
                 return std::unexpected("continuous plan has no normal motion");
             std::optional<std::tuple<std::uint32_t, double,
@@ -807,9 +808,8 @@ namespace ngc {
             SpanId previousSpan=0;
             std::size_t spanIndex=0;
             for(const auto &span:chunk.normalMotion) {
-                if (span.degree != ExecutionPolynomialDegree::Quintic) {
-                    return std::unexpected(
-                        "continuous plan has an unexpected polynomial degree");
+                if (span.degree != degree) {
+                    return std::unexpected("unexpected normal polynomial degree");
                 }
                 if(!std::isfinite(span.duration)||span.duration<=0.0)
                     return std::unexpected("continuous plan has an invalid span duration");
@@ -857,7 +857,9 @@ namespace ngc {
                         span,
                         servoPeriod,
                         limits);
-                if (!trajectory_detail::servoAwareJerkAccepted(
+                if ((degree == ExecutionPolynomialDegree::Cubic && maximumJerkRatio
+                            > trajectory_detail::DYNAMIC_LIMIT_RATIO + trajectory_detail::POLYNOMIAL_RATIO_TOLERANCE)
+                        || !trajectory_detail::servoAwareJerkAccepted(
                         span.duration, maximumJerkRatio,
                         accelerationExcursionRatio,
                         servoPeriod)) {
@@ -892,7 +894,7 @@ namespace ngc {
                         "continuous chunk {} predecessor branch {} does not match expected {}",
                         chunkIndex,chunk.predecessorBranch,predecessor));
                 m_compiler.checkCancellation();
-                if (auto verified = verifyContinuousNormalMotion(chunk, limits(), m_compiler.continuousPlanningEffort().quinticServoPeriod); !verified) {
+                if (auto verified = verifyNormalMotion(chunk, limits(), m_compiler.continuousPlanningEffort().quinticServoPeriod); !verified) {
                     return std::unexpected(std::format("chunk {}: {}", chunkIndex, verified.error()));
                 }
                 const auto start = executionSpanStart(chunk.normalMotion[0]);
@@ -1054,7 +1056,30 @@ namespace ngc {
         // position limits and sub-servo jerk policy.
         static bool verifiedContinuousPacket(const PlanChunk &chunk, const PacketVerificationPolicy &policy) {
             return chunk.normalMotion.validSize() && chunk.stopTail.validSize() && chunk.markers.validSize()
-                && chunk.events.size == 0 && verifyContinuousNormalMotion(chunk, policy.limits, policy.servoPeriod)
+                && chunk.events.size == 0 && verifyNormalMotion(chunk, policy.limits, policy.servoPeriod)
+                && verifyStopBranch(chunk, policy.limits) && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
+        }
+
+        // Called after structural validation, only for a single initial terminal packet.
+        static bool verifiedExactPacket(const PlanChunk &chunk, const PacketVerificationPolicy &policy) {
+            if (chunk.markers.size != 1 || chunk.markers[0].span || chunk.markers[0].parameter != 0
+                    || chunk.events.size > 1 || chunk.stopTail.size != 1) {
+                return false;
+            }
+            const auto constant = [](const AxisPolynomialSpan &span) {
+                return std::ranges::all_of(span.coefficients, [](const auto &c) { return c.length() == 0; });
+            };
+            if (chunk.events.size) {
+                const auto &event = chunk.events[0];
+                const auto &spindle = std::get<SpindleEvent>(event.value);
+                if (event.span || chunk.normalMotion.size != 1 || !constant(chunk.normalMotion[0])
+                        || (!spindle.enabled && spindle.speed != 0)) {
+                    return false;
+                }
+            }
+
+            return constant(chunk.stopTail[0])
+                && verifyNormalMotion(chunk, policy.limits, policy.servoPeriod, ExecutionPolynomialDegree::Cubic)
                 && verifyStopBranch(chunk, policy.limits) && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
         }
 
@@ -1305,11 +1330,29 @@ namespace ngc {
         }
 
         std::expected<std::unique_ptr<PlannedExecution>, std::string> planOne() {
+            return compileOne(false);
+        }
+
+    private:
+        void recordSingle(const TrajectoryPlannerInput &input, const ExecutionItem &item, double seconds) {
+            if (isContinuousMotion(input.command, input.metadata.pathMode)) {
+                ++m_diagnostics.continuousExactStops;
+            }
+            const auto before = m_diagnostics.plannedDuration;
+            record(item);
+            if (m_singleDiagnostic) {
+                m_singleDiagnostic(input, m_diagnostics.plannedDuration - before);
+            }
+            recordPlanningTime(seconds, false);
+        }
+
+        std::expected<std::unique_ptr<PlannedExecution>, std::string> compileOne(bool speculative) {
             if(m_window.empty()) return std::unique_ptr<PlannedExecution>{};
             const auto started = std::chrono::steady_clock::now();
-            auto input = std::move(m_window.front());
-            m_window.pop_front();
-            if(isContinuousMotion(input.command,input.metadata.pathMode)) ++m_diagnostics.continuousExactStops;
+            auto input = speculative ? m_window.front() : std::move(m_window.front());
+            if (!speculative) {
+                m_window.pop_front();
+            }
             auto item = std::visit([&](const auto &command) -> std::expected<ExecutionItem, std::string> {
                 using T = std::decay_t<decltype(command)>;
                 if constexpr(std::same_as<T, ProbeMove>) {
@@ -1336,12 +1379,9 @@ namespace ngc {
             m_continuousBoundary={m_compiler.plannedPosition(),{}, {}};
             const auto planningSeconds = std::chrono::duration<double>(
                 std::chrono::steady_clock::now() - started).count();
-            const auto before = m_diagnostics.plannedDuration;
-            record(*item);
-            if (m_singleDiagnostic) {
-                m_singleDiagnostic(input, m_diagnostics.plannedDuration - before);
+            if (!speculative) {
+                recordSingle(input, *item, planningSeconds);
             }
-            recordPlanningTime(planningSeconds,false);
             const auto activation = std::visit([](const auto &value) {
                 using T=std::decay_t<decltype(value)>;
                 if constexpr(std::same_as<T,PlanChunk>) {
@@ -1354,11 +1394,22 @@ namespace ngc {
                     return std::tuple{SpanId{}, ExecutionMarkerId{}};
                 }
             },*item);
-            return std::make_unique<PlannedExecution>(
+            auto plan = std::make_unique<PlannedExecution>(
                 std::move(input), std::move(*item),
                 std::get<0>(activation), std::get<1>(activation));
+            if (const auto *chunk = std::get_if<PlanChunk>(&plan->items.front())) {
+                if (m_nextWindow == std::numeric_limits<WindowId>::max()) {
+                    return std::unexpected("planning window identifier exhausted");
+                }
+                plan->window = ContinuousWindow{
+                    .epoch = chunk->epoch, .id = m_nextWindow++, .predecessor = {}, .chain = 0, .throughSlice = 0, .chainEnded = true,
+                    .entry = executionSpanStart(chunk->normalMotion[0]), .normalExit = chunk->branchState, .alternative = {}, .diagnostics = {}};
+            }
+
+            return plan;
         }
 
+    public:
         std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindow(
                 const bool allowTerminalStop=true) {
             return planWindowImpl(allowTerminalStop, false);
@@ -1433,7 +1484,12 @@ namespace ngc {
                     return planned;
                 };
                 if (speculative) {
-                    return assemble();
+                    auto plan = assemble();
+                    if (m_continuousDiagnosticCallback) {
+                        plan->diagnostic = std::move(continuous);
+                    }
+
+                    return plan;
                 }
                 m_diagnostics.publishedTimeLaw+=continuous->timeLaw;
                 m_diagnostics.spatial += continuous->spatial;

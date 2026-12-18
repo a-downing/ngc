@@ -1,3 +1,5 @@
+#include "TestWindow.h"
+#include "WindowTestProgram.h"
 #include "test/BackendConformance.h"
 
 #include <algorithm>
@@ -245,100 +247,68 @@ namespace ngc::test {
 
         void verifyInitialPlanContinuity(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
-            fixture.initialize(2);
-
-            const auto discontinuous =
-                linearChunk(2, 21, 0, 31, 41, 0.1, 0.2, 0.1);
-            require(target,
-                    fixture.backend().tryPublish(discontinuous)
-                        == PublishResult::Published,
-                    "the discontinuous-plan fixture was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), discontinuous.epoch})
-                        == SubmitResult::Submitted,
-                    "the discontinuous-plan fixture did not accept start");
+            const auto discontinuous = packet(2, 21, 0.1, 0.2, 1);
+            publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, {discontinuous});
             fixture.servicePeriod();
-            const auto events = fixture.takeEvents();
+            const auto faults = selectEvents<BackendFault>(fixture.takeEvents());
             const auto snapshot = fixture.latestSnapshot();
-            const auto rejected = selectEvents<ChunkRejected>(events);
-            const auto faults = selectEvents<BackendFault>(events);
-            require(target,
-                    snapshot.state == BackendState::Faulted
-                        && snapshot.faultCode == PLAN_START_DISCONTINUITY_FAULT
-                        && rejected.size() == 1
-                        && rejected[0].chunk == discontinuous.id
-                        && faults.size() == 1
-                        && faults[0].code == PLAN_START_DISCONTINUITY_FAULT,
+            PlanningWindowPool::Disposition result;
+            std::shared_ptr<const PlannedExecution> plan;
+            require(target, fixture.backend().planningWindows()->poll(result, plan)
+                    && result.status == PlanningWindowPool::Status::Discontinuity
+                    && !snapshot.activeChunk && snapshot.commanded.position.x == 0
+                    && snapshot.state == BackendState::Faulted
+                    && snapshot.faultCode == PLAN_START_DISCONTINUITY_FAULT
+                    && faults.size() == 1 && faults[0].code == PLAN_START_DISCONTINUITY_FAULT,
                     "a discontinuous initial plan did not fault consistently");
         }
 
-        void verifyPublicationMarkersAndRepeatedEpochs(
-            const BackendConformanceTarget &target) {
+        void verifyPublicationMarkersAndRepeatedEpochs(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
-            fixture.initialize(10);
-
-            auto first = linearChunk(10, 101, 0, 201, 301, 0.0, 0.05, 0.05);
-            auto second = linearChunk(10, 102, first.branch, 202, 303, 0.05, 0.1, 0.05);
-            require(target,
-                    first.markers.push({401, 0, 0.0})
-                        && first.markers.push({402, 0, 0.5})
-                        && second.markers.push({403, 0, 0.0})
-                        && second.markers.push({404, 0, 1.0}),
+            auto &writer = *fixture.backend().planningWindows();
+            auto first = packet(10, 101, 0, 0.05, 1);
+            auto second = packet(10, 102, 0.05, 0.1, 1);
+            first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+            second.predecessorBranch = first.branch;
+            require(target, first.markers.push({401, 0, 0.0}) && first.markers.push({402, 0, 0.5})
+                    && second.markers.push({403, 0, 0.0}) && second.markers.push({404, 0, 1.0}),
                     "marker fixtures did not fit");
-            require(target,
-                    fixture.backend().tryPublish(first) == PublishResult::Published
-                        && fixture.backend().tryPublish(second)
-                            == PublishResult::Published,
-                    "a valid dependent execution horizon was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), first.epoch}) == SubmitResult::Submitted,
-                    "start did not fit in the control channel");
+            auto repeated = packet(11, 103, 0.1, 0.125, 1);
+            require(target, repeated.markers.push({405, 0, 0.5}), "repeated-epoch marker did not fit");
+            for (const auto &route : {std::vector{first, second}, std::vector{repeated}}) {
+                const auto epoch = route.front().epoch;
+                publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, route, {}, epoch);
+                serviceUntilStationary(target, fixture);
+                const auto snapshot = fixture.latestSnapshot();
+                require(target, snapshot.state == BackendState::Held
+                        && std::abs(snapshot.commanded.position.x - route.back().stopState.position.x) <= 1e-9,
+                        "wrong terminal state");
+                WindowEvent event;
+                const auto next = [&]<typename T>() {
+                    require(target, writer.tryTakeWindowEvent(event) && event.epoch == epoch
+                            && std::holds_alternative<T>(event.effect), "missing or reordered route effect");
 
-            const auto events = serviceUntilStationary(target, fixture);
-            const auto accepted = selectEvents<ChunkAccepted>(events);
-            const auto retired = selectEvents<ChunkRetired>(events);
-            const auto branches = selectEvents<BranchSelected>(events);
-            const auto markers = selectEvents<ExecutionMarkerReached>(events);
-            require(target, accepted.size() == 2 && accepted[0].chunk == first.id
-                    && accepted[1].chunk == second.id,
-                    "dependent chunks were not accepted in publication order");
-            require(target, retired.size() == 2 && retired[0].chunk == first.id
-                    && retired[1].chunk == second.id,
-                    "accepted chunks were not retired exactly once in execution order");
-            require(target, branches.size() == 2
-                    && branches[0].choice == BranchChoice::Continue
-                    && branches[0].continuation == second.id
-                    && branches[1].choice == BranchChoice::Stop,
-                    "the runtime did not continue and then select the terminal stop branch");
-            require(target, markers.size() == 4
-                    && markers[0].marker == 401 && markers[1].marker == 402
-                    && markers[2].marker == 403 && markers[3].marker == 404,
-                    "execution markers were not emitted exactly once in trajectory order");
-            const auto completed = fixture.latestSnapshot();
-            require(target, completed.state == BackendState::Held
-                    && std::abs(completed.commanded.position.x - 0.1) <= 1e-9,
-                    "the dependent horizon did not stop at its declared terminal state");
-
-            fixture.initialize(11);
-            auto repeated = linearChunk(11, 103, 0, 203, 305, 0.1, 0.125, 0.025);
-            require(target, repeated.markers.push({405, 0, 0.5}),
-                    "repeated-epoch marker did not fit");
-            require(target,
-                    fixture.backend().tryPublish(repeated) == PublishResult::Published,
-                    "the repeated epoch did not accept a new chunk");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), repeated.epoch}) == SubmitResult::Submitted,
-                    "the repeated epoch did not accept start");
-            const auto repeatedEvents = serviceUntilStationary(target, fixture);
-            const auto repeatedMarkers =
-                selectEvents<ExecutionMarkerReached>(repeatedEvents);
-            require(target, repeatedMarkers.size() == 1
-                    && repeatedMarkers[0].epoch == repeated.epoch
-                    && repeatedMarkers[0].marker == 405,
-                    "a repeated epoch did not isolate its marker stream");
+                    return std::get<T>(event.effect);
+                };
+                for (const auto &chunk : route) {
+                    require(target, next.operator()<ChunkAccepted>().chunk == chunk.id, "wrong acceptance order");
+                    for (const auto &marker : chunk.markers) {
+                        require(target, next.operator()<ExecutionMarkerReached>().marker == marker.id, "wrong marker order");
+                    }
+                    const auto decision = next.operator()<WindowDecision>();
+                    require(target, decision.branch == chunk.branch && decision.choice == (chunk.id == first.id
+                            ? WindowChoice::Internal : WindowChoice::Complete), "wrong branch");
+                    require(target, next.operator()<ChunkRetired>().chunk == chunk.id, "wrong retirement order");
+                }
+                require(target, !next.operator()<WindowRest>().supply && !writer.tryTakeWindowEvent(event), "extra effects");
+                PlanningWindowPool::Disposition result;
+                std::shared_ptr<const PlannedExecution> plan;
+                require(target, writer.poll(result, plan) && result.status == PlanningWindowPool::Status::Ok
+                        && writer.poll(result, plan) && result.status == PlanningWindowPool::Status::Activated
+                        && writer.poll(result, plan) && result.status == PlanningWindowPool::Status::Retired
+                        && writer.releaseWindows(epoch), "route was not released");
+                fixture.serviceImmediate();
+            }
         }
 
         void verifyTriggeredJointMotion(const BackendConformanceTarget &target) {
@@ -423,25 +393,11 @@ namespace ngc::test {
 
         void verifyControlledStopAndAbort(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
-            fixture.initialize(40);
-
-            const auto chunk =
-                linearChunk(40, 601, 0, 701, 801, 0.0, 1.0, 1.0);
-            require(target,
-                    fixture.backend().tryPublish(chunk) == PublishResult::Published,
-                    "the controlled-stop trajectory was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), chunk.epoch}) == SubmitResult::Submitted,
-                    "the controlled-stop trajectory did not accept start");
+            publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, {packet(40, 601, 0, 1, 2)});
             fixture.servicePeriod();
             fixture.takeEvents();
             const auto stopBeginning = fixture.latestSnapshot().commanded.position.x;
-            const auto stopRequest = fixture.nextRequest();
-            require(target,
-                    fixture.backend().trySubmit(ControlledStopRequest{stopRequest})
-                        == SubmitResult::Submitted,
-                    "controlled stop did not fit in the control channel");
+            request(fixture.backend(), 2, 40, ExecutorDemandMode::Stop);
             const auto stoppedEvents = serviceUntilStationary(target, fixture);
             const auto held = selectEvents<BackendHeld>(stoppedEvents);
             const auto stopped = fixture.latestSnapshot();
@@ -457,50 +413,23 @@ namespace ngc::test {
                     }),
                     "controlled stop did not identify its terminal hold reason");
 
-            const auto resumeRequest = fixture.nextRequest();
-            require(target,
-                    fixture.backend().trySubmit(
-                        ResumeRequest{resumeRequest, chunk.epoch})
-                        == SubmitResult::Submitted,
-                    "post-stop resume did not fit for rejection testing");
+            request(fixture.backend(), 3, 40, ExecutorDemandMode::Run);
             fixture.serviceImmediate();
-            const auto resumeEvents = fixture.takeEvents();
-            require(target,
-                    std::ranges::any_of(resumeEvents,
-                        [resumeRequest](const ExecutionEvent &event) {
-                            const auto *completed =
-                                std::get_if<RequestCompleted>(&event);
-                            return completed
-                                && completed->request == resumeRequest
-                                && !completed->succeeded;
-                        }),
+            const auto rejected = fixture.latestSnapshot();
+            require(target, rejected.acknowledgedDemandGeneration == 3 && !rejected.demandAccepted,
                     "controlled stop did not permanently reject epoch resume");
 
-            fixture.initialize(41);
-            const auto abortStart =
-                fixture.latestSnapshot().commanded.position.x;
-            const auto abortedChunk =
-                linearChunk(41, 602, 0, 702, 803,
-                    abortStart, abortStart + 1.0, 1.0);
-            require(target,
-                    fixture.backend().tryPublish(abortedChunk)
-                        == PublishResult::Published,
-                    "the abort trajectory was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), abortedChunk.epoch})
-                        == SubmitResult::Submitted,
-                    "the abort trajectory did not accept start");
-            fixture.servicePeriod();
-            fixture.takeEvents();
-            require(target,
-                    fixture.backend().trySubmit(AbortRequest{fixture.nextRequest()})
-                        == SubmitResult::Submitted,
+            RuntimeFixture abort(target, target.createRuntime());
+            abort.initialize(41);
+            require(target, abort.backend().tryPublish(serviceProbe(41, 602)) == PublishResult::Published
+                    && abort.backend().trySubmit(StartRequest{abort.nextRequest(), 41}) == SubmitResult::Submitted,
+                    "abort approach failed to start");
+            abort.servicePeriod();
+            require(target, abort.backend().trySubmit(AbortRequest{abort.nextRequest()}) == SubmitResult::Submitted,
                     "abort did not fit in the control channel");
-            fixture.serviceImmediate();
-            const auto aborted = fixture.latestSnapshot();
-            require(target, aborted.state == BackendState::Held
-                    && aborted.queuedExecutionItems == 0,
+            abort.serviceImmediate();
+            const auto aborted = abort.latestSnapshot();
+            require(target, aborted.state == BackendState::Held && !aborted.activeChunk && !aborted.queuedExecutionItems,
                     "abort did not abandon active and queued execution");
         }
 
@@ -508,8 +437,7 @@ namespace ngc::test {
             RuntimeFixture planFixture(target, target.createRuntime());
             auto sawPlanFull = false;
             for (std::size_t index = 0; index < 1'024; ++index) {
-                auto chunk = linearChunk(50, index + 1, 0, index + 1,
-                                         index * 2 + 1, 0.0, 0.01, 0.01);
+                const auto chunk = serviceProbe(50, index + 1);
                 const auto result = planFixture.backend().tryPublish(chunk);
                 require(target, result != PublishResult::Invalid,
                         "a valid chunk was rejected while probing plan capacity");
@@ -537,61 +465,27 @@ namespace ngc::test {
 
         void verifyFaultTransition(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
-            fixture.initialize(60);
-
-            const auto chunk =
-                linearChunk(60, 901, 0, 1'001, 1'101, 0.0, 0.1, 0.1);
-            require(target,
-                    fixture.backend().tryPublish(chunk) == PublishResult::Published,
-                    "the fault trajectory was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), chunk.epoch}) == SubmitResult::Submitted,
-                    "the fault trajectory did not accept start");
-            for (auto step = 0; step < 9; ++step) {
-                fixture.servicePeriod();
-                fixture.takeEvents();
-            }
-            require(target,
-                    fixture.backend().trySubmit(
-                        FeedHoldRequest{fixture.nextRequest()})
-                        == SubmitResult::Submitted,
-                    "late feed hold did not fit in the control channel");
-
-            const auto events = serviceUntilStationary(target, fixture);
-            const auto faults = selectEvents<BackendFault>(events);
-            require(target, fixture.latestSnapshot().state == BackendState::Faulted
-                    && !faults.empty(),
-                    "an infeasible late hold did not produce a visible backend fault");
+            publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, {packet(60, 901, 0, 1, 1)});
+            fixture.servicePeriod();
+            require(target, fixture.latestSnapshot().activeChunk == 901, "fault fixture did not start");
+            fixture.runtime().requestEmergencyStop(EmergencyStopSource::Gui);
+            fixture.servicePeriod();
+            const auto faults = selectEvents<BackendFault>(fixture.takeEvents());
+            require(target, fixture.latestSnapshot().state == BackendState::Faulted && !faults.empty(),
+                    "an emergency stop during execution did not report a fault");
         }
 
-        void verifyRequiredContinuationUnderrun(const BackendConformanceTarget &target) {
+        void verifyRequiredContinuation(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
-            fixture.initialize(61);
-
-            auto chunk =
-                linearChunk(61, 902, 0, 1'002, 1'102, 0.0, 0.1, 0.1);
+            auto chunk = packet(61, 902, 0, 1, 1);
             chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired;
-            require(target,
-                    fixture.backend().tryPublish(chunk) == PublishResult::Published,
-                    "the continuation-required trajectory was not published");
-            require(target,
-                    fixture.backend().trySubmit(StartRequest{
-                        fixture.nextRequest(), chunk.epoch}) == SubmitResult::Submitted,
-                    "the continuation-required trajectory did not accept start");
-
-            const auto events = serviceUntilStationary(target, fixture);
-            const auto faults = selectEvents<BackendFault>(events);
-            const auto held = selectEvents<BackendHeld>(events);
-            const auto snapshot = fixture.latestSnapshot();
-            require(target, snapshot.state == BackendState::Faulted
-                    && snapshot.faultCode == PLAN_UNDERRUN_FAULT,
-                    "a missing required continuation did not fault after stopping");
-            require(target, faults.size() == 1
-                    && faults[0].code == PLAN_UNDERRUN_FAULT,
-                    "a missing required continuation did not report its underrun fault");
-            require(target, held.empty(),
-                    "a missing required continuation reported an ordinary hold");
+            publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, {chunk}, {}, 1,
+                PlanningWindowPool::Status::Invalid);
+            fixture.servicePeriod();
+            WindowEvent event;
+            require(target, !fixture.backend().planningWindows()->tryTakeWindowEvent(event)
+                    && fixture.latestSnapshot().commanded.position.x == 0,
+                    "an incomplete horizon was allowed to execute");
         }
     }
 
@@ -612,6 +506,6 @@ namespace ngc::test {
         verifyControlledStopAndAbort(target);
         verifyBoundedChannels(target);
         verifyFaultTransition(target);
-        verifyRequiredContinuationUnderrun(target);
+        verifyRequiredContinuation(target);
     }
 }

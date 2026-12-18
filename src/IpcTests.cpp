@@ -1,3 +1,4 @@
+#include "WindowTestProgram.h"
 #include <atomic>
 #include <bit>
 #include <cerrno>
@@ -127,28 +128,6 @@ namespace {
         throw std::runtime_error("timed out waiting for IPC control completion");
     }
 
-    ngc::ExecutionSnapshot waitForSnapshot(
-        ngc::ExternalExecutorRuntime &runtime,
-        const ngc::BackendState expected,
-        const std::optional<double> expectedX = std::nullopt) {
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        ngc::ExecutionSnapshot snapshot;
-        while (std::chrono::steady_clock::now() < deadline) {
-            while (runtime.endpoint().tryTakeSnapshot(snapshot)) {
-                if (snapshot.state == expected
-                    && (!expectedX.has_value()
-                        || std::abs(
-                            snapshot.commanded.position.x - *expectedX)
-                            < 1e-9)) {
-                    return snapshot;
-                }
-            }
-            std::this_thread::sleep_for(1ms);
-        }
-
-        throw std::runtime_error("timed out waiting for IPC snapshot");
-    }
-
     ngc::RealtimeTimingSummary waitForRealtimeTiming(
         ngc::ExternalExecutorRuntime &runtime,
         const std::chrono::milliseconds timeout = 2s) {
@@ -163,43 +142,6 @@ namespace {
 
         throw std::runtime_error(
             "timed out waiting for IPC real-time timing summary");
-    }
-
-    ngc::ExecutionSnapshot waitForMotionProgress(
-        ngc::ExternalExecutorRuntime &runtime, const double minimumX) {
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        ngc::ExecutionSnapshot snapshot;
-        while (std::chrono::steady_clock::now() < deadline) {
-            while (runtime.endpoint().tryTakeSnapshot(snapshot)) {
-                if (snapshot.state == ngc::BackendState::Running
-                    && snapshot.commanded.position.x >= minimumX) {
-                    return snapshot;
-                }
-            }
-            std::this_thread::sleep_for(1ms);
-        }
-
-        throw std::runtime_error("timed out waiting for IPC motion progress");
-    }
-
-    ngc::BackendHeld waitForHeld(
-        ngc::ExternalExecutorRuntime &runtime,
-        const ngc::BackendHoldReason reason) {
-        const auto deadline = std::chrono::steady_clock::now() + 2s;
-        while (std::chrono::steady_clock::now() < deadline) {
-            const auto event = waitForEvent(runtime);
-            if (const auto *fault = std::get_if<ngc::BackendFault>(&event)) {
-                throw std::runtime_error(
-                    "IPC executor faulted while waiting for held state: "
-                    + std::to_string(fault->code));
-            }
-            if (const auto *held = std::get_if<ngc::BackendHeld>(&event);
-                held != nullptr && held->reason == reason) {
-                return *held;
-            }
-        }
-
-        throw std::runtime_error("timed out waiting for IPC held event");
     }
 
     ngc::AxisPolynomialSpan linearSpan(
@@ -243,7 +185,7 @@ namespace {
 
     void testProtocolLayoutAndBoundedRings() {
         const auto region = std::make_unique<ngc::IpcSharedRegion>();
-        ngc::initializeIpcSharedRegion(*region, identity(), 42, {{1, ngc::window_transport::Mode::Legacy, 0.001}});
+        ngc::initializeIpcSharedRegion(*region, identity(), 42, {{1, 0.001}});
         require(ngc::validateIpcSharedRegion(*region, identity())
                     == ngc::IpcRejection::None,
                 "valid IPC region should pass its ABI and identity checks");
@@ -260,7 +202,7 @@ namespace {
 
         ++region->capacities[0];
         require(ngc::validateIpcSharedRegion(*region, identity()) == ngc::IpcRejection::RegionLayout,
-            "reject mismatched legacy capacity");
+            "reject mismatched service capacity");
         --region->capacities[0];
         ++region->abiVersion;
         require(ngc::validateIpcSharedRegion(*region, identity())
@@ -355,118 +297,48 @@ namespace {
         }
     }
 
-    void testExternalRuntimeExecutesThroughProductionCore(
-        const std::filesystem::path &peer) {
-        ngc::ExternalExecutorRuntime runtime(configuration(peer));
+    void waitForProgram(ngc::test::WindowTestProgram &program, auto done) {
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (std::chrono::steady_clock::now() < deadline) {
+            program.service();
+            if (done()) {
+                return;
+            }
+            std::this_thread::sleep_for(200us);
+        }
+        throw std::runtime_error("IPC program timed out: " + program.driver.activity());
+    }
+
+    void testExternalRuntimeExecutesThroughProductionCore(const std::filesystem::path &peer) {
+        using namespace ngc;
+        ExternalExecutorRuntime runtime(configuration(peer));
         runtime.start();
         runtime.start();
-        require(runtime.connected(), "external runtime should complete its handshake");
+        require(runtime.connected(), "external runtime handshake");
         const auto timing = waitForRealtimeTiming(runtime);
-        require(timing.sampleCount != 0
-                    && timing.maximumExecutionNanoseconds != 0,
-                "external runtime should expose peer servo timing");
+        require(timing.sampleCount && timing.maximumExecutionNanoseconds, "peer timing");
+        auto &backend = runtime.endpoint();
+        test::WindowTestProgram program(backend, 17, {}, ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory);
+        program.line(0, 0.125);
+        program.send(PreparedProgramEnd{});
+        waitForProgram(program, [&] { return program.settled(); });
+        const auto &stats = program.driver.planningDiagnostics().windows;
+        require(program.chunks == std::vector<ChunkId>{1} && program.markers == std::vector<ExecutionMarkerId>{1}
+            && program.activated == 1 && program.completed == 1 && stats.completedChunks == 1 && stats.terminalRests == 1
+            && stats.fence == EpochResult::Completed && !stats.liveTickets, "IPC selected identity, marker, retirement and rest");
+        require(std::abs(program.snapshot.commanded.position.x - 0.125) < 1e-8, "IPC exact endpoint");
 
-        constexpr ngc::EpochId epoch = 17;
-        require(runtime.endpoint().trySubmit(ngc::ResetRequest{21, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "external runtime should submit an executor reset");
-        require(waitForRequest(runtime, 21).succeeded,
-                "IPC executor should accept its epoch reset");
-        require(runtime.endpoint().trySubmit(ngc::EnableRequest{22})
-                    == ngc::SubmitResult::Submitted,
-                "external runtime should submit an enable request");
-        require(waitForRequest(runtime, 22).succeeded,
-                "IPC executor should enable through the production core");
-        static_cast<void>(waitForSnapshot(runtime, ngc::BackendState::Held));
-
-        const auto chunk = linearChunk(epoch, 23, 0.0, 0.125, 0.03);
-        require(runtime.endpoint().tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "external runtime should publish an execution item");
-        require(runtime.endpoint().trySubmit(ngc::StartRequest{24, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "external runtime should start the published epoch");
-        require(waitForRequest(runtime, 24).succeeded,
-                "IPC executor should start the published epoch");
-
-        const auto accepted = waitForEvent(runtime);
-        require(std::get<ngc::ChunkAccepted>(accepted).epoch == epoch
-                    && std::get<ngc::ChunkAccepted>(accepted).chunk == chunk.id,
-                "IPC executor should accept the exact execution identity");
-        const auto marker = waitForEvent(runtime);
-        require(std::get<ngc::ExecutionMarkerReached>(marker).marker
-                    == chunk.markers[0].id,
-                "IPC executor should report a marker from its timed cursor");
-        const auto branch = waitForEvent(runtime);
-        require(std::get<ngc::BranchSelected>(branch).choice
-                    == ngc::BranchChoice::Stop,
-                "IPC executor should select the terminal stop branch");
-        const auto retired = waitForEvent(runtime);
-        require(std::get<ngc::ChunkRetired>(retired).chunk == chunk.id,
-                "IPC executor should retire the executed chunk");
-        const auto held = waitForEvent(runtime);
-        require(std::get<ngc::BackendHeld>(held).reason
-                    == ngc::BackendHoldReason::StopBranch,
-                "IPC executor should report its terminal held state");
-        static_cast<void>(waitForSnapshot(
-            runtime, ngc::BackendState::Held, 0.125));
-
-        constexpr ngc::EpochId underrunEpoch = 18;
-        require(runtime.endpoint().trySubmit(
-                    ngc::ResetRequest{25, underrunEpoch})
-                    == ngc::SubmitResult::Submitted,
-                "IPC underrun reset should fit");
-        require(waitForRequest(runtime, 25).succeeded,
-                "IPC underrun reset should succeed");
-        require(runtime.endpoint().trySubmit(ngc::EnableRequest{26})
-                    == ngc::SubmitResult::Submitted,
-                "IPC underrun enable should fit");
-        require(waitForRequest(runtime, 26).succeeded,
-                "IPC underrun enable should succeed");
-
-        auto requiredChunk = linearChunk(
-            underrunEpoch, 27, 0.125, 0.25, 0.03);
-        requiredChunk.stopTailPolicy =
-            ngc::StopTailPolicy::ContinuationRequired;
-        require(runtime.endpoint().tryPublish(requiredChunk)
-                    == ngc::PublishResult::Published,
-                "IPC required-continuation chunk should fit");
-        require(runtime.endpoint().trySubmit(
-                    ngc::StartRequest{28, underrunEpoch})
-                    == ngc::SubmitResult::Submitted,
-                "IPC required-continuation epoch should start");
-        require(waitForRequest(runtime, 28).succeeded,
-                "IPC required-continuation start should succeed");
-        require(std::get<ngc::ChunkAccepted>(waitForEvent(runtime)).chunk
-                    == requiredChunk.id,
-                "IPC executor should accept the required-continuation chunk");
-        static_cast<void>(
-            std::get<ngc::ExecutionMarkerReached>(waitForEvent(runtime)));
-        require(std::get<ngc::BranchSelected>(waitForEvent(runtime)).choice
-                    == ngc::BranchChoice::Stop,
-                "IPC underrun should execute the proved stop tail");
-        require(std::get<ngc::ChunkRetired>(waitForEvent(runtime)).chunk
-                    == requiredChunk.id,
-                "IPC underrun should retire the stopped chunk");
-        require(std::get<ngc::BackendFault>(waitForEvent(runtime)).code
-                    == ngc::PLAN_UNDERRUN_FAULT,
-                "IPC underrun should report the dedicated backend fault");
-        const auto faulted = waitForSnapshot(
-            runtime, ngc::BackendState::Faulted, 0.25);
-        require(faulted.faultCode == ngc::PLAN_UNDERRUN_FAULT,
-                "IPC underrun should latch its fault in the backend snapshot");
-
+        auto incomplete = linearChunk(18, 27, 0.125, 0.25, 0.03);
+        incomplete.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+        require(backend.tryPublish(incomplete) == PublishResult::Invalid, "incomplete continuation cannot bypass atomic admission");
+        program.request(ExecutorDemandMode::Disabled);
+        waitForProgram(program, [&] { return program.snapshot.state == BackendState::Disabled; });
         const auto stopped = runtime.stop();
         const auto repeated = runtime.stop();
-        require(stopped && repeated
-                    && stopped->state == ngc::BackendState::Faulted
-                    && repeated->faultCode == ngc::PLAN_UNDERRUN_FAULT,
-                "external runtime did not retain its checked terminal stop result");
-        require(!runtime.connected(), "stopped external runtime should disconnect");
+        require(stopped && repeated && stopped->state == BackendState::Disabled && repeated->state == stopped->state
+            && repeated->commanded.position.x == stopped->commanded.position.x && !runtime.connected(), "retain checked terminal report");
         runtime.start();
-        require(runtime.connected(), "external runtime should support a fresh restart");
-        require(runtime.stop().has_value(),
-                "restarted external runtime did not report verified shutdown");
+        require(runtime.connected() && runtime.stop(), "fresh connection after shutdown");
     }
 
     void testExternalRuntimeSimulatesUdpExchange(
@@ -504,104 +376,37 @@ namespace {
                 "external runtime did not preserve an unverified safe-output shutdown result");
     }
 
-    void testExternalRuntimeFeedHoldAndResume(
-        const std::filesystem::path &peer) {
-        ngc::ExternalExecutorRuntime runtime(configuration(peer));
+    void testExternalRuntimeFeedHoldAndResume(const std::filesystem::path &peer) {
+        using namespace ngc;
+        ExternalExecutorRuntime runtime(configuration(peer));
         runtime.start();
-
-        constexpr ngc::EpochId epoch = 18;
-        require(runtime.endpoint().trySubmit(ngc::ResetRequest{41, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "feed-hold IPC reset should fit");
-        require(waitForRequest(runtime, 41).succeeded,
-                "feed-hold IPC reset should succeed");
-        require(runtime.endpoint().trySubmit(ngc::EnableRequest{42})
-                    == ngc::SubmitResult::Submitted,
-                "feed-hold IPC enable should fit");
-        require(waitForRequest(runtime, 42).succeeded,
-                "feed-hold IPC enable should succeed");
-
-        const auto chunk = linearChunk(epoch, 43, 0.0, 10.0, 10.0);
-        require(runtime.endpoint().tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "feed-hold IPC chunk should fit");
-        require(runtime.endpoint().trySubmit(ngc::StartRequest{44, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "feed-hold IPC start should fit");
-        require(waitForRequest(runtime, 44).succeeded,
-                "feed-hold IPC start should succeed");
-        const auto accepted = waitForEvent(runtime);
-        require(std::get<ngc::ChunkAccepted>(accepted).chunk == chunk.id,
-                "feed-hold IPC chunk should activate");
-        static_cast<void>(waitForMotionProgress(runtime, 0.1));
-
-        require(runtime.endpoint().trySubmit(ngc::FeedHoldRequest{45})
-                    == ngc::SubmitResult::Submitted,
-                "IPC feed hold should fit");
-        require(waitForRequest(runtime, 45).succeeded,
-                "production executor should accept IPC feed hold");
-        const auto feedHeld = waitForHeld(
-            runtime, ngc::BackendHoldReason::FeedHold);
-        require(feedHeld.state.position.x > 0.0
-                    && feedHeld.state.position.x < 10.0,
-                "IPC feed hold should stop on the active path");
-
-        require(runtime.endpoint().trySubmit(
-                    ngc::ResumeRequest{46, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "IPC resume should fit");
-        require(waitForRequest(runtime, 46).succeeded,
-                "production executor should resume the held IPC cursor");
-        static_cast<void>(waitForMotionProgress(
-            runtime, feedHeld.state.position.x + 0.01));
-        require(runtime.endpoint().trySubmit(ngc::AbortRequest{47})
-                    == ngc::SubmitResult::Submitted,
-                "resumed IPC abort should fit");
-        require(waitForRequest(runtime, 47).succeeded,
-                "resumed IPC motion should accept Abort");
-        static_cast<void>(waitForSnapshot(
-            runtime, ngc::BackendState::Held));
-
+        test::WindowTestProgram program(runtime.endpoint(), 18, {}, ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory);
+        program.line(0, 10);
+        program.send(PreparedProgramEnd{});
+        waitForProgram(program, [&] { return program.activated == 1 && program.snapshot.commanded.position.x > 0.1; });
+        program.request(ExecutorDemandMode::FeedHold);
+        waitForProgram(program, [&] { return program.snapshot.state == BackendState::Held
+            && program.snapshot.acknowledgedDemandGeneration == program.demand.lastGeneration(); });
+        const auto held = program.snapshot.commanded;
+        require(held.position.x > 0 && held.position.x < 10 && !held.velocity.length() && !held.acceleration.length()
+            && !program.completed, "IPC feed hold at rest on the active path");
+        program.request(ExecutorDemandMode::Run);
+        waitForProgram(program, [&] { return program.snapshot.commanded.position.x > held.position.x + 0.01; });
+        program.request(ExecutorDemandMode::Stop);
+        waitForProgram(program, [&] { return program.settled(); });
+        require(program.activated == 1 && !program.completed && program.driver.epochFence()->partial.chunk
+            && program.driver.epochFence()->result == EpochResult::Stopped, "resumed IPC cursor stopped without replay or credit");
         static_cast<void>(runtime.stop());
     }
 
-    void testFrontendLossShutdownStopsAndDisables(
-        const std::filesystem::path &peer) {
+    void testFrontendLossShutdownStopsAndDisables(const std::filesystem::path &peer) {
         ngc::ExternalExecutorRuntime runtime(configuration(peer));
         runtime.start();
-
-        constexpr ngc::EpochId epoch = 20;
-        require(runtime.endpoint().trySubmit(
-                    ngc::ResetRequest{61, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "frontend-loss reset should fit");
-        require(waitForRequest(runtime, 61).succeeded,
-                "frontend-loss reset should succeed");
-        require(runtime.endpoint().trySubmit(ngc::EnableRequest{62})
-                    == ngc::SubmitResult::Submitted,
-                "frontend-loss enable should fit");
-        require(waitForRequest(runtime, 62).succeeded,
-                "frontend-loss enable should succeed");
-
-        const auto chunk = linearChunk(
-            epoch, 63, 0.0, 10.0, 10.0);
-        require(runtime.endpoint().tryPublish(chunk)
-                    == ngc::PublishResult::Published,
-                "frontend-loss chunk should fit");
-        require(runtime.endpoint().trySubmit(
-                    ngc::StartRequest{64, epoch})
-                    == ngc::SubmitResult::Submitted,
-                "frontend-loss start should fit");
-        require(waitForRequest(runtime, 64).succeeded,
-                "frontend-loss start should succeed");
-        const auto accepted = waitForEvent(runtime);
-        require(std::get<ngc::ChunkAccepted>(accepted).chunk
-                    == chunk.id,
-                "frontend-loss chunk should activate");
-        const auto moving = waitForMotionProgress(runtime, 0.1);
-
-        ngc::ExecutorDemandController demand(runtime.endpoint());
-        ngc::BackendLifecycleController lifecycle(runtime, demand);
+        ngc::test::WindowTestProgram program(runtime.endpoint(), 20, {}, ngc::loadMachineConfiguration(NGC_TEST_DIR "/machine.toml")->trajectory);
+        program.line(0, 10);
+        waitForProgram(program, [&] { return program.activated == 1 && program.snapshot.commanded.position.x > 0.1; });
+        const auto moving = program.snapshot;
+        ngc::BackendLifecycleController lifecycle(runtime, program.demand);
         require(lifecycle.disableAndStop().has_value(),
                 "frontend-loss shutdown should converge");
         const auto stopped = runtime.stop();
@@ -804,22 +609,22 @@ namespace {
         }
     }
 
-    void testSharedMachineManager(const std::filesystem::path &peer) {
+    void testIpcMachineManager(const std::filesystem::path &peer) {
         using namespace ngc;
         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
         std::atomic<bool> starve{true};
-        MachineSessionManager manager(SharedMachinePeerForTesting{
+        MachineSessionManager manager(MachinePeerForTesting{
             .executable = peer,
             .deferPlanningAfterCommit = [&] { return starve.load(); },
         }, machine);
         const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
-        require(manager.powerOn(authority), "shared Machine power on");
+        require(manager.powerOn(authority), "external Machine power on");
 
         std::string program = "G20 G90 G64 P0.0001\nF60\n";
         for (int i = 1; i <= 1000; ++i) {
             program += std::format("G1 X{:.3f}\n", i * 0.002);
         }
-        require(manager.start(authority, {{program, "supply.ngc"}}, {}), "start shared Machine program");
+        require(manager.start(authority, {{program, "supply.ngc"}}, {}), "start external Machine program");
         const auto rest = waitForMachine(manager, [](const auto &s) {
             return s.supplyHeld && s.trajectoryBackendState == BackendState::Held;
         }, "Machine supply rest");
@@ -841,7 +646,7 @@ namespace {
             && std::abs(done.machinePosition.x - 2) < 1e-8 && done.realtimeTiming && done.realtimeTiming->sampleCount,
             "Machine restart must drain at the programmed endpoint");
 
-        require(manager.start(authority, {{"G90 G64 P0.001\nG1 X2.2 F60\nG38.3 X3.2 F60\n", "<MDI>"}}, {}, true), "shared Machine MDI");
+        require(manager.start(authority, {{"G90 G64 P0.001\nG1 X2.2 F60\nG38.3 X3.2 F60\n", "<MDI>"}}, {}, true), "external Machine MDI");
         waitForMachine(manager, [&](const auto &s) {
             return s.machineActivity == MachineActivity::Mdi && s.trajectoryBackendVelocity > 0.01
                 && s.trajectoryBackendEpoch > stats.epoch && s.trajectoryBackendEpoch == s.trajectoryPlanning.windows.epoch;
@@ -853,27 +658,27 @@ namespace {
         require(manager.start(authority, {{"G90 G64 P0.001\nG1 X6 F60\n", "stop.ngc"}}, {}), "Machine program after probe");
         waitForMachine(manager, [&](const auto &s) {
             return s.trajectoryPlanning.windows.epoch > probe.trajectoryPlanning.windows.epoch && s.trajectoryBackendVelocity > 0.1;
-        }, "shared motion after probe");
-        require(manager.stop(authority), "queue Stop during shared motion");
-        const auto stopped = waitForMachine(manager, [](const auto &s) { return s.status == SimulationStatus::Stopped; }, "shared Stop");
+        }, "window motion after probe");
+        require(manager.stop(authority), "queue Stop during window motion");
+        const auto stopped = waitForMachine(manager, [](const auto &s) { return s.status == SimulationStatus::Stopped; }, "program Stop");
         require(stopped.trajectoryPlanning.windows.fence == EpochResult::Stopped && !stopped.trajectoryPlanning.windows.liveTickets
             && stopped.machinePosition.x > probe.machinePosition.x && stopped.machinePosition.x < 6 && !stopped.hasActiveMotion,
             "Stop must settle the partial window before power off");
 
         require(manager.powerOff(authority) && manager.snapshot().powerState == MachinePowerState::Off && manager.powerOn(authority),
-            "cycle shared Machine power");
+            "cycle external Machine power");
         homeAndJog(manager, authority, machine);
         require(manager.start(authority, {{"G90 G64 P0.001\nG1 X12 F60\n", "after-jog.ngc"}}, {}), "program after service motion");
         const auto after = waitForMachine(manager, completed, "Machine after power cycle");
         require(after.trajectoryPlanning.windows.activations && after.trajectoryPlanning.windows.fence == EpochResult::Completed
-            && std::abs(after.machinePosition.x - 12) < 1e-8, "fresh shared connection after service motion");
-        require(manager.powerOff(authority), "shared Machine shutdown");
+            && std::abs(after.machinePosition.x - 12) < 1e-8, "fresh IPC connection after service motion");
+        require(manager.powerOff(authority), "external Machine shutdown");
     }
 
-    void testSharedManagerLoss(const std::filesystem::path &peer, const bool pause) {
+    void testIpcManagerLoss(const std::filesystem::path &peer, const bool pause) {
         using namespace ngc;
         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
-        MachineSessionManager manager(SharedMachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
+        MachineSessionManager manager(MachinePeerForTesting{.executable = peer, .exitAfterHandshake = 1500ms}, machine);
         const auto authority = manager.selectControlTarget(MachineControlTarget::Machine).value();
         require(manager.powerOn(authority) && manager.start(authority, {{"G90 G64 P0.001\nG1 X5 F60\n", "loss.ngc"}}, {}),
             "start Machine before peer loss");
@@ -901,7 +706,7 @@ namespace {
         using namespace ngc;
         std::atomic<bool> cancelled{false};
         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
-        MachineSessionManager manager(SharedMachinePeerForTesting{
+        MachineSessionManager manager(MachinePeerForTesting{
             .executable = peer,
             .exitAfterHandshake = 1500ms,
             .worker = {true, [&](WindowFailureScope, bool, const std::atomic<bool> &stop) {
@@ -1307,14 +1112,13 @@ sub _tool_change[#tool_number] {
 
         for (std::uint64_t index = 0;
              index < ngc::IPC_EXECUTION_CAPACITY; ++index) {
-            const auto chunk = linearChunk(
-                1, index + 1, 0.0, 0.01, 0.01);
+            const auto chunk = ngc::test::serviceProbe(1, index + 1);
             require(runtime.endpoint().tryPublish(chunk)
                         == ngc::PublishResult::Published,
                     "non-consuming IPC peer should expose every bounded slot");
         }
         const auto overflow =
-            linearChunk(1, 100, 0.0, 0.01, 0.01);
+            ngc::test::serviceProbe(1, 100);
         require(runtime.endpoint().tryPublish(overflow)
                     == ngc::PublishResult::Full,
                 "full IPC execution ring should report backpressure");
@@ -1416,7 +1220,7 @@ sub _tool_change[#tool_number] {
         using namespace ngc::window_transport;
         using Status = Pool::Status;
         auto region = std::make_unique<IpcSharedRegion>();
-        initializeIpcSharedRegion(*region, identity(), 42, {{17, Mode::Shared, 0.001}});
+        initializeIpcSharedRegion(*region, identity(), 42, {{17, 0.001}});
         auto &wire = region->windows;
         HostedExecutorRuntimeConfiguration config{};
         config.windowSession = 17;
@@ -1424,7 +1228,7 @@ sub _tool_change[#tool_number] {
         runtime.attachEmergencyStopControl(region->emergencyStop);
         auto &core = runtime.endpoint();
         PeerBridge windows(core, wire, region->offer, TrajectoryLimits{});
-        IpcExecutorBridge bridge(*region, runtime, core, nullptr, &windows);
+        IpcExecutorBridge bridge(*region, runtime, core, windows);
         SharedLatestValueProducer<ExecutorDemand> demand(region->demand);
         SharedLatestValueConsumer<ExecutionSnapshot> snapshots(region->snapshots);
         SharedLatestValueConsumer<WindowSnapshot> observations(wire.snapshots);
@@ -1467,10 +1271,10 @@ sub _tool_change[#tool_number] {
             require(ipcTryPush(wire.uploads, *packet), "hosted upload");
         }
         post(Finish{handle, 8, false});
-        // Inject legacy output pressure after entry. No control transaction
+        // Inject service output pressure after entry. No control transaction
         // is legal during window ownership.
         for (unsigned i = 0; i < IPC_EVENT_CAPACITY; ++i) {
-            require(ipcTryPush(region->events, ExecutionEvent{ChunkRejected{9, i}}), "fill legacy outputs");
+            require(ipcTryPush(region->events, ExecutionEvent{ChunkRejected{9, i}}), "fill service outputs");
         }
         if (emergency) {
             EmergencyStopInterface(region->emergencyStop).request(EmergencyStopSource::Gui);
@@ -1498,11 +1302,11 @@ sub _tool_change[#tool_number] {
             && !ipcPending(wire.routes) && !ipcPending(wire.dispositions), "private return under pressure");
         ExecutionEvent event;
         for (unsigned i = 0; i < IPC_EVENT_CAPACITY; ++i) {
-            require(ipcTryPop(region->events, event) && std::get<ChunkRejected>(event).chunk == i, "legacy event overwritten");
+            require(ipcTryPop(region->events, event) && std::get<ChunkRejected>(event).chunk == i, "service event overwritten");
         }
         service();
         if (emergency) {
-            require(seal.through.legacy == 1 && ipcTryPop(region->events, event)
+            require(seal.through.serviceEvents == 1 && ipcTryPop(region->events, event)
                 && std::get<BackendFault>(event).code == EMERGENCY_STOP_FAULT, "pending fault missing from fence");
         }
         windows.quiesce();
@@ -1526,7 +1330,6 @@ sub _tool_change[#tool_number] {
 
         for (const bool stale : {false, true}) {
             auto options = configuration(peer);
-            options.mode = window_transport::Mode::Shared;
             if (stale) {
                 options.peerArguments.insert(options.peerArguments.end(), {"--connection", "99"});
             } else {
@@ -1544,15 +1347,14 @@ sub _tool_change[#tool_number] {
             throw std::runtime_error("peer accepted an incompatible window contract");
         }
 
-        ExternalExecutorRuntime legacy(configuration(peer));
-        legacy.start();
-        require(!legacy.endpoint().planningWindows() && legacy.stop(), "legacy must remain the default");
+        ExternalExecutorRuntime service(configuration(peer));
+        service.start();
+        require(service.endpoint().planningWindows() && service.stop(), "window endpoint required");
     }
 
-    void testWindowStopOvertakesLegacy(const std::filesystem::path &peer) {
+    void testWindowStopOvertakesService(const std::filesystem::path &peer) {
         using namespace ngc;
         auto options = configuration(peer);
-        options.mode = window_transport::Mode::Shared;
         ExternalExecutorRuntime runtime(std::move(options));
         auto &backend = runtime.endpoint();
         ExecutorDemandController demand(backend);
@@ -1573,7 +1375,7 @@ sub _tool_change[#tool_number] {
                 }
                 std::this_thread::sleep_for(200us);
             }
-            throw std::runtime_error("interrupted legacy ingress blocked the next epoch");
+            throw std::runtime_error("interrupted service ingress blocked the next epoch");
         };
         for (EpochId epoch : {1, 2}) {
             require(windows.registerEpoch(epoch, demand.lastGeneration()), "register before Stop");
@@ -1598,8 +1400,8 @@ sub _tool_change[#tool_number] {
             if (epoch == 1) {
                 // The frontend has not acquired the seal. Model a delayed
                 // item reaching the host after independent protective demand.
-                require(backend.tryPublish(linearChunk(epoch, 1, 0, 0.1, 0.1)) == PublishResult::Published,
-                    "late legacy ingress must reach the wire");
+                require(backend.tryPublish(test::serviceProbe(epoch, 1)) == PublishResult::Published,
+                    "late service ingress must reach the wire");
             }
             ExecutionEpochFence fence;
             serviceUntil([&] { return windows.pollFence(fence); });
@@ -1614,7 +1416,7 @@ sub _tool_change[#tool_number] {
     void checkRealtimePeer(const std::filesystem::path &host) {
         const auto policy = ngc::loadBackendRuntimeHostConfiguration(host);
         require(policy && policy->realtimeEnabled && policy->lockMemory && policy->realtimeCpu < CPU_SETSIZE,
-            "shared RT verification requires a valid FIFO CPU, priority and locked memory");
+            "RT verification requires a valid FIFO CPU, priority and locked memory");
         std::ifstream children("/proc/thread-self/children");
         pid_t peer = 0;
         pid_t other = 0;
@@ -1673,24 +1475,23 @@ sub _tool_change[#tool_number] {
 
     void checkRealtimeTiming(ngc::ExternalExecutorRuntime &runtime) {
         const auto total = readRealtimeTiming(runtime);
-        require(!total.missedDeadlines && !total.skippedPeriods && total.minimumDeadlineSlackNanoseconds >= 0, "unclean shared RT execution");
+        require(!total.missedDeadlines && !total.skippedPeriods && total.minimumDeadlineSlackNanoseconds >= 0, "unclean RT execution");
     }
 
     void testWindowSession(const std::filesystem::path &peer, const std::filesystem::path &host = {}) {
         using namespace ngc;
         const auto machine = loadMachineConfiguration(NGC_TEST_DIR "/machine.toml").value();
         auto options = configuration(peer, host);
-        options.mode = window_transport::Mode::Shared;
         ExternalExecutorRuntime runtime(std::move(options));
         MachineSession session(machine.unit, InterpretationMode::MachineRun, runtime, machine.trajectory);
         auto &backend = runtime.endpoint();
         for (int cycle = 0; cycle < 2; ++cycle) {
-            require(session.powerOn(), "power on shared Machine session");
+            require(session.powerOn(), "power on external Machine session");
             if (!host.empty()) {
                 checkRealtimePeer(host);
             }
             auto *windows = backend.planningWindows();
-            require(windows && windows->referencePeriod() == machine.machineExecutor->servoPeriod, "missing shared endpoint");
+            require(windows && windows->referencePeriod() == machine.machineExecutor->servoPeriod, "missing window endpoint");
             ExecutionSnapshot snapshot;
             for (const auto activity : {MachineActivity::Program, MachineActivity::Mdi}) {
                 session.presentationTracker().reset();
@@ -1711,8 +1512,8 @@ sub _tool_change[#tool_number] {
                         throw std::runtime_error(*result.update.error);
                     }
                     if (result.update.state == ProgramOperationState::Paused && !paused) {
-                        require(windows->ownership() == WindowOwnership::Legacy && session.coordinator().commands().tryPush(Resume{}),
-                            "M0 waits for ordered return to legacy");
+                        require(windows->ownership() == WindowOwnership::Service && session.coordinator().commands().tryPush(Resume{}),
+                            "M0 waits for ordered return to service");
                         paused = true;
                     }
                     done = result.update.state == ProgramOperationState::Completed;
@@ -1727,7 +1528,7 @@ sub _tool_change[#tool_number] {
             if (!host.empty()) {
                 checkRealtimeTiming(runtime);
             }
-            require(session.powerOff() && !backend.planningWindows(), "shared Machine shutdown");
+            require(session.powerOff() && !backend.planningWindows(), "external Machine shutdown");
         }
     }
 
@@ -1813,7 +1614,6 @@ sub _tool_change[#tool_number] {
             const std::filesystem::path &host = {}, int supervisor = -1) {
         using namespace ngc;
         auto options = configuration(peer, host);
-        options.mode = window_transport::Mode::Shared;
         std::optional<PeerTestPipe> deadlinePipe;
         if (scenario == WindowCase::DeadlineMiss) {
             deadlinePipe.emplace(options, "--deadline-test-pipe");
@@ -2128,7 +1928,7 @@ sub _tool_change[#tool_number] {
                 return driver.epochDrained();
             }, "protected operation drain");
             require(stats.latchedFailures == 1 && !stats.staleFailures && !stats.liveTickets && stats.fence == fence.value.result
-                && controller.stoppedPosition() && !controller.active() && backend.planningWindows()->ownership() == WindowOwnership::Legacy,
+                && controller.stoppedPosition() && !controller.active() && backend.planningWindows()->ownership() == WindowOwnership::Service,
                 "protected operation ownership release");
             if (stop) {
                 require(stats.interruptedFailures == 1 && !stats.failedRests && !driver.failedPosition() && completed < lines
@@ -2247,7 +2047,7 @@ sub _tool_change[#tool_number] {
                 interrupted = true;
             } else if (!interrupted && stats.enteredChunks) {
                 if (!host.empty()) {
-                    require(backend.planningWindows()->ownership() == WindowOwnership::Windows, "expected active shared ownership");
+                    require(backend.planningWindows()->ownership() == WindowOwnership::Windows, "expected active window ownership");
                 }
                 if (protection) {
                     interruptProtection();
@@ -2264,7 +2064,7 @@ sub _tool_change[#tool_number] {
                         std::this_thread::sleep_for(200us);
                         continue;
                     }
-                    require(commands.tryPush(Stop{}), "Stop moving shared window");
+                    require(commands.tryPush(Stop{}), "Stop moving window");
                 } else if (pressure || scenario == WindowCase::Recovery) {
                     // Stop consuming every ordered channel. Only the ordinary
                     // snapshot mailbox remains active while the peer runs.
@@ -2306,7 +2106,7 @@ sub _tool_change[#tool_number] {
                 && activated == 1 && !completed && stats.fence == EpochResult::Faulted && driver.epochFence()->epoch == 1,
                 "deadline fault must abandon the interrupted command and drain a faulted epoch");
             require(stats.epoch == 1 && stats.activations == 1 && !stats.terminalRests && !stats.supplyRests && !stats.failedRests
-                && backend.planningWindows()->ownership() == WindowOwnership::Legacy && backend.planningWindows()->deliveryDrained(),
+                && backend.planningWindows()->ownership() == WindowOwnership::Service && backend.planningWindows()->deliveryDrained(),
                 "deadline fault did not release window ownership");
 
             const auto timing = readRealtimeTiming(runtime);
@@ -2351,7 +2151,7 @@ sub _tool_change[#tool_number] {
             require(controller.state() == ProgramExecutionState::StopComplete && !activated && !completed, "Stop cannot credit pending publication");
         }
         if (!host.empty()) {
-            require(stats.epoch == 1 && backend.planningWindows()->ownership() == WindowOwnership::Legacy
+            require(stats.epoch == 1 && backend.planningWindows()->ownership() == WindowOwnership::Service
                 && backend.planningWindows()->deliveryDrained(), "RT epoch did not return ownership and drain");
             checkRealtimeTiming(runtime);
         }
@@ -2467,31 +2267,31 @@ int main(const int argc, char **argv) {
         if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--windows-deadline-fault") {
             const auto host = std::filesystem::absolute(argc == 4 ? argv[3] : NGC_TEST_DIR "/ipc_test_peer.toml");
             testWindowDriver(argv[1], WindowCase::DeadlineMiss, host);
-            std::cout << "Machine IPC shared RT deliberate deadline fault passed\n";
+            std::cout << "Machine IPC RT deliberate deadline fault passed\n";
 
             return 0;
         }
         if ((argc == 3 || argc == 4) && std::string_view(argv[2]) == "--windows-realtime") {
             const auto host = std::filesystem::absolute(argc == 4 ? argv[3] : NGC_TEST_DIR "/ipc_test_peer.toml");
-            std::cout << "Shared RT Program and MDI power cycles\n";
+            std::cout << "Window RT Program and MDI power cycles\n";
             testWindowSession(argv[1], host);
-            std::cout << "Shared RT ordered pressure\n";
+            std::cout << "Window RT ordered pressure\n";
             testWindowDriver(argv[1], WindowCase::Pressure, host);
-            std::cout << "Shared RT supply recovery\n";
+            std::cout << "Window RT supply recovery\n";
             testWindowDriver(argv[1], WindowCase::Recovery, host);
-            std::cout << "Shared RT protected planning failure\n";
+            std::cout << "Window RT protected planning failure\n";
             testWindowDriver(argv[1], WindowCase::Failure, host);
-            std::cout << "Shared RT moving Stop\n";
+            std::cout << "Window RT moving Stop\n";
             testWindowDriver(argv[1], WindowCase::MovingStop, host);
-            std::cout << "Machine IPC shared RT execution passed\n";
+            std::cout << "Machine IPC RT execution passed\n";
 
             return 0;
         }
         if (argc == 3 && std::string_view(argv[2]) == "--window-manager") {
-            testSharedManagerLoss(argv[1], false);
-            testSharedManagerLoss(argv[1], true);
+            testIpcManagerLoss(argv[1], false);
+            testIpcManagerLoss(argv[1], true);
             testWorkerPeerLoss(argv[1]);
-            testSharedMachineManager(argv[1]);
+            testIpcMachineManager(argv[1]);
             std::cout << "Machine IPC window manager passed\n";
 
             return 0;
@@ -2500,7 +2300,7 @@ int main(const int argc, char **argv) {
             testInterruptedStaging(false);
             testInterruptedStaging(true);
             testWindowHandshake(argv[1]);
-            testWindowStopOvertakesLegacy(argv[1]);
+            testWindowStopOvertakesService(argv[1]);
             testWindowSession(argv[1]);
             for (const auto scenario : {WindowCase::BeforeLatch, WindowCase::AfterLatch, WindowCase::ProtectedShutdown, WindowCase::FailedRest, WindowCase::CapturedFenceLoss,
                     WindowCase::PrivateStop, WindowCase::SubmittedStop, WindowCase::Pressure, WindowCase::Recovery, WindowCase::Failure, WindowCase::Stop, WindowCase::Loss,

@@ -8,7 +8,6 @@
 #include "machine/MockTrajectoryDiagnostics.h"
 
 namespace ngc {
-    enum class SimulationWindowMode { Legacy, Shared };
 
     // Thin simulation policy around ProductionExecutorCore. Motion and control
     // semantics remain owned by the production core; this layer provides only
@@ -23,7 +22,7 @@ namespace ngc {
             const std::vector<JointConfiguration> &joints = {});
         SimulationExecutor(
             double servoPeriod,
-            const MachineConfiguration &configuration, SimulationWindowMode windows = SimulationWindowMode::Legacy);
+            const MachineConfiguration &configuration);
         ~SimulationExecutor() override;
         SimulationExecutor(const SimulationExecutor &) = delete;
         SimulationExecutor &operator=(const SimulationExecutor &) = delete;

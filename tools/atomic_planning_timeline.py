@@ -30,7 +30,7 @@ edit('InProcessSimulationRuntime.cpp',
      ('if (multiplier > 1) {\n                    for', '''++latency::batch;
                 latency::ticks = ticksThisPeriod;
                 latency::index = 0;
-                latency::point("wake", m_nrtRefillActive.load(), timing.missedPeriods, timing.latenessSeconds, m_rollingSupplyActive.load());
+                latency::point("wake", m_nrtRefillActive.load(), timing.missedPeriods, timing.latenessSeconds);
                 if (multiplier > 1) {
                     for'''),
      ('for (std::uint64_t tick = 0;\n                     tick < ticksThisPeriod', '''latency::point("batch");
