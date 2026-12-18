@@ -115,6 +115,7 @@ namespace ngc {
         bool m_alternative = false;
         bool m_dirty = false;
         std::size_t m_nextSearch = 0;
+        unsigned m_emptyPolls = 0;
         bool m_solving = false;
         WindowFailureTarget m_solveTarget{};
         bool m_obsolete = false;

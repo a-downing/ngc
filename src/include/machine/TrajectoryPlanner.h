@@ -416,8 +416,7 @@ namespace ngc {
             return preparedNominalDuration(piece);
         }
 
-        static std::size_t preparedTimingPieceCount(
-                const PreparedContinuousGeometry &geometry) {
+        static std::size_t preparedTimingPieceCount(const auto &geometry) {
             return std::accumulate(geometry.pieces.begin(),geometry.pieces.end(),
                 std::size_t{0},[](const std::size_t total,
                                   const PreparedPathPiece &piece) {
@@ -1193,9 +1192,13 @@ namespace ngc {
             return windowSize()!=0&&(m_continuousBoundary.velocity.length()>1e-10
                 ||m_continuousBoundary.acceleration.length()>1e-10);
         }
+        bool enoughRollingPieces(const std::size_t pieces) const {
+            return pieces / 2 >= m_rollingTarget;
+        }
+
         bool shouldPlanRollingPrefix() const {
             // Collect a prefix and a provisional suffix of comparable complexity.
-            return m_preparedWindow && (m_preparedChainEnded || m_windowTimingPieces / 2 >= m_rollingTarget);
+            return m_preparedWindow && (m_preparedChainEnded || enoughRollingPieces(m_windowTimingPieces));
         }
         bool enqueue(TrajectoryPlannerInput input) {
             if(isContinuousMotion(input.command,input.metadata.pathMode)) {

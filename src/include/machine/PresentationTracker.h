@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "evaluator/InterpreterSession.h"
+#include "machine/CompletedBlockHistory.h"
 #include "machine/PreparedGeometry.h"
 #include "machine/MotionBackend.h"
 
@@ -21,7 +22,7 @@ namespace ngc {
         double spindleSpeed = 0.0;
         Direction spindleDirection = Direction::CW;
         std::vector<WorkCoordinateSystem> usedWorkCoordinateSystems;
-        std::vector<BlockExecution> completedBlocks;
+        CompletedBlockHistory completedBlocks;
         std::unordered_map<std::string, std::vector<std::uint8_t>> completedLineFlags;
     };
 

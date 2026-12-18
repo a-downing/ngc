@@ -1708,7 +1708,7 @@ sub _tool_change[#tool_number] {
         }
     }
 
-    void denseHistory() {
+    void denseHistory(const bool inputReady) {
         TrajectoryLimits limits;
         limits.pathJerk = 500;
         limits.lookaheadDuration = 5;
@@ -1748,9 +1748,14 @@ sub _tool_change[#tool_number] {
                 }
             }
             check(owner.append(std::move(slice)).value(), "retain dense slice");
-            const auto outcome = owner.solve(true);
+            const auto outcome = owner.solve(inputReady);
             check(outcome == Outcome::Waiting || (outcome == Outcome::Pending && collectResult(owner).value() == Outcome::Waiting),
                 "gentle open chain must wait for a verified cut");
+            if (!inputReady && sequence == 7) {
+                check(outcome == Outcome::Waiting && owner.solve() == Outcome::Waiting
+                    && owner.solve() == Outcome::Pending && collectResult(owner).value() == Outcome::Waiting,
+                    "a partial retry batch must be searched even if the producer goes idle");
+            }
         }
         check(owner.end({1, sequence + 1, 1}).has_value() && owner.solve() == Outcome::Pending
             && collectResult(owner).value() == Outcome::Candidate, "gentle terminal solve");
@@ -6093,7 +6098,8 @@ int main(int argc, char **argv) {
         overlappingCommandHistory(false);
         exhaustedHistory();
         historyBytes();
-        denseHistory();
+        denseHistory(true);
+        denseHistory(false);
         gentleWorker();
         gentleCapacity(false);
         gentleCapacity(true);

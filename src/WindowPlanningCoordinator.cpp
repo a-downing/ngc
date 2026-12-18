@@ -282,6 +282,7 @@ namespace ngc {
         }
         m_sequence = slice.sequence;
         m_later.push_back(std::move(slice));
+        m_emptyPolls = 0;
 
         return true;
     }
@@ -343,14 +344,34 @@ namespace ngc {
         m_solveTarget = entryTarget();
         const auto upper = m_attemptedTarget;
         if (m_chain) {
-            // After an unsuccessful initial search, combine up to four
-            // already available slices. Never wait for more input or defer
-            // an ended chain, a moving continuation or a restart.
-            if (!m_dirty || (!m_active && !m_ended && inputReady && m_later.size() < m_nextSearch)) {
+            if (!m_dirty) {
+                return Outcome::Waiting;
+            }
+            // After a failed initial search, allow a partial batch to survive
+            // a transiently empty channel. Two empty polls give the host a
+            // chance to yield and service controls. Never require more input.
+            if (!m_active && !m_ended && m_later.size() < m_nextSearch && (inputReady || m_emptyPolls++ < 2)) {
                 return Outcome::Waiting;
             }
             m_dirty = false;
             m_nextSearch = 0;
+
+            // Count the selected remainder and later slices before copying
+            // their geometry and presentation. load() still validates all
+            // slices before a job can be posted, including at chain end.
+            if (!m_ended) {
+                std::size_t pieces = 0;
+                if (m_active) {
+                    const auto &cursor = m_alternative ? *m_active->stopped : *m_active->moving;
+                    pieces = TrajectoryPlanner::preparedTimingPieceCount(*cursor.geometry);
+                }
+                for (const auto &slice : m_later) {
+                    pieces += TrajectoryPlanner::preparedTimingPieceCount(slice);
+                }
+                if (!m_planner.enoughRollingPieces(pieces)) {
+                    return Outcome::Waiting;
+                }
+            }
             load();
             if (m_streamFailure) {
                 clearWorkingGeometry();

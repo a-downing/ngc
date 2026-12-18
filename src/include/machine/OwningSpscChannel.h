@@ -25,7 +25,13 @@ namespace ngc {
         std::atomic<bool> m_consumerWaiting{false};
 
         void notifyConsumer() {
-            if(!m_consumerWaiting.load(std::memory_order_acquire)) return;
+            // Pair with the fence after waiter registration. Release/acquire
+            // alone permits both sides to read the old value, missing both
+            // the new queue index and the request for notification.
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!m_consumerWaiting.load(std::memory_order_acquire)) {
+                return;
+            }
             // Pair waiter registration and notification with the same mutex.
             // This closes the gap between the wait predicate and actually
             // sleeping without putting a mutex on the normal SPSC fast path.
@@ -34,7 +40,10 @@ namespace ngc {
         }
 
         void notifyProducer() {
-            if(!m_producerWaiting.load(std::memory_order_acquire)) return;
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (!m_producerWaiting.load(std::memory_order_acquire)) {
+                return;
+            }
             std::lock_guard lock(m_waitMutex);
             m_notFull.notify_one();
         }
@@ -93,6 +102,7 @@ namespace ngc {
             while(!tryPush(std::move(value))) {
                 std::unique_lock lock(m_waitMutex);
                 m_producerWaiting.store(true, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 m_notFull.wait(lock, [&] { return !full() || cancelled(); });
                 m_producerWaiting.store(false, std::memory_order_release);
                 if(cancelled()) return false;
@@ -105,6 +115,7 @@ namespace ngc {
             while(!tryPop(value)) {
                 std::unique_lock lock(m_waitMutex);
                 m_consumerWaiting.store(true, std::memory_order_release);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
                 m_notEmpty.wait(lock, [&] { return !empty() || cancelled(); });
                 m_consumerWaiting.store(false, std::memory_order_release);
                 // Cancellation must not discard a value that the producer

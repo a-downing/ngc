@@ -92,8 +92,9 @@ namespace ngc {
 
         for (const auto &group : m_homing.groups) {
             auto fast = makeMove(group, epoch, true, false, false);
-            assignJointPositionEnvelope(
-                fast, m_observation.joints.position);
+            // RequestCompleted and snapshots travel independently. The
+            // acknowledged assignment is exact for each untouched group.
+            assignJointPositionEnvelope(fast, initial);
             const auto fastResult = executeMove(fast, operation, callbacks);
             if (!fastResult) {
                 return operation.finish<HomingResult>(
@@ -194,8 +195,7 @@ namespace ngc {
             }
 
             auto finalMove = makeMove(group, epoch, false, false, false);
-            assignJointPositionEnvelope(
-                finalMove, m_observation.joints.position);
+            assignJointPositionEnvelope(finalMove, calibrated);
             const auto finalResult = executeMove(finalMove, operation, callbacks);
             if (!finalResult) {
                 return operation.finish<HomingResult>(

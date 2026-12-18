@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "evaluator/InterpreterStatus.h"
+#include "machine/CompletedBlockHistory.h"
 #include "machine/TrajectoryPlanner.h"
 #include "machine/GeometryStreamProducer.h"
 #include "machine/MachineCommand.h"
@@ -82,7 +83,7 @@ namespace ngc {
         std::string error;
         std::vector<InterpreterStatusMessage> statusMessages;
         std::vector<WorkCoordinateSystem> usedWorkCoordinateSystems;
-        std::vector<BlockExecution> completedBlocks;
+        CompletedBlockHistory completedBlocks;
         std::unordered_map<std::string, std::vector<std::uint8_t>> completedLineFlags;
     };
 

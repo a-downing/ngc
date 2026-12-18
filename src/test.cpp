@@ -192,12 +192,14 @@ namespace {
 
     class FailingControlBackend final : public ngc::MotionBackend {
     public:
-        enum class Failure { JogUpdate, JogStop, JogUpdateAndStopDemand };
+        enum class Failure { DelayedCoordinates, JogUpdate, JogStop, JogUpdateAndStopDemand };
 
         FailingControlBackend(ngc::MotionBackend &backend, const Failure failure)
             : m_backend(backend), m_failure(failure) { }
 
         ngc::PublishResult tryPublish(const ngc::ExecutionItem &item) noexcept override {
+            m_delaySnapshot = false;
+
             return m_backend.tryPublish(item);
         }
 
@@ -215,6 +217,11 @@ namespace {
         }
 
         ngc::SubmitResult trySubmit(const ngc::ControlRequest &request) noexcept override {
+            if (m_failure == Failure::DelayedCoordinates) {
+                m_delaySnapshot = std::holds_alternative<ngc::SetJointPositionRequest>(request);
+
+                return m_backend.trySubmit(request);
+            }
             const auto shouldFail = !failed && (m_failure != Failure::JogStop
                 ? std::holds_alternative<ngc::SetContinuousJogVelocityRequest>(request)
                 : std::holds_alternative<ngc::StopJogRequest>(request));
@@ -232,7 +239,7 @@ namespace {
         }
 
         bool tryTakeSnapshot(ngc::ExecutionSnapshot &snapshot) noexcept override {
-            return m_backend.tryTakeSnapshot(snapshot);
+            return !m_delaySnapshot && m_backend.tryTakeSnapshot(snapshot);
         }
 
         std::array<ngc::ExecutorDemand, 16> demands{};
@@ -242,6 +249,7 @@ namespace {
     private:
         ngc::MotionBackend &m_backend;
         Failure m_failure;
+        bool m_delaySnapshot = false;
     };
 
 #ifdef __linux__
@@ -2254,14 +2262,17 @@ sub _tool_change[#tool_number] {
                 "homing stale-event fixture did not reset its emergency stop");
     }
 
-    void testHomingControllerOwnsBackendNeutralSequence() {
+    void testHomingControllerOwnsBackendNeutralSequence(const bool delayed = false) {
         const auto configuration = fixtureMachineConfiguration();
         require(configuration.has_value(), configuration ? "" : configuration.error());
         ngc::InProcessSimulationRuntime runtime(*configuration);
-        ngc::ExecutorDemandController demand(runtime.endpoint());
+        // A successful coordinate transaction can arrive before its snapshot over IPC.
+        FailingControlBackend deferred(runtime.endpoint(), FailingControlBackend::Failure::DelayedCoordinates);
+        auto &endpoint = delayed ? static_cast<ngc::MotionBackend &>(deferred) : runtime.endpoint();
+        ngc::ExecutorDemandController demand(endpoint);
         ngc::HomingController controller(
             configuration->axes, configuration->joints, configuration->homing,
-            runtime.endpoint(), demand);
+            endpoint, demand);
         const ngc::HomingRuntimeCallbacks callbacks {
             .stopRequested = [] {
                 return false;
@@ -3288,9 +3299,28 @@ sub _tool_change[#tool_number] {
         require(tracker.orderedCommandsComplete() && tracker.snapshot().completedBlocks.size() == 2,
                 "abandonment must discard pending closures and retain earned history");
 
+        for (unsigned id = 3; id <= 600; ++id) {
+            tracker.observeOrderedLifecycle({{id, "G1 X1", "history.ngc", int(id)}, ngc::BlockLifecyclePhase::Completed}, 0);
+        }
+        const auto retained = tracker.snapshot();
+        tracker.observeOrderedLifecycle({outer, ngc::BlockLifecyclePhase::Completed}, 0);
+        require(tracker.snapshot().completedBlocks.size() == 601, "appending must preserve prior pages");
+
         ngc::TrajectoryCommandPresentation resetPresentation;
         resetPresentation.tool.number = 7;
         tracker.reset(resetPresentation);
+        require(retained.completedBlocks.size() == 600 && retained.completedBlocks[0].id == nested.id
+                && retained.completedBlocks[1].id == outer.id && retained.completedLineFlags.at("history.ngc")[600],
+                "a retained snapshot must survive append and reset");
+        unsigned index = 0;
+        for (const auto &block : retained.completedBlocks) {
+            ++index;
+            if (index > 2) {
+                require(block.id == index && block.line == int(index) && block.source == "history.ngc" && block.text == "G1 X1",
+                    "snapshot iteration must preserve every completed block across pages");
+            }
+        }
+        require(index == 600, "snapshot iteration must include the unfinished page");
         require(tracker.snapshot().activePresentation.tool.number == 7,
                 "presentation reset should install the new session presentation");
         require(tracker.snapshot().completedBlocks.empty()
@@ -5535,6 +5565,39 @@ G1 F60 X2
             require(value == expected, "SPSC channel should preserve cross-thread publication order");
         }
         producer.join();
+    }
+
+    void testOwningSpscFeedbackWakeup() {
+        ngc::OwningSpscChannel<unsigned, 1> feedback;
+        std::atomic<bool> cancelled{};
+        constexpr unsigned count = 50000;
+        std::jthread consumer([&] {
+            for (unsigned expected = 1; expected <= count; ++expected) {
+                unsigned value = 0;
+                if (!feedback.waitPop(value, [&] { return cancelled.load(); })) {
+                    return;
+                }
+                require(value == expected, "feedback must remain ordered");
+            }
+        });
+
+        // Race publication against registration for the next wait. A missed
+        // notification leaves the previous item queued indefinitely.
+        for (unsigned value = 1; value <= count + 1; ++value) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (!feedback.empty()) {
+                if (std::chrono::steady_clock::now() >= deadline) {
+                    cancelled = true;
+                    feedback.notifyAll();
+                    consumer.join();
+                    throw std::runtime_error("feedback waiter stalled with a queued item at " + std::to_string(value - 1));
+                }
+            }
+            if (value <= count) {
+                require(feedback.tryPush(unsigned(value)), "empty feedback slot should accept a value");
+            }
+        }
+        consumer.join();
     }
 
     void testOwningSpscChannelTransfersMoveOnlyValues() {
@@ -9651,6 +9714,7 @@ int main() {
         testProductionExecutorTimingBackpressureDoesNotBlockServo();
 #endif
         testHomingControllerOwnsBackendNeutralSequence();
+        testHomingControllerOwnsBackendNeutralSequence(true);
         testHomingControllerRejectsSwitchThatRemainsActiveAfterBackoff();
         testJoggingControllerQuiescesAfterControlBackpressure(
             FailingControlBackend::Failure::JogUpdate);
@@ -9752,6 +9816,7 @@ int main() {
         testAutomaticToolChangeReachesProbeBarrier();
         testSpscChannelIsBoundedAndOrdered();
         testOwningSpscChannelTransfersMoveOnlyValues();
+        testOwningSpscFeedbackWakeup();
         testMockMotionBackendUsesProductionTransportContract();
         testRejectsStaleDescendantsBeforeActivation();
         testMockBackendEmitsOrderedInSpanExecutionMarkers();
