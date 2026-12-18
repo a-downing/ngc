@@ -166,6 +166,8 @@ namespace {
         bool corruptFunction = false;
         bool corruptEcho = false;
         std::uint8_t controlStatus = 0;
+        bool controlException = false;
+        bool extraControlByte = false;
         std::atomic<bool> pauseAfterFrequency{false};
         std::atomic<bool> frequencyWritten{false};
         std::atomic<bool> releaseFrequency{false};
@@ -222,7 +224,13 @@ namespace {
                         1, 0x03, 1,
                         m_observation->controlStatus, 0, 0,
                     };
-                    payloadSize = 4;
+                    if (m_observation->controlException) {
+                        payload[1] = 0x83;
+                    }
+                    if (m_observation->extraControlByte) {
+                        payload[2] = 2;
+                    }
+                    payloadSize = 3 + payload[2];
                     break;
                 case 0x04: {
                     const auto value = request[3] == 1
@@ -720,6 +728,7 @@ namespace {
                 && setup.ratedMaximumSpeed == 24000.0,
             "Huanyang setup values were scaled incorrectly");
 
+        observation->controlStatus = 0x01;
         require(
             (*hardware)->applyDesired({
                 .enabled = true,
@@ -745,6 +754,7 @@ namespace {
                 && std::abs(status.current - 7.5) < 1e-9,
             "Huanyang status scaling was incorrect");
 
+        observation->controlStatus = 0x0D;
         require(
             (*hardware)->applyDesired({
                 .enabled = true,
@@ -756,12 +766,17 @@ namespace {
             observation->frequency == 10000
                 && observation->control == 0x11,
             "Huanyang reverse command used incorrect wire values");
+
+        // Stop accepted while reverse motion and braking are still reported.
+        observation->controlStatus = 0x6C;
         require(
             (*hardware)->applyDesired({}, ARMED_SPINDLE),
             "Huanyang stop command failed");
         require(
             observation->control == 0x08,
             "Huanyang stop command used incorrect wire value");
+        require((*hardware)->pollStatus(status) && status.speed > 0.0 && !status.atSpeed,
+                "Stop acknowledgement replaced measured speed with zero");
     }
 
     void testHuanyangRejectsInvalidResponsesAndCommands() {
@@ -818,7 +833,7 @@ namespace {
                 std::make_unique<FakeSerialTransport>(
                     startupObservation));
         require(
-            !rejectedStartup.has_value(),
+            !rejectedStartup.has_value() && startupObservation->parameterReads == 0,
             "Huanyang spindle accepted a rejected startup stop");
 
         auto observation =
@@ -832,17 +847,60 @@ namespace {
             hardware.has_value(),
             "Huanyang spindle did not initialize");
 
-        observation->controlStatus = 1;
-        require(
-            !(*hardware)->applyDesired({
-                .enabled = true,
-                .direction = ngc::Direction::CW,
-                .speed = 12000.0,
-            }, ARMED_SPINDLE),
-            "Huanyang spindle accepted a rejected run command");
-        require(
-            !(*hardware)->applyDesired({}, ARMED_SPINDLE),
-            "Huanyang spindle accepted a rejected stop command");
+        const auto forward = ngc::SpindleEvent{
+            .enabled = true,
+            .direction = ngc::Direction::CW,
+            .speed = 12000.0,
+        };
+        auto reverse = forward;
+        reverse.direction = ngc::Direction::CCW;
+
+        observation->controlStatus = 0x08;
+        require(!(*hardware)->applyDesired(forward, ARMED_SPINDLE), "running alone acknowledged forward Run");
+        observation->controlStatus = 0x05;
+        require(!(*hardware)->applyDesired(forward, ARMED_SPINDLE), "reverse acknowledged forward Run");
+        observation->controlStatus = 0x01;
+        require(!(*hardware)->applyDesired(reverse, ARMED_SPINDLE), "forward acknowledged reverse Run");
+        require(!(*hardware)->applyDesired({}, ARMED_SPINDLE), "Huanyang spindle accepted a rejected stop command");
+        require(!(*hardware)->safeStop(), "Run acknowledged a safe stop");
+        observation->controlStatus = 0x02;
+        require(!(*hardware)->safeStop(), "Jog acknowledged a safe stop");
+        observation->controlStatus = 0x03;
+        require(!(*hardware)->applyDesired(forward, ARMED_SPINDLE), "Jog acknowledged forward Run");
+
+        observation->controlStatus = 0;
+        observation->controlException = true;
+        require(!(*hardware)->safeStop(), "Huanyang exception acknowledged Stop");
+        observation->controlException = false;
+        observation->extraControlByte = true;
+        require(!(*hardware)->safeStop(), "oversized CNST payload acknowledged Stop");
+        observation->extraControlByte = false;
+        observation->corruptCrc = true;
+        require(!(*hardware)->safeStop(), "corrupt CNST acknowledged Stop");
+        observation->corruptCrc = false;
+
+        // A stopped CNST rejects Run but acknowledges the worker's recovery Stop.
+        ngc::SpindleWorker worker(std::move(*hardware));
+        require(worker.tryRearmAndCommand(forward), "worker rejected fixture command");
+        worker.start();
+        waitFor([&] { return worker.faultCode() == ngc::SPINDLE_COMMUNICATION_FAULT; },
+                "rejected Run did not fault the worker");
+        worker.stop();
+        require(worker.waitForSafeStop() && observation->control == 0x08, "worker did not recover with Stop");
+
+        auto shutdownObservation = std::make_shared<HuanyangObservation>();
+        auto shutdown = ngc::physical::HuanyangSpindleHardware::create(
+            huanyangConfiguration(), std::make_unique<FakeSerialTransport>(shutdownObservation));
+        require(shutdown.has_value(), "shutdown fixture did not initialize");
+        shutdownObservation->controlStatus = 0x01;
+        shutdownObservation->outputFrequency = 20000;
+        ngc::SpindleWorker shutdownWorker(std::move(*shutdown));
+        require(shutdownWorker.tryRearmAndCommand(forward), "worker rejected shutdown fixture Run");
+        shutdownWorker.start();
+        waitFor([&] { return shutdownWorker.status().atSpeed; }, "shutdown fixture did not reach speed");
+        shutdownWorker.stop();
+        require(!shutdownWorker.waitForSafeStop() && shutdownWorker.faultCode() == ngc::SPINDLE_SAFE_STOP_FAULT,
+                "worker acknowledged rejected shutdown Stop");
     }
 
 #ifdef __linux__

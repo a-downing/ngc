@@ -307,10 +307,26 @@ namespace ngc::physical {
         };
         auto response = std::array<std::uint8_t, MAXIMUM_PACKET_SIZE>{};
         auto responseSize = std::size_t{0};
-        return transaction(
-                FUNCTION_WRITE_CONTROL, data,
-                response, responseSize)
-            && response[2] == 1;
+        if (!transaction(FUNCTION_WRITE_CONTROL, data, response, responseSize) || response[2] != 1) {
+            return false;
+        }
+
+        // HY series, MODBUS Communication Protocol, 3(3)c. CNST reports
+        // commands separately from running direction, motion and braking.
+        constexpr std::uint8_t run = 0x01;
+        constexpr std::uint8_t jog = 0x02;
+        constexpr std::uint8_t reverse = 0x04;
+        const auto status = response[3];
+        if ((status & jog) != 0) {
+            return false;
+        }
+
+        switch (control) {
+            case CONTROL_STOP: return (status & run) == 0;
+            case CONTROL_RUN_FORWARD: return (status & (run | reverse)) == run;
+            case CONTROL_RUN_REVERSE: return (status & (run | reverse)) == (run | reverse);
+            default: return false;
+        }
     }
 
     bool HuanyangSpindleHardware::readStatus(
@@ -363,9 +379,9 @@ namespace ngc::physical {
         }
         const auto receivedResponse = response.first(
             std::min(responseSize, response.size()));
-        if (responseSize < 5) {
+        if (responseSize < 5 || responseSize > response.size()) {
             return reportTransactionFailure(
-                "short response", sentRequest, receivedResponse);
+                "invalid response size", sentRequest, receivedResponse);
         }
         if (responseSize
             != static_cast<std::size_t>(response[2]) + 5) {
