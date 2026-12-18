@@ -44,6 +44,14 @@ excluding triggered probes, operator waits, physical spindle delays and
 planning CPU time. The savings ceiling includes slack in the relaxation.
 Only a faster feasible reference demonstrates attainable savings.
 
+The diagnostic's `planned` field and timing-piece export cover normal
+routes. If the executor takes a backup stop while waiting for more motion,
+use `window_motion completed_total` to compare completed trajectory time.
+It sums the durations of fully executed normal and alternative packets,
+including rapids and fixed commands. It excludes triggered probes, waits
+and partial packets. Check `supply_rests` when comparing accelerated runs
+because playback speed can affect which routes execute.
+
 Both simulations must complete. The script compares prepared piece IDs,
 lengths and original feed profiles across rolling cuts, checks single commands
 and rejects moving endpoints on whole-chain plans. It does not infer a

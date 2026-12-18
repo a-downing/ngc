@@ -613,11 +613,11 @@ ownership, repeated requests, slowdowns, speedups and late replans.
 Measure response onset and settling separately. Preserve the existing
 proved stop and fault behavior when no valid continuation is available.
 
-#### Shorter suffix proofs (implemented for Spatial)
+#### Shorter suffix proofs for Zero and Spatial
 
-Use the jerk-limited stopping time at the candidate speed cap to size the first geometry section, capped at the configured lookahead. For path acceleration A, jerk J and speed v, the estimate is `2 sqrt(v/J)` below `A^2/J` and `v/A + A/J` otherwise. The estimate only sizes the probe. Compile the section from the exact boundary to rest with all checks enabled. If it fails, retry the original lookahead section when more geometry is available before reducing speed. Keep the complete retained suffix.
+Zero and Spatial use the jerk-limited stopping time at the attempted cut speed to size the first geometry section, capped at the configured lookahead. Optimized starts with the full lookahead. For path acceleration A, jerk J and speed v, the estimate is `2 sqrt(v/J)` below `A^2/J` and `v/A + A/J` otherwise. The estimate only sizes the probe. Compile the section from the exact boundary to rest with all checks enabled. If it fails, retry the original lookahead section when more geometry is available before reducing speed. Keep the complete retained suffix.
 
-On the same shortened program, three Release runs gave a median 671 ms total planning (32 ms per published horizon), down from 1,002 ms. Median suffix compilation took 62.5 ms across 56 attempts including 33 failures. Short retries increased the number of probes, while the same 40 candidate attempts yielded the same 21 published plans. All 7,778 rows in the timing export matched byte for byte. The tighter-axis regression in `testSpatialSuffixStopProof` exercises the longer retry at unchanged speed.
+On the same shortened program, three Release runs gave a median 671 ms total planning (32 ms per published horizon), down from 1,002 ms. Median suffix compilation took 62.5 ms across 56 attempts including 33 failures. Short retries increased the number of probes, while the same 40 candidate attempts yielded the same 21 published plans. All 7,778 rows in the timing export matched byte for byte. The tighter-axis regression in `testSuffixStopProof` exercises the longer retry at unchanged speed in both Zero and Spatial.
 
 #### Quintic materialization
 

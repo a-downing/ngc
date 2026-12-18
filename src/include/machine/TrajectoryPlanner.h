@@ -606,8 +606,8 @@ namespace ngc {
         // still prove a complete stop from the exact rolling boundary.
         double initialProofDuration(double velocity) const {
             const auto &limits = m_compiler.limits();
-            if (m_compiler.continuousPlanningEffort().boundaryAccelerationMode
-                    != ContinuousBoundaryAccelerationMode::Spatial) {
+            const auto mode = m_compiler.continuousPlanningEffort().boundaryAccelerationMode;
+            if (mode != ContinuousBoundaryAccelerationMode::Zero && mode != ContinuousBoundaryAccelerationMode::Spatial) {
                 return limits.lookaheadDuration;
             }
 

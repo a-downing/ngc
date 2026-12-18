@@ -1776,7 +1776,8 @@ sub _tool_change[#tool_number] {
         TrajectoryPlanner planner(limits);
         planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ContinuousBoundaryAccelerationMode::Spatial});
         Coordinator owner(planner, {});
-        auto geometry = gentleGeometry(over ? 2560 : 2559);
+        const unsigned count = over ? 2561 : 2560;
+        auto geometry = gentleGeometry(count);
         check(owner.append({.epoch = 1, .sequence = 1, .chain = 1, .commands = std::move(geometry.commands),
             .pieces = std::move(geometry.pieces)}).value() && owner.end({1, 2, 1}).has_value(), "retain gentle chain");
         for (unsigned attempt = 0; attempt <= 5; ++attempt) {
@@ -1786,7 +1787,7 @@ sub _tool_change[#tool_number] {
             if (!over) {
                 const auto plan = owner.candidate();
                 check(result == Outcome::Candidate && plan && !plan->window->alternative && plan->items.size() == Pool::CHUNKS
-                    && plan->activations.size() == 2559 && !stats.capacityRejections, "exact terminal chunk budget");
+                    && plan->activations.size() == count && !stats.capacityRejections, "exact terminal chunk budget");
                 return;
             }
             if (attempt < 5) {

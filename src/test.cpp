@@ -8505,7 +8505,7 @@ G1 F60 X2
                 "the first cut should use the nearby blend speeds and avoid repeated full-feed probes");
     }
 
-    void testSpatialSuffixStopProof() {
+    void testSuffixStopProof(const ngc::ContinuousBoundaryAccelerationMode mode) {
         constexpr std::size_t TARGET = 2;
         const auto enqueueLines = [](ngc::TrajectoryPlanner &planner, const double feed, const bool rolling = true,
                                      const ngc::PreparedPathPiece *stations = nullptr) {
@@ -8541,6 +8541,7 @@ G1 F60 X2
         };
 
         ngc::TrajectoryPlanner fast({}, TARGET);
+        fast.setContinuousPlanningEffort({.boundaryAccelerationMode = mode});
         fast.reset(1, {});
         enqueueLines(fast, 1200.0);
         fast.reset(2, {});
@@ -8549,6 +8550,7 @@ G1 F60 X2
         ngc::TrajectoryLimits wholeLimits;
         wholeLimits.lookaheadDuration = std::numeric_limits<double>::infinity();
         ngc::TrajectoryPlanner whole(wholeLimits, TARGET);
+        whole.setContinuousPlanningEffort({.boundaryAccelerationMode = mode});
         whole.reset(1, {});
         enqueueLines(whole, 60.0, false);
         require(whole.endPreparedChain(1), "whole-chain diagnostic should accept the chain end");
@@ -8567,7 +8569,7 @@ G1 F60 X2
             ngc::TrajectoryLimits limits;
             limits.axisAcceleration = {acceleration, 10, 10, 10, 10, 10};
             ngc::TrajectoryPlanner planner(limits, TARGET);
-            planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+            planner.setContinuousPlanningEffort({.boundaryAccelerationMode = mode});
             planner.reset(1, {});
             enqueueLines(planner, 60.0);
             const auto plan = planner.planWindow(false);
@@ -8582,6 +8584,9 @@ G1 F60 X2
             require((*plan)->window && (*plan)->window->alternative && !(*plan)->window->chainEnded,
                     "a moving window must retain the winning suffix even before chain end");
             const auto &stop = *(*plan)->window->alternative;
+            const auto expectedDistance = acceleration == 10.0 ? 0.2 : limits.lookaheadDuration;
+            requireNear(stop.rest.position.x - chunk.branchState.position.x, expectedDistance,
+                        "unit-speed stop proof should use the estimated section or the full retry horizon");
             require(stats.rollingSuffixProbeTimeLaw.compilation.calls == stats.rollingSuffixProbeFailures + 1,
                     "the winning proof must be compiled exactly once including on extended retry");
             require(!stop.chunks.empty() && stop.chunks.front().predecessorBranch == chunk.branch
@@ -8599,7 +8604,7 @@ G1 F60 X2
 
             if (acceleration == 10.0) {
                 ngc::TrajectoryPlanner marked(limits, TARGET);
-                marked.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+                marked.setContinuousPlanningEffort({.boundaryAccelerationMode = mode});
                 marked.reset(1);
                 enqueueLines(marked, 60.0, true, &stop.geometry.pieces.front());
                 const auto markedPlan = marked.planWindow(false);
@@ -9891,7 +9896,8 @@ int main() {
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Spatial);
         testExecutionPolynomialEvaluation();
         testSpatialRollingBlendSpeed();
-        testSpatialSuffixStopProof();
+        testSuffixStopProof(Mode::Zero);
+        testSuffixStopProof(Mode::Spatial);
         testRollingPrefixFailureReuse();
         testOwnedRollingWindows();
         testReducedSpeedStopProofSize();

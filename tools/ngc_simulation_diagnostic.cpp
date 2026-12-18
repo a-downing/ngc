@@ -816,6 +816,9 @@ int main(const int argc, char **argv) {
             spatial.iterations, spatial.repairRounds, spatial.groupedFloors);
     }
     const auto &planning = finalSnapshot.trajectoryPlanning;
+    const auto &windows = planning.windows;
+    std::println("window_motion completed_normal={:.6f}s completed_alternative={:.6f}s completed_total={:.6f}s supply_rests={}",
+        windows.normalSeconds, windows.alternativeSeconds, windows.normalSeconds + windows.alternativeSeconds, windows.supplyRests);
     const auto printTiming = [](std::string_view group, const ngc::ContinuousCompilationTiming &timing) {
         std::println("compile {} calls={} callbacks={} total_ms={:.2f} path_tempo_ms={:.2f} "
                      "materialization_ms={:.2f} stop_tails_ms={:.2f} position_checks_ms={:.2f} other_ms={:.2f}",
