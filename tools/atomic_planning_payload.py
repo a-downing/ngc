@@ -38,7 +38,7 @@ def payload(directory, raw, baseline, layout):
     chunk = sizes["PlanChunk"][0]
     span = sizes["AxisPolynomialSpan"][0]
     marker = sizes["ExecutionMarker"][0]
-    header = chunk - (256 + 16) * span - 256 * marker - 16 * sizes["ScheduledEvent"][0]
+    header = chunk - 256 * span - 256 * marker - 16 * sizes["ScheduledEvent"][0]
     plans = list(records(lines, "PAYLOAD"))
     copies = list(records(lines, "COPY"))
     discarded = {r["window"] for r in records(lines, "OBSOLETE")}
@@ -55,11 +55,10 @@ def payload(directory, raw, baseline, layout):
         chunks = plan["normal"] + plan["alternative"]
         markers = plan["markers"] + plan["altMarkers"]
         spans = plan["spans"] + plan["altSpans"]
-        tails = plan["tails"] + plan["altTails"]
-        check(chunks <= 40 and markers <= 4096 and not plan["outputs"] and tails >= chunks and
-              plan["maxTail"] <= 16 and plan["maxSpans"] <= 256 and plan["maxMarkers"] <= 256, "payload violation")
-        plan.update(chunks=chunks, combinedMarkers=markers, combinedSpans=spans, combinedTails=tails,
-                    occupied=chunks * chunk, used=chunks * header + (spans + tails) * span + markers * marker,
+        check(chunks <= 40 and markers <= 4096 and not plan["outputs"] and spans >= chunks and
+              plan["maxSpans"] <= 256 and plan["maxMarkers"] <= 256, "payload violation")
+        plan.update(chunks=chunks, combinedMarkers=markers, combinedSpans=spans,
+                    occupied=chunks * chunk, used=chunks * header + spans * span + markers * marker,
                     pair=plan["arrays"] + plan["active"], copy=copy["bytes"],
                     finalizing=plan["arrays"] + plan["active"] + copy["bytes"])
     stale = [p for p in plans if p["window"] in discarded]
@@ -87,14 +86,14 @@ def payload(directory, raw, baseline, layout):
         window_alternativeSpans window_successors window_alternatives restarts window_exhaustedClosures window_obsoleteCandidates
         window_liveTickets window_capacityRejections window_capacityRetries window_latchedFailures""".split()
     result = {k: row[k] for k in keys}
-    for key in """chunks combinedMarkers combinedSpans combinedTails maxSpans maxTail maxMarkers outputs occupied
+    for key in """chunks combinedMarkers combinedSpans maxSpans maxMarkers outputs occupied
             used arrays pair copy finalizing""".split():
         result["peak_" + key] = max(p[key] for p in plans)
     for key in ("chunks", "combinedMarkers", "used"):
         result["obsolete_" + key] = max((p[key] for p in stale), default="")
     for key in ("chunks", "combinedMarkers", "used"):
         peak = max(plans, key=lambda p: p[key])
-        for field in "window normal alternative spans altSpans tails altTails markers altMarkers".split():
+        for field in "window normal alternative spans altSpans markers altMarkers".split():
             result[f"at_{key}_{field}"] = peak[field]
     result["materializations"] = len(material)
     result["selectedAltMarkers"] = sum(p["altMarkers"] for p in stops) if row["status"] == "Completed" else ""

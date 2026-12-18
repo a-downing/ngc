@@ -1443,7 +1443,6 @@ private:
                 m_snapshot.trajectoryBackendActiveNormalRemainingSeconds = 0.0;
                 m_snapshot.trajectoryBackendQueuedNormalSeconds = 0.0;
                 m_snapshot.trajectoryBackendCommittedNormalSeconds = 0.0;
-                m_snapshot.trajectoryBackendStopBranchSeconds = 0.0;
                 m_snapshot.trajectoryBackendQueuedExecutionItems = 0;
                 m_snapshot.trajectoryBackendVelocity = 0.0;
                 m_snapshot.trajectoryBackendAcceleration = 0.0;
@@ -1486,7 +1485,6 @@ private:
             backend.activeNormalMotionRemainingSeconds;
         target.trajectoryBackendQueuedNormalSeconds = backend.queuedNormalMotionSeconds;
         target.trajectoryBackendCommittedNormalSeconds = backend.committedNormalMotionSeconds;
-        target.trajectoryBackendStopBranchSeconds = backend.stopBranchRemainingSeconds;
         target.trajectoryBackendQueuedExecutionItems = backend.queuedExecutionItems;
         target.trajectoryBackendLastBranch = backend.lastBranch;
         target.trajectoryBackendFaultCode = backend.faultCode;
@@ -1498,9 +1496,9 @@ private:
         if(const auto detail = m_machineSession.presentationTracker().executionSpanDiagnostic(
                backend.epoch, backend.activeSpan)) {
             target.trajectoryBackendSpanDetail=std::format(
-                "{} ordinal={} duration={:.9g}s distance={:.9g} "
+                "normal ordinal={} duration={:.9g}s distance={:.9g} "
                 "velocity={:.9g}->{:.9g} acceleration={:.9g}->{:.9g}",
-                detail->stopTail ? "stop-tail" : "normal", detail->ordinal,
+                detail->ordinal,
                 detail->duration, detail->distance, detail->startVelocity,
                 detail->endVelocity, detail->startAcceleration, detail->endAcceleration);
         } else {
@@ -1987,7 +1985,6 @@ private:
                             0.0;
                         m_snapshot.trajectoryBackendQueuedNormalSeconds = 0.0;
                         m_snapshot.trajectoryBackendCommittedNormalSeconds = 0.0;
-                        m_snapshot.trajectoryBackendStopBranchSeconds = 0.0;
                         m_snapshot.trajectoryBackendQueuedExecutionItems = 0;
                         m_snapshot.trajectoryBackendVelocity = 0.0;
                         m_snapshot.trajectoryBackendAcceleration = 0.0;

@@ -17,7 +17,6 @@ namespace ngc {
         constexpr std::uint32_t INVALID_EXECUTION_STATE_FAULT = 2;
         constexpr std::uint32_t JOG_GENERATION_FAULT = 3;
         constexpr std::uint32_t FEED_RETIMING_FAULT = 4;
-        constexpr std::uint32_t FEED_RETIMING_STOP_BRANCH_FAULT = 5;
         constexpr double DYNAMIC_LIMIT_TOLERANCE = 1.01;
         constexpr double POSITION_LIMIT_TOLERANCE = 1e-9;
 
@@ -460,7 +459,6 @@ namespace ngc {
         m_snapshot.feedbackJoints = feedbackJoints;
         m_planStop.reset();
         m_controlledStoppedEpoch = 0;
-        m_stopTailFaultCode = 0;
         m_outputState = {};
         m_faultEventEmitted = false;
     }
@@ -741,7 +739,8 @@ namespace ngc {
 
     void ProductionExecutorCore::serviceDemand() noexcept {
         ExecutorDemand demand;
-        if (!m_demandMailbox.consumeLatest(demand)) {
+        // Leave newer generations pending until the fault is published.
+        if ((m_planStop && m_planStop->faultCode) || !m_demandMailbox.consumeLatest(demand)) {
             return;
         }
 
@@ -799,7 +798,7 @@ namespace ngc {
         }
 
         serviceControl(ControlledStopRequest{}, true);
-        if (m_windows && !m_planStop && !m_stopping) {
+        if (m_windows && !m_planStop) {
             fault(INVALID_EXECUTION_STATE_FAULT);
 
             return false;
@@ -810,7 +809,7 @@ namespace ngc {
     }
 
     void ProductionExecutorCore::convergeDemand() noexcept {
-        if (!m_demandEstablished || m_snapshot.state == BackendState::Faulted) {
+        if (!m_demandEstablished || m_snapshot.state == BackendState::Faulted || (m_planStop && m_planStop->faultCode)) {
             return;
         }
 
@@ -1012,7 +1011,7 @@ namespace ngc {
                     && value.epoch == m_snapshot.epoch
                     && value.epoch != m_controlledStoppedEpoch;
                 if (success && feedHeld) {
-                    success = hasExecution() && !m_stopping;
+                    success = hasExecution();
                     if (success && executingPlan()) {
                         m_feedRetiming.held = false;
                         m_feedRetiming.resuming = true;
@@ -1047,7 +1046,7 @@ namespace ngc {
                 success = !m_jog.has_value()
                     && m_snapshot.state == BackendState::Running
                     && !m_feedRetiming.resuming
-                    && hasExecution() && !m_stopping;
+                    && hasExecution();
                 if (success && executingPlan()) {
                     success = feedHoldAvailable();
                 } else if (success
@@ -1078,7 +1077,7 @@ namespace ngc {
                 }
                 if (success && !stoppingJog
                     && executingPlan()) {
-                    success = !m_stopping && beginPlanStop();
+                    success = beginPlanStop();
                     if (success) {
                         resetFeedRetiming();
                     }
@@ -1230,7 +1229,6 @@ namespace ngc {
             return;
         }
         m_active = index;
-        m_stopping = false;
         m_span = 0;
         m_nextScheduledEvent = 0;
         m_nextMarker = 0;
@@ -1240,7 +1238,6 @@ namespace ngc {
         m_triggeredJointMask = 0;
         m_triggeredJointCompletionStatus =
             TriggeredMoveStatus::ReachedTarget;
-        m_stopTailFaultCode = 0;
         m_snapshot.activeChunk = execution_item::id(item);
         m_snapshot.activeSpan = 0;
         emit(ChunkAccepted{
@@ -1446,9 +1443,22 @@ namespace ngc {
         m_snapshot.executionRateAcceleration = 0.0;
     }
 
-    void ProductionExecutorCore::faultFeedRetimingAtStopBranch() noexcept {
-        discardExecution();
-        fault(FEED_RETIMING_STOP_BRANCH_FAULT);
+    void ProductionExecutorCore::beginPlanFault(const std::uint32_t code) noexcept {
+        // Freeze the selected cursor and brake from the commanded PVA,
+        // including any feed retiming already applied to this sample.
+        m_outputState = {};
+        if (!beginPlanStop()) {
+            fault(code);
+
+            return;
+        }
+
+        resetFeedRetiming();
+        m_planStop->faultCode = code;
+        m_snapshot.state = BackendState::Holding;
+        if (m_planStop->stationary) {
+            completePlanStop();
+        }
     }
 
     bool ProductionExecutorCore::beginPlanStop() noexcept {
@@ -1508,8 +1518,8 @@ namespace ngc {
         }
 
         ruckig::Ruckig<6> generator;
-        if (generator.calculate(input, runtime.trajectory)
-            != ruckig::Result::Working) {
+        if (generator.calculate(input, runtime.trajectory) != ruckig::Result::Working
+                || !std::isfinite(runtime.trajectory.get_duration()) || runtime.trajectory.get_duration() <= 0.0) {
             return false;
         }
 
@@ -1536,6 +1546,19 @@ namespace ngc {
         std::array<double, 6> acceleration{};
         stop.trajectory.at_time(
             stop.elapsed, position, velocity, acceleration);
+        if (stop.faultCode) {
+            // Ruckig's velocity interface constrains acceleration and jerk,
+            // but does not enforce max_velocity during the transition.
+            const auto maximum = axisValues(m_configuration.controlledStopLimits.velocity);
+            for (std::size_t axis = 0; axis < velocity.size(); ++axis) {
+                const auto limit = maximum[axis] * (1.0 + trajectory_detail::VELOCITY_RATIO_TOLERANCE);
+                if (!(std::abs(velocity[axis]) <= limit + 1e-12) || !std::isfinite(acceleration[axis])) {
+                    fault(stop.faultCode);
+
+                    return;
+                }
+            }
+        }
         if (!applyAxisMotionState({
             stop.origin.position + axisPosition(position),
             axisPosition(velocity),
@@ -1543,8 +1566,9 @@ namespace ngc {
         })) {
             return;
         }
-        m_snapshot.spanProgress = duration > 0.0
-            ? std::clamp(stop.elapsed / duration, 0.0, 1.0) : 1.0;
+        if (!stop.faultCode) {
+            m_snapshot.spanProgress = std::clamp(stop.elapsed / duration, 0.0, 1.0);
+        }
         seconds -= consumed;
 
         if (stop.elapsed + 1e-12 < duration) {
@@ -1563,11 +1587,16 @@ namespace ngc {
             return;
         }
 
+        if (m_planStop->faultCode) {
+            fault(m_planStop->faultCode);
+
+            return;
+        }
+
         discardWindows();
         m_outputState = {};
         m_planStop.reset();
         m_controlledStoppedEpoch = epoch;
-        m_stopping = false;
         m_span = 0;
         m_nextScheduledEvent = 0;
         m_nextMarker = 0;
@@ -1594,7 +1623,7 @@ namespace ngc {
             }
         }
 
-        while (hasExecution() && referenceSeconds > 0.0
+        while (hasExecution() && !m_planStop && referenceSeconds > 0.0
                && (m_snapshot.state == BackendState::Running
                    || m_snapshot.state == BackendState::Holding)
                && executingPlan()) {
@@ -1654,12 +1683,9 @@ namespace ngc {
                     m_feedRetiming.acceleration,
                 .executionRateJerk = m_feedRetiming.jerk,
                 .feedHolding = m_feedRetiming.holding,
-                .stopTail = m_stopping,
                 .plannedMotion = true,
             };
-            if (!m_stopping) {
-                m_windows->cursor = {activeChunk().id, span.id, parameter};
-            }
+            m_windows->cursor = {activeChunk().id, span.id, parameter};
             emitExecutionMarkersThrough(parameter);
             if (m_snapshot.state == BackendState::Faulted) {
                 return;
@@ -1853,7 +1879,7 @@ namespace ngc {
             .spanStart = origin,
             .programSeconds = consumed,
             .executionRate = 1.0,
-            .stopTail = stopping,
+            .triggeredStop = stopping,
             .plannedMotion = true,
         };
         m_snapshot.spanProgress = duration > 0.0
@@ -2700,45 +2726,28 @@ namespace ngc {
     void ProductionExecutorCore::completeSpan() noexcept {
         m_spanElapsed = 0.0;
         ++m_span;
-        const auto count = m_stopping
-            ? activeChunk().stopTail.size : activeChunk().normalMotion.size;
-        if (m_span < count) {
-            if (!m_stopping) {
-                if (!verifyWindowSeam(executionSpanStart(currentSpan()))) {
-                    fault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
-
-                    return;
-                }
-                m_windows->cursor = {activeChunk().id, currentSpan().id, 0};
-                m_snapshot.activeSpan = currentSpan().id;
-                m_snapshot.spanProgress = 0;
-            }
-            applyScheduledEventsForCurrentSpan();
-            if (m_snapshot.state == BackendState::Faulted) {
-                return;
-            }
-            emitExecutionMarkersThrough(0.0);
-
-            return;
-        }
-
-        if (!m_stopping) {
+        if (m_span == activeChunk().normalMotion.size) {
             completeWindowChunk();
 
             return;
         }
-        const auto &chunk = activeChunk();
-        if (!applyAxisMotionState(chunk.stopState)) {
+        if (!verifyWindowSeam(executionSpanStart(currentSpan()))) {
+            beginPlanFault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
+
             return;
         }
-        m_snapshot.lastBranch = chunk.branch;
-        const auto code = m_stopTailFaultCode;
-        discardExecution();
-        fault(code ? code : PLAN_UNDERRUN_FAULT);
+
+        m_windows->cursor = {activeChunk().id, currentSpan().id, 0};
+        m_snapshot.activeSpan = currentSpan().id;
+        m_snapshot.spanProgress = 0;
+        applyScheduledEventsForCurrentSpan();
+        if (m_snapshot.state != BackendState::Faulted) {
+            emitExecutionMarkersThrough(0.0);
+        }
     }
 
     void ProductionExecutorCore::applyScheduledEventsForCurrentSpan() noexcept {
-        if (m_stopping || !hasExecution()) {
+        if (!hasExecution()) {
             return;
         }
 
@@ -2767,7 +2776,7 @@ namespace ngc {
 
     void ProductionExecutorCore::emitExecutionMarkersThrough(
         const double parameter) noexcept {
-        if (m_stopping || !hasExecution()) {
+        if (!hasExecution()) {
             return;
         }
 
@@ -2886,7 +2895,6 @@ namespace ngc {
             accountForDequeued();
             release(index);
         }
-        m_stopping = false;
         m_planStop.reset();
         resetFeedRetiming();
         m_span = 0;
@@ -2898,7 +2906,6 @@ namespace ngc {
         m_triggeredJointMask = 0;
         m_triggeredJointCompletionStatus =
             TriggeredMoveStatus::ReachedTarget;
-        m_stopTailFaultCode = 0;
         m_snapshot.activeChunk = 0;
         m_snapshot.activeSpan = 0;
         m_snapshot.spanProgress = 0;
@@ -2942,24 +2949,13 @@ namespace ngc {
 
     void ProductionExecutorCore::refreshSnapshot() noexcept {
         m_snapshot.activeNormalMotionRemainingSeconds = 0.0;
-        m_snapshot.stopBranchRemainingSeconds = 0.0;
         m_snapshot.queuedNormalMotionSeconds = 0;
         m_snapshot.queuedExecutionItems =
             m_queuedExecutionItems.load(std::memory_order_acquire);
-        if (executingPlan()) {
-            const auto &chunk = activeChunk();
-            if (m_stopping) {
-                m_snapshot.stopBranchRemainingSeconds =
-                    remainingDuration(chunk.stopTail, m_span, m_spanElapsed);
-            } else {
-                m_snapshot.activeNormalMotionRemainingSeconds =
-                    remainingDuration(
-                        chunk.normalMotion, m_span, m_spanElapsed);
-                m_snapshot.stopBranchRemainingSeconds =
-                    remainingDuration(chunk.stopTail, 0, 0.0);
-            }
+        if (executingPlan() && !m_planStop) {
+            m_snapshot.activeNormalMotionRemainingSeconds = remainingDuration(activeChunk().normalMotion, m_span, m_spanElapsed);
         }
-        if (m_windows && !m_stopping) {
+        if (m_windows && !m_planStop) {
             const auto &w = *m_windows;
             if (w.active && w.chunk) {
                 const auto count = w.active->normal.chunks
@@ -2973,7 +2969,7 @@ namespace ngc {
             }
         }
         m_snapshot.committedNormalMotionSeconds =
-            m_snapshot.state == BackendState::Running && !m_stopping
+            m_snapshot.state == BackendState::Running
             ? m_snapshot.activeNormalMotionRemainingSeconds
                 + m_snapshot.queuedNormalMotionSeconds
             : 0.0;
@@ -3014,9 +3010,6 @@ namespace ngc {
 
     const AxisPolynomialSpan &
     ProductionExecutorCore::currentSpan() const noexcept {
-        const auto &chunk = activeChunk();
-
-        return m_stopping
-            ? chunk.stopTail[m_span] : chunk.normalMotion[m_span];
+        return activeChunk().normalMotion[m_span];
     }
 }

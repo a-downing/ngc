@@ -134,7 +134,6 @@ namespace ngc {
     };
 
     inline constexpr std::size_t MAX_NORMAL_SPANS_PER_CHUNK = 256;
-    inline constexpr std::size_t MAX_STOP_SPANS_PER_CHUNK = 16;
     inline constexpr std::size_t MAX_EVENTS_PER_CHUNK = 16;
     inline constexpr std::size_t MAX_EXECUTION_MARKERS_PER_CHUNK = 256;
 
@@ -144,9 +143,9 @@ namespace ngc {
         double parameter = 0.0;
     };
 
-    enum class StopTailPolicy : std::uint8_t {
+    enum class ChunkExit : std::uint8_t {
         ContinuationRequired,
-        StopAllowed,
+        Terminal,
     };
 
     template<typename T, std::size_t Capacity>
@@ -178,12 +177,10 @@ namespace ngc {
         BranchSequence predecessorBranch = 0;
         BranchSequence branch = 0;
         FixedArray<AxisPolynomialSpan, MAX_NORMAL_SPANS_PER_CHUNK> normalMotion;
-        FixedArray<AxisPolynomialSpan, MAX_STOP_SPANS_PER_CHUNK> stopTail;
         FixedArray<ScheduledEvent, MAX_EVENTS_PER_CHUNK> events;
         FixedArray<ExecutionMarker, MAX_EXECUTION_MARKERS_PER_CHUNK> markers;
         MotionState branchState{};
-        MotionState stopState{};
-        StopTailPolicy stopTailPolicy = StopTailPolicy::ContinuationRequired;
+        ChunkExit exit = ChunkExit::ContinuationRequired;
     };
 
     static_assert(std::is_trivially_copyable_v<PlanChunk>);
@@ -498,7 +495,6 @@ namespace ngc {
         double activeNormalMotionRemainingSeconds = 0.0;
         double queuedNormalMotionSeconds = 0.0;
         double committedNormalMotionSeconds = 0.0;
-        double stopBranchRemainingSeconds = 0.0;
         double executionRate = 1.0;
         double executionRateAcceleration = 0.0;
         std::uint32_t queuedExecutionItems = 0;

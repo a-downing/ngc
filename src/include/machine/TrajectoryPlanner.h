@@ -140,13 +140,12 @@ namespace ngc {
         bool operatorHold = false;
         bool protecting = false;
         bool restartPending = false;
-        // Latest matched snapshot, in reference seconds. The independent
-        // tail, alternative and successor describe mutually exclusive paths.
+        // Latest matched snapshot, in reference seconds. The
+        // alternative and successor describe mutually exclusive paths.
         ChunkId sampledChunk = 0;
         double remainingNormal = 0;
         double remainingAlternative = 0;
         double readySuccessor = 0;
-        double independentTail = 0;
         std::uint64_t capacityRejections = 0;
         std::uint64_t capacityRetries = 0;
 
@@ -206,7 +205,6 @@ namespace ngc {
         std::uint64_t blendedCommands = 0;
         std::size_t maximumWindowCommands = 0;
         std::uint32_t maximumNormalSpans = 0;
-        std::uint32_t maximumStopSpans = 0;
         double plannedDuration = 0.0;
         double lastPlanningSeconds = 0.0;
         double maximumPlanningSeconds = 0.0;
@@ -733,63 +731,20 @@ namespace ngc {
                 limit * trajectory_detail::DYNAMIC_LIMIT_RATIO);
         }
 
-        static std::expected<void, std::string> verifyStopBranch(const PlanChunk &chunk, const TrajectoryLimits &limits) {
-            if(chunk.normalMotion.size == 0) return std::unexpected("planned chunk has no normal motion");
-            if(chunk.stopTail.size == 0) return std::unexpected("planned chunk has no bounded stop branch");
-            const auto discontinuity = [](const position_t &a, const position_t &b) {
-                return (a-b).length() > 1e-8;
-            };
-            const auto normalEnd =
-                executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
-            if(discontinuity(normalEnd.position,chunk.branchState.position)
-               ||discontinuity(normalEnd.velocity,chunk.branchState.velocity)
-               ||discontinuity(normalEnd.acceleration,chunk.branchState.acceleration))
-                return std::unexpected(std::format(
-                    "planned chunk branch state does not match normal-motion terminal state: "
-                    "position={} velocity={} acceleration={}",
-                    (normalEnd.position-chunk.branchState.position).length(),
-                    (normalEnd.velocity-chunk.branchState.velocity).length(),
-                    (normalEnd.acceleration-chunk.branchState.acceleration).length()));
-            auto previous = chunk.branchState;
-            for(const auto &span : chunk.stopTail) {
-                if (span.degree != ExecutionPolynomialDegree::Cubic) {
-                    return std::unexpected(
-                        "planned stop branch contains a non-cubic span");
-                }
-                if(!std::isfinite(span.duration) || span.duration <= 0.0)
-                    return std::unexpected("planned stop branch contains an invalid span duration");
-                const auto start = executionSpanStart(span);
-                if(discontinuity(start.position, previous.position)
-                   || discontinuity(start.velocity, previous.velocity)
-                   || discontinuity(start.acceleration, previous.acceleration))
-                    return std::unexpected("planned stop branch is discontinuous at a span boundary");
-                for(const auto component : AXIS_COMPONENTS) {
-                    if(exceedsVelocityLimit(
-                           trajectory_detail::maximumAxisVelocity(span, component),
-                               limits.axisVelocity.*component)
-                       || exceedsDynamicLimit(
-                          trajectory_detail::maximumAxisAcceleration(span, component),
-                                  limits.axisAcceleration.*component)
-                       || exceedsDynamicLimit(
-                          trajectory_detail::maximumAxisJerk(span, component),
-                                  limits.axisJerk.*component))
-                        return std::unexpected("planned stop branch exceeds a configured axis limit");
-                }
-                if(exceedsDynamicLimit(
-                       trajectory_detail::maximumPathAcceleration(span),
-                           limits.pathAcceleration)
-                   || exceedsDynamicLimit(
-                      trajectory_detail::maximumPathJerk(span),
-                              limits.pathJerk))
-                    return std::unexpected("planned stop branch exceeds a configured path limit");
-                previous = executionSpanEnd(span);
+        static std::expected<void, std::string> verifyBranchState(const PlanChunk &chunk) {
+            if (!chunk.normalMotion.size) {
+                return std::unexpected("planned chunk has no motion");
             }
-            if(discontinuity(previous.position, chunk.stopState.position)
-               || discontinuity(previous.velocity, chunk.stopState.velocity)
-               || discontinuity(previous.acceleration, chunk.stopState.acceleration))
-                return std::unexpected("planned stop branch terminal state does not match its declared stop state");
-            if(chunk.stopState.velocity.length() > 1e-8 || chunk.stopState.acceleration.length() > 1e-8)
-                return std::unexpected("planned stop branch does not terminate at rest");
+
+            const auto end = executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
+            const auto position = (end.position - chunk.branchState.position).length();
+            const auto velocity = (end.velocity - chunk.branchState.velocity).length();
+            const auto acceleration = (end.acceleration - chunk.branchState.acceleration).length();
+            if (!(position <= 1e-8 && velocity <= 1e-8 && acceleration <= 1e-8)) {
+                return std::unexpected(std::format("planned chunk branch state mismatch, position={} velocity={} acceleration={}",
+                    position, velocity, acceleration));
+            }
+
             return {};
         }
 
@@ -884,7 +839,8 @@ namespace ngc {
                 previousSpan=span.id;
                 ++spanIndex;
             }
-            return {};
+
+            return verifyBranchState(chunk);
         }
 
         std::expected<void,std::string> verifyContinuousPlan(
@@ -894,7 +850,7 @@ namespace ngc {
             BranchSequence predecessor=chunks.front().predecessorBranch;
             for(std::size_t chunkIndex=0;chunkIndex<chunks.size();++chunkIndex) {
                 const auto &chunk=chunks[chunkIndex];
-                if (!chunk.normalMotion.validSize() || !chunk.stopTail.validSize() || !chunk.markers.validSize()
+                if (!chunk.normalMotion.validSize() || !chunk.markers.validSize()
                         || !chunk.events.validSize() || chunk.events.size != 0) {
                     return std::unexpected("invalid continuous route packet");
                 }
@@ -943,12 +899,6 @@ namespace ngc {
             if (!continuousSeam(entry, executionSpanStart(plan.chunks.front().normalMotion[0]))) {
                 return std::unexpected("discontinuous emitted route entry");
             }
-            for (const auto &chunk : plan.chunks) {
-                m_compiler.checkCancellation();
-                if (auto result = verifyStopBranch(chunk, limits()); !result) {
-                    return std::unexpected(std::format("chunk {} stop branch: {}", chunk.id, result.error()));
-                }
-            }
             if (stationary) {
                 const auto end = emittedExit(plan);
                 const auto &last = geometry.pieces.back();
@@ -964,15 +914,9 @@ namespace ngc {
             return {};
         }
 
-        // The compiler emits all normal IDs first, then the tails. Markers
-        // use local polynomial indices while activations carry permanent IDs.
+        // Markers use local polynomial indices while activations carry permanent IDs.
         static bool validReferences(const ContinuousTrajectoryPlan &plan, const PreparedContinuousGeometry &geometry,
                 TrajectoryCompiler::RouteIds ids, const bool stationary) {
-            auto nextSpan = ids.span;
-            auto nextTail = nextSpan;
-            for (const auto &chunk : plan.chunks) {
-                nextTail += chunk.normalMotion.size;
-            }
             std::size_t index = 0;
             std::vector<ExecutionMarkerId> activated(geometry.commands.size());
             for (std::size_t i = 0; i < plan.chunks.size(); ++i) {
@@ -980,17 +924,12 @@ namespace ngc {
                 const bool terminal = stationary && i + 1 == plan.chunks.size();
                 if (chunk.epoch != ids.epoch || chunk.id == 0 || chunk.id != ids.chunk++
                         || chunk.id != chunk.branch || chunk.predecessorBranch != ids.predecessor
-                        || (chunk.stopTailPolicy == StopTailPolicy::StopAllowed) != terminal) {
+                        || (chunk.exit == ChunkExit::Terminal) != terminal) {
                     return false;
                 }
                 ids.predecessor = chunk.branch;
                 for (const auto &span : chunk.normalMotion) {
-                    if (span.id == 0 || span.id != nextSpan++) {
-                        return false;
-                    }
-                }
-                for (const auto &span : chunk.stopTail) {
-                    if (span.id == 0 || span.id != nextTail++) {
+                    if (span.id == 0 || span.id != ids.span++) {
                         return false;
                     }
                 }
@@ -1014,7 +953,7 @@ namespace ngc {
                 }
             }
 
-            return index == plan.activations.size() && ids.chunk != 0 && nextTail != 0 && ids.marker != 0;
+            return index == plan.activations.size() && ids.chunk != 0 && ids.span != 0 && ids.marker != 0;
         }
 
         void record(const ExecutionItem &item,const std::size_t commandCount=1) {
@@ -1023,8 +962,6 @@ namespace ngc {
                 ++m_diagnostics.planChunks;
                 m_diagnostics.maximumNormalSpans = std::max(
                     m_diagnostics.maximumNormalSpans, chunk->normalMotion.size);
-                m_diagnostics.maximumStopSpans = std::max(
-                    m_diagnostics.maximumStopSpans, chunk->stopTail.size);
                 for(const auto &span : chunk->normalMotion)
                     m_diagnostics.plannedDuration += span.duration;
             }
@@ -1064,15 +1001,15 @@ namespace ngc {
         // Packet verification depends only on the local dynamic limits,
         // position limits and sub-servo jerk policy.
         static bool verifiedContinuousPacket(const PlanChunk &chunk, const PacketVerificationPolicy &policy) {
-            return chunk.normalMotion.validSize() && chunk.stopTail.validSize() && chunk.markers.validSize()
+            return chunk.normalMotion.validSize() && chunk.markers.validSize()
                 && chunk.events.size == 0 && verifyNormalMotion(chunk, policy.limits, policy.servoPeriod)
-                && verifyStopBranch(chunk, policy.limits) && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
+                && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
         }
 
         // Called after structural validation, only for a single initial terminal packet.
         static bool verifiedExactPacket(const PlanChunk &chunk, const PacketVerificationPolicy &policy) {
             if (chunk.markers.size != 1 || chunk.markers[0].span || chunk.markers[0].parameter != 0
-                    || chunk.events.size > 1 || chunk.stopTail.size != 1) {
+                    || chunk.events.size > 1) {
                 return false;
             }
             const auto constant = [](const AxisPolynomialSpan &span) {
@@ -1087,9 +1024,8 @@ namespace ngc {
                 }
             }
 
-            return constant(chunk.stopTail[0])
-                && verifyNormalMotion(chunk, policy.limits, policy.servoPeriod, ExecutionPolynomialDegree::Cubic)
-                && verifyStopBranch(chunk, policy.limits) && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
+            return verifyNormalMotion(chunk, policy.limits, policy.servoPeriod, ExecutionPolynomialDegree::Cubic)
+                && trajectory_detail::withinPositionLimits(chunk, policy.limits.axisPosition);
         }
 
         bool verifiedContinuousPacket(const PlanChunk &chunk) const {
@@ -1377,7 +1313,7 @@ namespace ngc {
                         input.preparedPiece ? &*input.preparedPiece : nullptr);
                     m_diagnostics.timeLaw+=m_compiler.lastTimeLawDiagnostics();
                     if(!chunk) return std::unexpected(chunk.error());
-                    if (auto verified = verifyStopBranch(*chunk, limits()); !verified) {
+                    if (auto verified = verifyBranchState(*chunk); !verified) {
                         return std::unexpected(std::format("{}; command {}", verified.error(), input.command.index()));
                     }
                     return ExecutionItem { *chunk };

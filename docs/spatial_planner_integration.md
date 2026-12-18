@@ -496,7 +496,7 @@ The adaptive mesh, generated constraints and older modes remain useful compariso
 
 ### 2. NGC mode selection and materialization (implemented)
 
-[TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp) maps each mode explicitly and uses the existing materialization callback, axis checks and stop-tail construction. The GUI and [simulation diagnostic](../tools/ngc_simulation_diagnostic.cpp) share a parser. The cluster spline regression runs in Optimized and Spatial. NGC and all four PathTempo test suites passed.
+[TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp) maps each mode explicitly and uses the existing materialization callback, axis checks and on-path stop proof. The GUI and [simulation diagnostic](../tools/ngc_simulation_diagnostic.cpp) share a parser. The cluster spline regression runs in Optimized and Spatial. NGC and all four PathTempo test suites passed.
 
 Run `ngc_simulation_diagnostic g64_dense_timing_test.ngc 600 10 --mode=spatial` with the usual simulation inputs. Inspect `final status` even when the process exits successfully. The `spatial published` counters describe the final solver pass for published continuous plans. They exclude discarded probes and earlier correction passes.
 
@@ -671,7 +671,7 @@ At 100% feed the instrumented backward pass fell from about 4.4 to 2.0 ms. Five 
 
 ### 4. Validate and decide on rollout
 
-Run PathTempo and NGC tests, then hardware-free simulations at 50%, 100% and 150% feed on the reference path and unrelated programs. Include dense splines, arcs, very short moves, exact stops, mixed feeds and unequal axis limits. Compare Zero, Optimized and Spatial on identical inputs. Report total motion time, planning median, p95, p99 and maximum, fallback frequency, retries, materialization time and stop-tail cost. Investigate the higher 150% duration penalty.
+Run PathTempo and NGC tests, then hardware-free simulations at 50%, 100% and 150% feed on the reference path and unrelated programs. Include dense splines, arcs, very short moves, exact stops, mixed feeds and unequal axis limits. Compare Zero, Optimized and Spatial on identical inputs. Report total motion time, planning median, p95, p99 and maximum, fallback frequency, retries, materialization time and suffix proof cost. Investigate the higher 150% duration penalty.
 
 Keep Spatial opt-in until those results support changing the default. Feed override is a separate follow-up requiring arbitrary moving states, queue replacement semantics and latency measurements. A 20 ms standalone solve does not establish a 20 ms override response.
 

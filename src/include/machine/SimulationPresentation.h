@@ -58,7 +58,6 @@ namespace ngc {
         double trajectoryBackendActiveNormalRemainingSeconds = 0.0;
         double trajectoryBackendQueuedNormalSeconds = 0.0;
         double trajectoryBackendCommittedNormalSeconds = 0.0;
-        double trajectoryBackendStopBranchSeconds = 0.0;
         std::uint32_t trajectoryBackendQueuedExecutionItems = 0;
         BranchSequence trajectoryBackendLastBranch = 0;
         std::uint32_t trajectoryBackendFaultCode = 0;

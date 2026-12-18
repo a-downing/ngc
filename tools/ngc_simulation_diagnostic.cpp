@@ -758,7 +758,7 @@ int main(const int argc, char **argv) {
             std::println(
                 "t={:.6f} backend={} epoch={} chunk={} span={} progress={:.6f} "
                 "v={:.9g} a={:.9g} committed={:.6f}s active={:.6f}s queued={:.6f}s "
-                "stop={:.6f}s queued_items={} xyz=[{:.9g},{:.9g},{:.9g}] block='{}'\n"
+                "queued_items={} xyz=[{:.9g},{:.9g},{:.9g}] block='{}'\n"
                 "  span_detail={}\n  driver={}\n  latest_plan={}",
                 snapshot.programElapsedSeconds,backendName(snapshot.trajectoryBackendState),
                 lastEpoch,lastChunk,lastSpan,snapshot.trajectoryBackendSpanProgress,
@@ -766,7 +766,6 @@ int main(const int argc, char **argv) {
                 snapshot.trajectoryBackendCommittedNormalSeconds,
                 snapshot.trajectoryBackendActiveNormalRemainingSeconds,
                 snapshot.trajectoryBackendQueuedNormalSeconds,
-                snapshot.trajectoryBackendStopBranchSeconds,
                 snapshot.trajectoryBackendQueuedExecutionItems,
                 snapshot.machinePosition.x,snapshot.machinePosition.y,snapshot.machinePosition.z,
                 block,snapshot.trajectoryBackendSpanDetail,
@@ -821,11 +820,11 @@ int main(const int argc, char **argv) {
         windows.normalSeconds, windows.alternativeSeconds, windows.normalSeconds + windows.alternativeSeconds, windows.supplyRests);
     const auto printTiming = [](std::string_view group, const ngc::ContinuousCompilationTiming &timing) {
         std::println("compile {} calls={} callbacks={} total_ms={:.2f} path_tempo_ms={:.2f} "
-                     "materialization_ms={:.2f} stop_tails_ms={:.2f} position_checks_ms={:.2f} other_ms={:.2f}",
+                     "materialization_ms={:.2f} position_checks_ms={:.2f} other_ms={:.2f}",
             group, timing.calls, timing.callbacks, timing.totalSeconds * 1000, timing.pathTempoSeconds * 1000,
-            timing.materializationSeconds * 1000, timing.stopTailSeconds * 1000, timing.positionCheckSeconds * 1000,
+            timing.materializationSeconds * 1000, timing.positionCheckSeconds * 1000,
             (timing.totalSeconds - timing.pathTempoSeconds - timing.materializationSeconds
-                - timing.stopTailSeconds - timing.positionCheckSeconds) * 1000);
+                - timing.positionCheckSeconds) * 1000);
     };
     printTiming("all", planning.timeLaw.compilation);
     printTiming("published", planning.publishedTimeLaw.compilation);

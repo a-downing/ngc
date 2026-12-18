@@ -362,7 +362,6 @@ namespace ngc {
         double totalSeconds = 0.0;
         double pathTempoSeconds = 0.0;
         double materializationSeconds = 0.0;
-        double stopTailSeconds = 0.0;
         double positionCheckSeconds = 0.0;
 
         ContinuousCompilationTiming &operator+=(const ContinuousCompilationTiming &other) {
@@ -371,7 +370,6 @@ namespace ngc {
             totalSeconds += other.totalSeconds;
             pathTempoSeconds += other.pathTempoSeconds;
             materializationSeconds += other.materializationSeconds;
-            stopTailSeconds += other.stopTailSeconds;
             positionCheckSeconds += other.positionCheckSeconds;
             return *this;
         }
@@ -771,8 +769,7 @@ namespace ngc {
             const PreparedPathPiece *preparedPiece = nullptr);
         // Prepared geometry is immutable and may be constructed by a different
         // NRT thread. Timing consumes its command metadata here while keeping
-        // all dynamic limits, time laws, proof, packetization, and stop-tail
-        // generation on the planning owner.
+        // all dynamic limits, time laws, proof and packetization on the planning owner.
         std::expected<std::unique_ptr<ContinuousTrajectoryPlan>, std::string> compileContinuous(
             const PreparedContinuousGeometry &geometry, double blendScale,
             std::optional<MotionState> startState = std::nullopt,

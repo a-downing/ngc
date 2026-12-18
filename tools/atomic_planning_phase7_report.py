@@ -36,7 +36,7 @@ def summarize(row, directory):
         equal(data["window_liveTickets"], 0)
     if row["status"] == "Completed":
         equal(data["polynomial"], data["publishedSeconds"] + data["window_alternativeSeconds"])
-        equal(data["spans"] - data["tailSpans"], data["publishedSpans"] + data["window_alternativeSpans"])
+        equal(data["spans"], data["publishedSpans"] + data["window_alternativeSpans"])
         equal(data["window_supplyRests"], data["restarts"] + data["window_exhaustedClosures"])
         equal(data["window_alternatives"], data["window_supplyRests"])
         if shared:
@@ -54,7 +54,7 @@ def summarize(row, directory):
                    withCandidate=sum(b["candidate"] == "true" for b in branches),
                    noLaterSlice=sum(b["later"] == "0" for b in branches),
                    growthSample=re.search(r"^GROWTH sample=(\d+)", log, re.M)[1])
-    motion = sum(data[k] for k in ("polynomial", "trigger", "braking", "tail"))
+    motion = sum(data[k] for k in ("polynomial", "trigger", "braking"))
     row.update(planner=sum(data[k] for k in ("successfulSeconds", "unsuccessfulSeconds", "singleSeconds")),
                motion=motion, effective=motion / data["wall"],
                restartMean=data["restartSum"] / data["restarts"] if data["restarts"] else "",

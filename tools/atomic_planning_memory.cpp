@@ -83,14 +83,10 @@ namespace {
             SpanId id = 100;
             for (auto &item : plan->items) {
                 auto &chunk = std::get<PlanChunk>(item);
-                auto fill = [&](auto &array) {
-                    auto polynomial = array[0];
-                    do {
-                        polynomial.id = ++id;
-                    } while (array.push(polynomial));
-                };
-                fill(chunk.normalMotion);
-                fill(chunk.stopTail);
+                auto polynomial = chunk.normalMotion[0];
+                do {
+                    polynomial.id = ++id;
+                } while (chunk.normalMotion.push(polynomial));
             }
         }
         const auto handle = peer.stage(plan);
@@ -105,8 +101,6 @@ namespace {
     }
 
     void simulate(const char *path, const char *mode, bool preserve) {
-        const bool asynchronous = std::string_view(mode) == "worker";
-
         auto configuration = loadMachineConfiguration("machine.toml").value();
         configuration.machineExecutor.reset();
         ToolTable tools;
@@ -115,7 +109,7 @@ namespace {
         for (auto name : {"autoload/hello.ngc", "autoload/world.ngc", "autoload/tool_change.ngc", path}) {
             programs.emplace_back(readFile(name).value(), name);
         }
-        MachineSessionManager worker(configuration, {.enabled = asynchronous});
+        MachineSessionManager worker(configuration);
         auto authority = worker.state().authority;
         worker.setTickMultiplier(50);
         ContinuousPlanningEffort effort;
@@ -159,6 +153,7 @@ int main(int argc, char **argv) {
         SIZE(Core::WindowRuntime);
         SIZE(decltype(Core::m_events));
         SIZE(decltype(Core::WindowRuntime::events));
+        SIZE(PlanChunk);
         SIZE(Pool::Slot);
         SIZE(HostedExecutorRuntime);
         SIZE(ngc::detail::MachineSessionHost);
@@ -188,7 +183,7 @@ int main(int argc, char **argv) {
     } else if (argc == 4) {
         const auto state = std::string_view(argv[3]);
         check(state == "preserve" || state == "reset", "state");
-        check(std::string_view(argv[2]) == "sync" || std::string_view(argv[2]) == "worker", "mode");
+        check(std::string_view(argv[2]) == "worker", "Simulation uses the planning worker");
         stateMode = argv[3];
         simulate(argv[1], argv[2], state == "preserve");
     } else {

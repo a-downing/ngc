@@ -22,7 +22,6 @@
 #include <vector>
 
 #include <path_tempo/Planner.h>
-#include <ruckig/ruckig.hpp>
 
 namespace ngc {
     namespace {
@@ -635,103 +634,6 @@ namespace ngc {
             };
         }
 
-        std::array<double,6> axisArray(const position_t &value) {
-            return {value.x,value.y,value.z,value.a,value.b,value.c};
-        }
-
-        position_t axisPosition(const std::array<double,6> &value) {
-            return {value[0],value[1],value[2],value[3],value[4],value[5]};
-        }
-
-        AxisPolynomialSpan constantJerkSpan(const SpanId id,const MotionState &from,
-                                            const position_t &jerk,const MotionState &to,
-                                            const double duration) {
-            AxisPolynomialSpan result;
-            result.id=id;
-            result.duration=duration;
-            result.inverseDuration=1.0/duration;
-            result.inverseDurationSquared=result.inverseDuration*result.inverseDuration;
-            result.inverseDurationCubed=result.inverseDurationSquared*result.inverseDuration;
-            result.origin = from.position;
-            result.coefficients[0] = scaled(from.velocity, duration);
-            result.coefficients[1] =
-                scaled(from.acceleration, duration * duration / 2.0);
-            result.coefficients[2] =
-                scaled(jerk, duration * duration * duration / 6.0);
-            (void)to;
-            return result;
-        }
-
-        std::expected<std::vector<AxisPolynomialSpan>,std::string> stoppingSpans(
-                const MotionState &from,const TrajectoryLimits &limits,SpanId &nextSpan) {
-            ruckig::InputParameter<6> input;
-            input.control_interface=ruckig::ControlInterface::Velocity;
-            input.current_position=axisArray(from.position);
-            input.current_velocity=axisArray(from.velocity);
-            input.current_acceleration=axisArray(from.acceleration);
-            input.target_velocity={0.0,0.0,0.0,0.0,0.0,0.0};
-            input.target_acceleration={0.0,0.0,0.0,0.0,0.0,0.0};
-            const auto conservative=1.0/std::sqrt(6.0);
-            const auto acceleration=axisArray(limits.axisAcceleration);
-            const auto jerk=axisArray(limits.axisJerk);
-            for(std::size_t axis=0;axis<6;++axis) {
-                input.max_acceleration[axis]=std::min(acceleration[axis],
-                    limits.pathAcceleration*conservative);
-                input.max_jerk[axis]=std::min(jerk[axis],limits.pathJerk*conservative);
-            }
-            ruckig::Ruckig<6> generator;
-            ruckig::Trajectory<6> trajectory;
-            if(generator.calculate(input,trajectory)!=ruckig::Result::Working)
-                return std::unexpected("Ruckig failed to calculate a moving-boundary stop trajectory");
-
-            std::vector<double> times{0.0,trajectory.get_duration()};
-            const auto trajectoryProfiles=trajectory.get_profiles();
-            const auto &profiles=trajectoryProfiles.front();
-            for(const auto &profile:profiles) {
-                auto elapsed=0.0;
-                for(const auto duration:profile.brake.t) {
-                    elapsed+=duration;
-                    if(elapsed>1e-12&&elapsed<trajectory.get_duration()-1e-12)
-                        times.push_back(elapsed);
-                }
-                for(const auto cumulative:profile.t_sum) {
-                    const auto time=profile.brake.duration+cumulative;
-                    if(time>1e-12&&time<trajectory.get_duration()-1e-12)
-                        times.push_back(time);
-                }
-            }
-            std::ranges::sort(times);
-            times.erase(std::unique(times.begin(),times.end(),[](const double left,const double right) {
-                return std::abs(left-right)<=1e-11;
-            }),times.end());
-
-            std::vector<AxisPolynomialSpan> result;
-            result.reserve(times.size()-1);
-            MotionState previous=from;
-            for(std::size_t boundary=1;boundary<times.size();++boundary) {
-                const auto start=times[boundary-1];
-                const auto end=times[boundary];
-                const auto duration=end-start;
-                if(duration<=1e-12) continue;
-                std::array<double,6> position{},velocity{},acceleration{},jerkAtMiddle{};
-                std::size_t section=0;
-                trajectory.at_time(end,position,velocity,acceleration);
-                std::array<double,6> ignoredPosition{},ignoredVelocity{},ignoredAcceleration{};
-                trajectory.at_time(std::midpoint(start,end),ignoredPosition,ignoredVelocity,
-                    ignoredAcceleration,jerkAtMiddle,section);
-                MotionState terminal{axisPosition(position),axisPosition(velocity),axisPosition(acceleration)};
-                if (nextSpan == std::numeric_limits<SpanId>::max()) {
-                    return std::unexpected("stop tail identifier exhausted");
-                }
-                result.push_back(constantJerkSpan(nextSpan++,previous,axisPosition(jerkAtMiddle),
-                    terminal,duration));
-                previous=terminal;
-            }
-            if(result.empty())
-                return std::unexpected("moving-boundary stop trajectory produced no polynomial spans");
-            return result;
-        }
-
         template<typename PositionAt>
         bool verifiesArcTolerance(const AxisPolynomialSpan &span, const double distance0, const double distance1,
                                   const double velocity0, const double velocity1, const double tolerance,
@@ -992,44 +894,35 @@ namespace ngc {
 
         std::optional<std::string> planChunkPositionViolation(
                 const PlanChunk &chunk, const AxisPositionLimits &limits) {
-            const auto validate = [&](const auto &spans,
-                                      const std::string_view section)
-                    -> std::optional<std::string> {
-                for (const auto &span : spans) {
-                    for (std::size_t axis = 0;
-                            axis < AXIS_COMPONENTS.size(); ++axis) {
-                        const auto component = AXIS_COMPONENTS[axis];
-                        if (axisPositionControlHullWithinLimits(
-                                span, component, limits.minimum.*component,
-                                limits.maximum.*component)) {
-                            continue;
-                        }
-                        const auto range = trajectory_detail::axisPositionRange(
-                            span, component);
-                        if (!std::isfinite(range.minimum)
-                           || !std::isfinite(range.maximum)
-                           || range.minimum < limits.minimum.*component
-                                - POSITION_LIMIT_TOLERANCE
-                           || range.maximum > limits.maximum.*component
-                                + POSITION_LIMIT_TOLERANCE) {
-                            return std::format(
-                                "trajectory chunk {} {} execution span {} axis {} "
-                                "range [{}, {}] is outside [{}, {}]",
-                                chunk.id, section, span.id, AXIS_NAMES[axis],
-                                range.minimum, range.maximum,
-                                limits.minimum.*component,
-                                limits.maximum.*component);
-                        }
+            for (const auto &span : chunk.normalMotion) {
+                for (std::size_t axis = 0;
+                        axis < AXIS_COMPONENTS.size(); ++axis) {
+                    const auto component = AXIS_COMPONENTS[axis];
+                    if (axisPositionControlHullWithinLimits(
+                            span, component, limits.minimum.*component,
+                            limits.maximum.*component)) {
+                        continue;
+                    }
+                    const auto range = trajectory_detail::axisPositionRange(
+                        span, component);
+                    if (!std::isfinite(range.minimum)
+                       || !std::isfinite(range.maximum)
+                       || range.minimum < limits.minimum.*component
+                            - POSITION_LIMIT_TOLERANCE
+                       || range.maximum > limits.maximum.*component
+                            + POSITION_LIMIT_TOLERANCE) {
+                        return std::format(
+                            "trajectory chunk {} normal execution span {} axis {} "
+                            "range [{}, {}] is outside [{}, {}]",
+                            chunk.id, span.id, AXIS_NAMES[axis],
+                            range.minimum, range.maximum,
+                            limits.minimum.*component,
+                            limits.maximum.*component);
                     }
                 }
-
-                return std::nullopt;
-            };
-            if (auto violation = validate(chunk.normalMotion, "normal")) {
-                return violation;
             }
 
-            return validate(chunk.stopTail, "stop-tail");
+            return std::nullopt;
         }
 
         struct QuinticConstraintBounds {
@@ -1584,7 +1477,7 @@ namespace ngc {
     bool TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {
         auto after = m_ids;
         for (const auto &chunk : stop.chunks) {
-            const auto spans = chunk.normalMotion.size + chunk.stopTail.size;
+            const auto spans = chunk.normalMotion.size;
             if (!after.fits(1, spans, chunk.markers.size)) {
                 return false;
             }
@@ -1605,10 +1498,7 @@ namespace ngc {
             for (auto &span : chunk.normalMotion) {
                 span.id += spanOffset;
             }
-            for (auto &span : chunk.stopTail) {
-                span.id += spanOffset;
-            }
-            m_ids.span += chunk.normalMotion.size + chunk.stopTail.size;
+            m_ids.span += chunk.normalMotion.size;
             for (auto &marker : chunk.markers) {
                 marker.id += markerOffset;
             }
@@ -1640,7 +1530,7 @@ namespace ngc {
         if(std::holds_alternative<ProbeMove>(command))
             return std::unexpected("probe moves must be compiled as executor-owned triggered moves");
 
-        if (!m_ids.fits(1, MAX_NORMAL_SPANS_PER_CHUNK + MAX_STOP_SPANS_PER_CHUNK, 1)) {
+        if (!m_ids.fits(1, MAX_NORMAL_SPANS_PER_CHUNK, 1)) {
             return std::unexpected("trajectory identifier exhausted");
         }
 
@@ -1961,12 +1851,7 @@ namespace ngc {
             executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
         chunk.branchState.velocity = {};
         chunk.branchState.acceleration = {};
-        const PathSample held { chunk.branchState.position, {} };
-        auto stop = hermite(m_ids.span++, held, held, 0.0, 0.0, 1e-6);
-        if(!chunk.stopTail.push(stop))
-            return std::unexpected("trajectory chunk stop-tail capacity exceeded");
-        chunk.stopState = chunk.branchState;
-        chunk.stopTailPolicy = StopTailPolicy::StopAllowed;
+        chunk.exit = ChunkExit::Terminal;
         if (!chunk.markers.push({
                 .id = m_ids.marker++,
                 .span = 0,
@@ -3805,41 +3690,14 @@ namespace ngc {
             }
             chunk.branchState =
                 executionSpanEnd(chunk.normalMotion[chunk.normalMotion.size - 1]);
-            if (nextSpan == std::numeric_limits<SpanId>::max()) {
-                return std::unexpected("continuous stop tail identifier exhausted");
-            }
-            const StageTimer stopTimer{timing.stopTailSeconds};
-            if(chunk.branchState.velocity.length()<=1e-10
-               &&chunk.branchState.acceleration.length()<=1e-10) {
-                chunk.branchState.velocity={};
-                chunk.branchState.acceleration={};
-                const PathSample held{chunk.branchState.position,{}};
-                auto stop=hermite(nextSpan++,held,held,0.0,0.0,1e-6);
-                if(!chunk.stopTail.push(stop))
-                    return std::unexpected("continuous trajectory terminal stop-tail capacity exceeded");
-                chunk.stopState=chunk.branchState;
-            } else {
-                auto stop=stoppingSpans(chunk.branchState,m_limits,nextSpan);
-                if(!stop) return std::unexpected(std::format(
-                    "continuous trajectory failed to generate stop tail for packet {} at staged span {}: {}",
-                    result->chunks.size()-1,range.pastLastSpan,
-                    stop.error()));
-                if(stop->size()>MAX_STOP_SPANS_PER_CHUNK)
-                    return std::unexpected(std::format(
-                        "continuous trajectory moving stop tail exceeds fixed capacity for packet {} at "
-                        "staged span {}: required={} allowed={}",
-                        result->chunks.size()-1,range.pastLastSpan,
-                        stop->size(),MAX_STOP_SPANS_PER_CHUNK));
-                for(const auto &span:*stop) (void)chunk.stopTail.push(span);
-                chunk.stopState = executionSpanEnd(
-                    chunk.stopTail[chunk.stopTail.size - 1]);
-                chunk.stopState.velocity={};
-                chunk.stopState.acceleration={};
+            if (chunk.branchState.velocity.length() <= 1e-10 && chunk.branchState.acceleration.length() <= 1e-10) {
+                chunk.branchState.velocity = {};
+                chunk.branchState.acceleration = {};
             }
             predecessor=chunk.branch;
         }
         if (!requestedEndState.has_value()) {
-            result->chunks.back().stopTailPolicy = StopTailPolicy::StopAllowed;
+            result->chunks.back().exit = ChunkExit::Terminal;
         }
         for (const auto &chunk : result->chunks) {
             const StageTimer positionTimer{timing.positionCheckSeconds};

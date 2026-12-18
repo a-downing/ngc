@@ -43,7 +43,7 @@ namespace ngc::test {
                               const BranchSequence branch, const SpanId span, const double from,
                               const double to, const double duration) {
             PlanChunk chunk;
-            chunk.stopTailPolicy = StopTailPolicy::StopAllowed;
+            chunk.exit = ChunkExit::Terminal;
             chunk.epoch = epoch;
             chunk.id = id;
             chunk.predecessorBranch = predecessor;
@@ -51,11 +51,7 @@ namespace ngc::test {
             if (!chunk.normalMotion.push(linearSpan(span, from, to, duration))) {
                 throw std::logic_error("backend conformance normal span did not fit");
             }
-            if (!chunk.stopTail.push(linearSpan(span + 1, to, to, 0.001))) {
-                throw std::logic_error("backend conformance stop span did not fit");
-            }
             chunk.branchState = executionSpanEnd(chunk.normalMotion[0]);
-            chunk.stopState.position.x = to;
 
             return chunk;
         }
@@ -268,7 +264,7 @@ namespace ngc::test {
             auto &writer = *fixture.backend().planningWindows();
             auto first = packet(10, 101, 0, 0.05, 1);
             auto second = packet(10, 102, 0.05, 0.1, 1);
-            first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+            first.exit = ChunkExit::ContinuationRequired;
             second.predecessorBranch = first.branch;
             require(target, first.markers.push({401, 0, 0.0}) && first.markers.push({402, 0, 0.5})
                     && second.markers.push({403, 0, 0.0}) && second.markers.push({404, 0, 1.0}),
@@ -281,7 +277,7 @@ namespace ngc::test {
                 serviceUntilStationary(target, fixture);
                 const auto snapshot = fixture.latestSnapshot();
                 require(target, snapshot.state == BackendState::Held
-                        && std::abs(snapshot.commanded.position.x - route.back().stopState.position.x) <= 1e-9,
+                        && std::abs(snapshot.commanded.position.x - route.back().branchState.position.x) <= 1e-9,
                         "wrong terminal state");
                 WindowEvent event;
                 const auto next = [&]<typename T>() {
@@ -478,7 +474,7 @@ namespace ngc::test {
         void verifyRequiredContinuation(const BackendConformanceTarget &target) {
             RuntimeFixture fixture(target, target.createRuntime());
             auto chunk = packet(61, 902, 0, 1, 1);
-            chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+            chunk.exit = ChunkExit::ContinuationRequired;
             publish(fixture.backend(), [&] { fixture.serviceImmediate(); }, {chunk}, {}, 1,
                 PlanningWindowPool::Status::Invalid);
             fixture.servicePeriod();

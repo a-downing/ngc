@@ -3161,7 +3161,7 @@ sub _tool_change[#tool_number] {
         tracker.reset(initial);
 
         ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.exit = ngc::ChunkExit::Terminal;
         chunk.epoch = 7;
         chunk.id = 9;
         ngc::AxisPolynomialSpan span;
@@ -3191,7 +3191,7 @@ sub _tool_change[#tool_number] {
             stoppedPresentation, 102);
         const auto diagnostic = tracker.executionSpanDiagnostic(chunk.epoch, span.id);
         require(diagnostic && diagnostic->chunk == chunk.id
-                    && diagnostic->ordinal == 0 && !diagnostic->stopTail,
+                    && diagnostic->ordinal == 0,
                 "presentation tracking should retain packet/span diagnostic ownership");
         requireNear(diagnostic->distance, 4.0,
                     "presentation span diagnostics should retain executed distance");
@@ -3254,7 +3254,7 @@ sub _tool_change[#tool_number] {
         tracker.observeOrderedLifecycle({outer, ngc::BlockLifecyclePhase::Completed}, 2);
 
         ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.exit = ngc::ChunkExit::Terminal;
         chunk.epoch = 3;
         chunk.id = 5;
         ngc::TrajectoryCommandPresentation presentation;
@@ -5864,7 +5864,7 @@ G1 F60 X2
 
     void testDelayedSnapshotReaderSeesCompletedMotion() {
         ngc::SimulationExecutor executor(0.001);
-        const auto chunk = ngc::test::packet(7, 11, 0, 1, 0.025, 0.005);
+        const auto chunk = ngc::test::packet(7, 11, 0, 1, 0.025);
         ngc::TrajectoryLimits limits;
         limits.pathAcceleration = 10000;
         limits.pathJerk = 5e6;
@@ -5923,7 +5923,6 @@ G1 F60 X2
                 "mock diagnostics should retain backend-calculated positions");
         requireNear(trajectory.spans.front().positions.back().x, 1.0,
                     "mock diagnostics should end normal motion at its terminal position");
-        require(!trajectory.spans.back().stopTail, "the unused safety tail was executed");
     }
 
     void testRejectsStaleDescendantsBeforeActivation() {
@@ -5931,7 +5930,7 @@ G1 F60 X2
         auto first = ngc::test::packet(6, 1, 0, 1, 1);
         auto stale = ngc::test::packet(6, 2, 1, 2, 1);
         auto child = ngc::test::packet(6, 3, 2, 3, 1);
-        first.stopTailPolicy = stale.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        first.exit = stale.exit = ngc::ChunkExit::ContinuationRequired;
         child.predecessorBranch = stale.branch;
         ngc::test::publishMock(backend, {first, stale, child}, {}, ngc::PlanningWindowPool::Status::Invalid);
         backend.advance(1);
@@ -6097,10 +6096,9 @@ G1 F60 X2
                     "every continuous packet must respect marker capacity");
             if (chunk + 1 < (*planned)->chunks.size()) {
                 const auto &continuation = (*planned)->chunks[chunk + 1];
-                require(packet.stopTail.size > 0
+                require(packet.exit == ngc::ChunkExit::ContinuationRequired
                             && continuation.predecessorBranch == packet.branch,
-                        "every moving intermediate packet must retain a stop "
-                        "tail and dependent continuation");
+                        "every moving intermediate packet must have a dependent continuation");
                 const auto continuationStart =
                     ngc::executionSpanStart(continuation.normalMotion[0]);
                 require((packet.branchState.position
@@ -6191,7 +6189,7 @@ G1 F60 X2
                 "BackendHeld should publish zero velocity and acceleration");
 
         bool sawFeedHeld = false;
-        bool selectedStopTail = false;
+        bool decidedBranch = false;
         bool markerReachedBeforeResume = false;
         ngc::ExecutionEvent event;
         while(backend.tryTakeEvent(event)) {
@@ -6200,7 +6198,7 @@ G1 F60 X2
         }
         ngc::WindowEvent window;
         while (backend.planningWindows()->tryTakeWindowEvent(window)) {
-            selectedStopTail |= std::holds_alternative<ngc::WindowDecision>(window.effect);
+            decidedBranch |= std::holds_alternative<ngc::WindowDecision>(window.effect);
             if (const auto *marker =
                     std::get_if<ngc::ExecutionMarkerReached>(&window.effect)) {
                 markerReachedBeforeResume =
@@ -6208,8 +6206,8 @@ G1 F60 X2
             }
         }
         require(sawFeedHeld, "feed hold should identify its held-state reason");
-        require(!selectedStopTail,
-                "a feed hold completed inside normal motion should not select the stop tail");
+        require(!decidedBranch,
+                "feed hold should preserve the current packet");
         require(!markerReachedBeforeResume,
                 "feed hold should not emit a marker beyond its held "
                 "trajectory cursor");
@@ -6288,7 +6286,7 @@ G1 F60 X2
 
         auto chunk = ngc::test::packet(27, 51, 0, 10, 10);
         auto queued = ngc::test::packet(27, 52, 10, 20, 10);
-        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        chunk.exit = ngc::ChunkExit::ContinuationRequired;
         queued.predecessorBranch = chunk.branch;
         ngc::test::publishMock(backend, {chunk, queued}, limits);
         backend.advanceTick(0.5, true);
@@ -7119,7 +7117,7 @@ G1 F60 X2
                     "constant-speed line duration should be distance divided by feed");
     }
 
-    void testIndependentTailRejectsFeasibleOnPathStop() {
+    void testFeasibleOnPathStopNearSoftLimit() {
         ngc::TrajectoryLimits limits;
         limits.pathAcceleration = 4.0;
         limits.pathJerk = 20.0;
@@ -7150,16 +7148,12 @@ G1 F60 X2
 
         const auto prefix = line({}, boundary.position);
         compiler.reset(2);
-        const auto rejected = compiler.compileContinuous(prefix, 0.01, std::nullopt, boundary);
-        require(!rejected && rejected.error().contains("stop-tail") && rejected.error().contains("axis X"),
-                rejected ? "infeasible independent tail was accepted" : rejected.error());
-
-        limits.axisPosition.maximum.x = 2.0;
-        ngc::TrajectoryCompiler reference(limits);
-        reference.reset(3);
-        const auto accepted = reference.compileContinuous(prefix, 0.01, std::nullopt, boundary);
-        require(accepted && *accepted, accepted ? "missing reference prefix" : accepted.error());
-        require((*accepted)->chunks.back().stopState.position.x > 1.31, "reference independent tail should exceed X travel");
+        const auto accepted = compiler.compileContinuous(prefix, 0.01, std::nullopt, boundary);
+        require(accepted && *accepted, accepted ? "missing moving prefix" : accepted.error());
+        const auto &moving = (*accepted)->chunks.back();
+        require(moving.exit == ngc::ChunkExit::ContinuationRequired, "moving prefix must require its continuation");
+        requireNear(moving.branchState.position.x, boundary.position.x, "prefix missed the stop entry");
+        requireNear(moving.branchState.velocity.x, boundary.velocity.x, "prefix did not reach the stop entry speed");
     }
 
     void testTrajectoryCompilerRejectsAxisPositionLimitViolations() {
@@ -7263,10 +7257,10 @@ G1 F60 X2
 
     void testMockBackendAdvancesOneFixedServoTick() {
         ngc::MockMotionBackend backend;
-        auto chunk = ngc::test::packet(31, 1, 0, 1, 0.01, 1e-6);
+        auto chunk = ngc::test::packet(31, 1, 0, 1, 0.01);
         auto continuation = ngc::test::packet(31, 2, 1, 3, 0.02);
         continuation.predecessorBranch = chunk.branch;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        chunk.exit = ngc::ChunkExit::ContinuationRequired;
         ngc::TrajectoryLimits limits;
         limits.pathAcceleration = 1e5;
         limits.pathJerk = 1e8;
@@ -7283,8 +7277,6 @@ G1 F60 X2
                     "backend status should report queued normal-motion time");
         requireNear(snapshot.committedNormalMotionSeconds,0.029,
                     "backend status should sum active and queued normal-motion time");
-        requireNear(snapshot.stopBranchRemainingSeconds,1e-6,
-                    "backend status should report stop-branch time separately");
         require(snapshot.queuedExecutionItems==1,
                 "backend status should report one queued continuation");
 
@@ -7894,7 +7886,7 @@ G1 F60 X2
         const auto &timing = (*planned)->timeLaw.compilation;
         require(timing.calls == 1 && timing.callbacks == (*planned)->materialization.callbackPasses
                     && timing.totalSeconds >= timing.pathTempoSeconds + timing.materializationSeconds
-                        + timing.stopTailSeconds + timing.positionCheckSeconds,
+                        + timing.positionCheckSeconds,
                 "continuous timing should count callbacks once and exclude them from PathTempo time");
         if (mode == ngc::ContinuousBoundaryAccelerationMode::Spatial) {
             const auto &spatial = (*planned)->spatial;
@@ -7902,14 +7894,14 @@ G1 F60 X2
                     "the cluster spline should reach a verified spatial decision");
         }
         require(!(*planned)->chunks.empty()
-                    && (*planned)->chunks.back().stopTailPolicy
-                        == ngc::StopTailPolicy::StopAllowed
+                    && (*planned)->chunks.back().exit
+                        == ngc::ChunkExit::Terminal
                     && std::ranges::all_of(
                         std::span((*planned)->chunks).first(
                             (*planned)->chunks.size() - 1),
                         [](const auto &chunk) {
-                            return chunk.stopTailPolicy
-                                == ngc::StopTailPolicy::ContinuationRequired;
+                            return chunk.exit
+                                == ngc::ChunkExit::ContinuationRequired;
                         }),
                 "terminal continuous planning should allow only its final "
                 "packet to stop normally");
@@ -7918,15 +7910,9 @@ G1 F60 X2
                                chunk.normalMotion, [](const auto &span) {
                                    return span.degree
                                        == ngc::ExecutionPolynomialDegree::Quintic;
-                               })
-                        && std::ranges::all_of(
-                               chunk.stopTail, [](const auto &span) {
-                                   return span.degree
-                                       == ngc::ExecutionPolynomialDegree::Cubic;
                                });
                 }),
-                "materialized continuous planning should emit proved quintic "
-                "normal motion with cubic stop tails");
+                "materialized continuous planning should emit proved quintic motion");
 
         ngc::TrajectoryCompiler zeroBoundaryCompiler(trajectoryLimits);
         auto zeroBoundaryEffort = planningEffort;
@@ -8094,8 +8080,6 @@ G1 F60 X2
                 appendInteger(chunk.branch);
                 appendInteger(chunk.normalMotion.size);
                 for(const auto &span:chunk.normalMotion) appendSpan(span);
-                appendInteger(chunk.stopTail.size);
-                for(const auto &span:chunk.stopTail) appendSpan(span);
                 appendInteger(chunk.events.size);
                 appendInteger(chunk.markers.size);
                 for (const auto &marker : chunk.markers) {
@@ -8106,7 +8090,6 @@ G1 F60 X2
                 require(chunk.events.size==0,
                     "focused continuous-path plan should not contain scheduled events");
                 appendState(chunk.branchState);
-                appendState(chunk.stopState);
             }
             return result;
         };
@@ -8337,7 +8320,7 @@ G1 F60 X2
         require(terminal && *terminal, terminal ? "dense terminal plan missing" : terminal.error());
         const auto &last = std::get<ngc::PlanChunk>((*terminal)->items.back());
         requireNear((last.branchState.position - from).length(), 0.0, "terminal curve missed its endpoint");
-        require(last.stopTailPolicy == ngc::StopTailPolicy::StopAllowed && planner.windowSize() == 0,
+        require(last.exit == ngc::ChunkExit::Terminal && planner.windowSize() == 0,
                 "cached failures must still allow the terminal solve");
 
         const auto cached = fingerprint;
@@ -8386,9 +8369,6 @@ G1 F60 X2
             branch = chunk.branch;
             for (const auto &span : chunk.normalMotion) {
                 require(spans.insert(span.id).second, "normal span ID collision");
-            }
-            for (const auto &span : chunk.stopTail) {
-                require(spans.insert(span.id).second, "independent tail span ID collision");
             }
             for (const auto &marker : chunk.markers) {
                 require(markers.insert(marker.id).second, "alternative marker ID collision");
@@ -8590,7 +8570,7 @@ G1 F60 X2
             require(stats.rollingSuffixProbeTimeLaw.compilation.calls == stats.rollingSuffixProbeFailures + 1,
                     "the winning proof must be compiled exactly once including on extended retry");
             require(!stop.chunks.empty() && stop.chunks.front().predecessorBranch == chunk.branch
-                        && stop.chunks.back().stopTailPolicy == ngc::StopTailPolicy::StopAllowed,
+                        && stop.chunks.back().exit == ngc::ChunkExit::Terminal,
                     "alternative must link to the moving branch and end at rest");
             const auto &motion = stop.chunks.back().normalMotion;
             const auto end = ngc::executionSpanEnd(motion[motion.size - 1]);
@@ -8631,7 +8611,7 @@ G1 F60 X2
             require(next && *next, next ? "missing successor" : next.error());
             const auto &successor = std::get<ngc::PlanChunk>((*next)->items.front());
             require(successor.predecessorBranch == chunk.branch && successor.id > stop.chunks.back().id
-                        && successor.normalMotion[0].id > stop.chunks.back().stopTail[stop.chunks.back().stopTail.size - 1].id,
+                        && successor.normalMotion[0].id > stop.chunks.back().normalMotion[stop.chunks.back().normalMotion.size - 1].id,
                     "normal successor must bypass alternative IDs while linking to the original branch");
             planner.reset(2);
             require(stop.chunks.front().epoch == 1 && stop.remainder.pieces.back().curveTo > 0,
@@ -9036,7 +9016,7 @@ G1 F60 X2
             ngc::TrajectoryLimits limits;
             limits.pathAcceleration = 1000;
             limits.pathJerk = 1e5;
-            ngc::test::publishMock(backend, {ngc::test::packet(4, 8, 0, 1, 0.1, 0.01)}, limits);
+            ngc::test::publishMock(backend, {ngc::test::packet(4, 8, 0, 1, 0.1)}, limits);
             backend.runUntilIdle(period);
             const auto trajectory = backend.trajectorySnapshot();
             require(!trajectory.spans.empty(), "mock backend should retain calculated position buffers");
@@ -9597,7 +9577,7 @@ G1 F60 X2
         require(maximumJerk <= JERK * 1.02,
                 std::format("triggered approach and stop should respect the configured jerk limit ({})", maximumJerk));
         const auto diagnostics = backend.trajectorySnapshot();
-        require(diagnostics.spans.size() >= 2 && diagnostics.spans.back().stopTail,
+        require(diagnostics.spans.size() >= 2 && diagnostics.spans.back().triggeredStop,
                 "triggered stop should be retained in the reusable diagnostic position buffer");
     }
 
@@ -9880,7 +9860,7 @@ int main() {
 #endif
         testExactStopPlannerCompilesLinesAndArcs();
         testTrajectoryCompilerRejectsAxisPositionLimitViolations();
-        testIndependentTailRejectsFeasibleOnPathStop();
+        testFeasibleOnPathStopNearSoftLimit();
         testInfiniteJerkTrajectoryTimeMatchesAnalyticLine();
         testExactStopPlannerEnforcesIndependentAxisLimits();
         testPreparedArcJunctionMatchesSourceCurvature();

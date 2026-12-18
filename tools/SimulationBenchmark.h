@@ -88,9 +88,9 @@ namespace ngc::benchmark {
 
     struct Servo {
         double firstMotion = 0, waitBatch = 0, waitRefill = 0;
-        double trigger = 0, braking = 0, tail = 0, polynomial = 0;
+        double trigger = 0, braking = 0, polynomial = 0;
         double activation = 0, forkSum = 0, forkMin = 0, forkMax = 0;
-        std::uint64_t tailSpans = 0, forks = 0;
+        std::uint64_t forks = 0;
         double supplyAt = 0, restartSum = 0, restartMax = 0;
         std::uint64_t spans = 0, markers = 0, chunks = 0, events = 0, restarts = 0;
         std::uint64_t peakService = 0, peakRoute = 0, maxSpans = 0, maxMarkers = 0, maxEvents = 0;

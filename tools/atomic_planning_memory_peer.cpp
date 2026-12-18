@@ -27,23 +27,19 @@ namespace {
         // The second slot exercises both ID sets at their maximum sizes.
         constexpr unsigned count = Pool::CHUNKS;
         plan->items.reserve(count);
-        SpanId polynomial = successor ? count * (256 + 16) : 0;
+        SpanId polynomial = successor ? count * MAX_NORMAL_SPANS_PER_CHUNK : 0;
         for (unsigned i = 0; i < count; ++i) {
             auto &chunk = !successor && i + 1 == count ? window.alternative->chunks.emplace_back()
                 : std::get<PlanChunk>(plan->items.emplace_back());
             chunk.epoch = 2;
             chunk.id = chunk.branch = i + (successor ? count + 1 : 1);
             chunk.predecessorBranch = successor && !i ? count - 1 : chunk.id - 1;
-            chunk.stopTailPolicy = i + 1 == count ? StopTailPolicy::StopAllowed : StopTailPolicy::ContinuationRequired;
+            chunk.exit = i + 1 == count ? ChunkExit::Terminal : ChunkExit::ContinuationRequired;
             const auto first = polynomial + 1;
-            const auto fill = [&](auto &array, unsigned size, ExecutionPolynomialDegree degree) {
-                for (unsigned j = 0; j < size; ++j) {
-                    require(array.push({.id = ++polynomial, .degree = degree, .duration = 1, .inverseDuration = 1,
-                        .inverseDurationSquared = 1, .inverseDurationCubed = 1}), "polynomial capacity");
-                }
-            };
-            fill(chunk.normalMotion, 256, ExecutionPolynomialDegree::Quintic);
-            fill(chunk.stopTail, 16, ExecutionPolynomialDegree::Cubic);
+            for (unsigned j = 0; j < MAX_NORMAL_SPANS_PER_CHUNK; ++j) {
+                require(chunk.normalMotion.push({.id = ++polynomial, .degree = ExecutionPolynomialDegree::Quintic,
+                    .duration = 1, .inverseDuration = 1, .inverseDurationSquared = 1, .inverseDurationCubed = 1}), "polynomial capacity");
+            }
             if (successor) {
                 for (unsigned j = i * 4096 / count; j < (i + 1) * 4096 / count; ++j) {
                     require(chunk.markers.push({j + 1, 0, 0}), "marker capacity");

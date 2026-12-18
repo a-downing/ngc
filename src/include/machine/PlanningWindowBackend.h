@@ -37,7 +37,7 @@ namespace ngc {
         MotionState commanded;
     };
 
-    enum class WindowChoice { Internal, Successor, Alternative, Complete, FaultTail };
+    enum class WindowChoice { Internal, Successor, Alternative, Complete };
     struct WindowDecision {
         BranchSequence branch;
         WindowChoice choice;

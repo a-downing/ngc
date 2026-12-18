@@ -4,10 +4,9 @@
 and [rolling proof search experiments](rolling_proof_search.md).
 The [protocol specification](atomic_planning_protocol.md) and budgets are provisional.
 [Phase 2](atomic_planning_phase2.md) retains both routes in the NRT planner.
-Production still publishes and executes individual normal chunks.
 [Phase 3](atomic_planning_phase3.md) implements pool admission and retirement in isolation.
 [Phase 4](atomic_planning_phase4.md) executes admitted windows in an opt-in core mode.
-[Phase 5](atomic_planning_phase5.md) connects opt-in shared Simulation through recovery, fencing and diagnostics. Application defaults remain legacy.
+[Phase 5](atomic_planning_phase5.md) connects opt-in shared Simulation through recovery, fencing and diagnostics. The [ordinary motion integration](atomic_planning_phase8.md) uses atomic windows in Simulation and Machine. The current packet and fault behavior is described below.
 
 ## Goal and scope
 
@@ -91,13 +90,13 @@ injection even if the benchmarks never underrun again.
 | Area | Read first | Relevant behavior |
 | --- | --- | --- |
 | Rolling planning | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), `planWindow`, `splitPreparedGeometry`, `suffixStopFeasibilityPrefix`, `proveSuffixStop` | The class is named `TrajectoryPlanner` here. A temporary compiler reset to epoch 1 compiles a suffix section from exact boundary PVA to rest. The owning window retains the winning plan and its exact remainder. Both routes must pass verification before advancement. |
-| Compilation | [TrajectoryCompiler.h](../src/include/machine/TrajectoryCompiler.h), [TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp), `compileContinuous`, `stoppingSpans` | The normal continuous execution spans are verified quintics. Each moving chunk also has an independently generated cubic axis-space Ruckig stop. This stop has no path geometry input. It cannot guarantee path following. |
-| Verification and publication | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), `verifyStopBranch`, local `finalize` function, [PreparedTrajectoryExecutionDriver.h](../src/include/machine/PreparedTrajectoryExecutionDriver.h) | `PlannedExecution` stages items and activations. The driver publishes one item at a time, tracks outstanding chunks and treats a held stop with retained moving work as an error. |
-| Backend contract | [MotionBackend.h](../src/include/machine/MotionBackend.h), [ExecutionItemOperations.cpp](../src/ExecutionItemOperations.cpp) | A `PlanChunk` holds up to 256 normal execution spans, 16 stop-tail execution spans, 256 markers and 16 scheduled events. Current validation requires a nonempty stop tail. |
-| Execution | [ProductionExecutorCore.h](../src/include/machine/ProductionExecutorCore.h), [ProductionExecutorCore.cpp](../src/ProductionExecutorCore.cpp), `tryPublish`, `selectContinuationOrStop`, `discardExecution` | Eight plan slots. A missing required successor selects the local stop and then faults with `PLAN_UNDERRUN_FAULT`. A discontinuity faults separately. Event overflow also faults. |
+| Compilation | [TrajectoryCompiler.cpp](../src/TrajectoryCompiler.cpp) | Both continuous routes use verified quintics. Exact-stop commands use padded cubics. |
+| Verification and publication | [TrajectoryPlanner.h](../src/include/machine/TrajectoryPlanner.h), [PlanningWindowPool.cpp](../src/PlanningWindowPool.cpp) | The writer validates the entire window before publication, including the junction between the moving exit and the on-path alternative. |
+| Backend contract | [MotionBackend.h](../src/include/machine/MotionBackend.h), [ExecutionItemOperations.cpp](../src/ExecutionItemOperations.cpp) | A `PlanChunk` holds up to 256 execution spans, 256 markers and 16 scheduled events. Its exit requires continuation or declares a terminal packet. |
+| Execution | [ProductionExecutorWindows.cpp](../src/ProductionExecutorWindows.cpp), [ProductionExecutorCore.cpp](../src/ProductionExecutorCore.cpp) | Two slots hold up to 40 packets each. A missing required continuation or discontinuity starts fault braking. An absent optional successor selects the on-path alternative. |
 | Session and presentation | [PresentationTracker.cpp](../src/PresentationTracker.cpp), [MachineSession.h](../src/include/machine/MachineSession.h), [ProgramExecutionController.cpp](../src/ProgramExecutionController.cpp), [MachineSessionManager.h](../src/include/machine/MachineSessionManager.h) | Activation, completion, demand generations, paused state, program termination and synchronization all depend on ordered backend observations. |
 | Hosts | [InProcessSimulationRuntime.cpp](../src/InProcessSimulationRuntime.cpp), [HostedExecutorRuntime.cpp](../src/HostedExecutorRuntime.cpp) | Both use the production core. Accelerated Simulation coordinates refill at batch start and during a batch. It can mask starvation. |
-| Machine transport | [ExternalExecutorRuntime.cpp](../src/ExternalExecutorRuntime.cpp), [IpcProtocol.h](../src/include/machine/IpcProtocol.h), [IpcExecutorBridge.cpp](../src/IpcExecutorBridge.cpp) | The reference ABI is 12. The execution ring holds eight items and the event ring holds 64. The bridge forwards one pending item at a time. Acceptance by a frontend ring does not establish executor residency. |
+| Machine transport | [ExternalExecutorRuntime.cpp](../src/ExternalExecutorRuntime.cpp), [IpcProtocol.h](../src/include/machine/IpcProtocol.h), [IpcExecutorBridge.cpp](../src/IpcExecutorBridge.cpp) | ABI 16 carries one packet per indexed upload. Rebuild both endpoints together. Acceptance by a frontend ring does not establish executor residency. |
 
 ## Execution contract
 
@@ -140,8 +139,7 @@ For S and terminal windows, certify the last normal polynomial at parameter
 one. Require finite PVA, the intended endpoint within position tolerance
 and velocity and acceleration lengths each at most 1e-10 before normalizing
 both to exact zero. Reject larger residuals. Apply the usual RT position
-checks. Establish rest there without traversing the stationary padding
-tail. Publish that same commanded PVA in the rest event and snapshot.
+checks. Establish rest on the final polynomial. Publish that same commanded PVA in the rest event and snapshot.
 Use its position as the restart origin while retaining the precise prepared
 cursor for geometry ownership. Verify the stationary restart entry against
 both. A moving-seam check alone cannot authorize a stationary transition.
@@ -182,9 +180,9 @@ A partial upload is ordinary lateness only while the peer and transport
 are healthy. Reject obsolete work observably without faulting the current
 route. A wrong predecessor or invalid seam on a current submission is a
 protocol or discontinuity fault. Preserve discontinuity faults and
-`PLAN_UNDERRUN_FAULT` for missing required legacy continuations or broken
-residency. Use the applicable verified fault stop only when its data
-remain trustworthy. Ordinary planning failure has a separate disposition
+`PLAN_UNDERRUN_FAULT` for missing required continuations or broken
+residency. Begin [fault braking](#loss-of-trajectory-integrity) from the
+last trusted command. Ordinary planning failure has a separate disposition
 described under [Recovery and lifecycle](#recovery-and-lifecycle).
 
 ### Identity and stale work
@@ -242,12 +240,67 @@ Free -> Writing -> Submitted -> Ready -> Active -> Free
    Storage return alone never completes a command or frees pending event
    associations.
 
-Keep the independent cubic fault tails and their verification on every
-chunk of both routes. The on-path alternative uses the normal polynomial
-cursor, outside the 16-entry tail array. Characterize cases where a tail
-fails despite feasible on-path motion. Record which faults each tail
-covers once internal continuation is guaranteed, its storage and planning
-cost, and near-limit rejections. Any removal needs separate review.
+### Loss of trajectory integrity
+
+An invalid moving admission interrupts the current packet immediately.
+A missing required continuation or a failed continuity check interrupts
+execution at the last trusted boundary. The executor freezes the selected
+cursor, suppresses subsequent markers and requests safe spindle and digital
+outputs. It generates a fixed-size Ruckig velocity stop from the commanded
+PVA, including the current retiming. Any unused physical tick time is
+available for braking. A stationary command can fault immediately.
+
+This uses the operator Stop generator and configured physical axis limits.
+The former precomputed brake capped each axis acceleration and jerk at the
+smaller of the axis limit and the corresponding path limit divided by
+sqrt(6). It also checked polynomial extrema before publication. The runtime
+brake has no aggregate path proof, geometric constraint or advance soft-limit
+proof. Both resident routes still require all their original position and
+dynamic checks. A feasible route near a limit can now be admitted even if
+an off-path fault stop would run out of travel.
+
+Ruckig's velocity interface constrains acceleration and jerk. The executor
+also checks fault braking speed against each configured axis velocity limit.
+Check every generated position and projected limited joint before committing
+a command. On a violation retain the last valid command and fault immediately
+with `SOFT_LIMIT_INVARIANT_FAULT`. Invalid braking speed or generation failure
+faults immediately with the original trajectory code. Neither case guarantees a ramp to rest.
+Emergency stop and host protection can interrupt braking. Otherwise the
+executor keeps motion enabled for braking, then faults at rest with
+`PLAN_UNDERRUN_FAULT` or `PLAN_CONTINUATION_DISCONTINUITY_FAULT`.
+Lifecycle demands cannot replace that outcome. Return the window with its
+partial cursor and publish a fault fence. No branch decision, chunk completion,
+stationary route event or controlled-stop acknowledgement is earned by the
+abandoned packet.
+
+### Storage and planning measurements for ABI 16
+
+The Linux Release build used NGC `4fdfce5` as the baseline and PathTempo
+`94bf251` for both builds. Sizes are in bytes. The two resident slots
+include metadata and space for 40 packets each.
+
+| Object | ABI 15 | ABI 16 | Bytes saved |
+| --- | ---: | ---: | ---: |
+| `PlanChunk` | 98,408 | 92,880 | 5,528 |
+| Both resident slots | 7,874,464 | 7,432,224 | 442,240 |
+| `window_transport::Channels` | 909,312 | 859,520 | 49,792 |
+
+Each diagnostic used a fresh private copy of `1002_3d.ngc` with
+`G10 L2 P1 Z-5` after `N15 G20` and `G49` before `N88265`. All four runs
+used the velocity-targeted smoother at 20× and reported zero supply rests.
+Motion time is `window_motion completed_total`. Planning times are per window.
+
+| Mode | ABI | Motion (s) | Min (ms) | Average (ms) | Max (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Zero | 15 | 807.379872 | 0.205 | 5.233 | 10.107 |
+| Zero | 16 | 807.379872 | 0.206 | 5.427 | 10.089 |
+| Spatial | 15 | 782.972098 | 0.170 | 6.035 | 9.410 |
+| Spatial | 16 | 782.972098 | 0.251 | 6.508 | 9.577 |
+
+The old brake generation took 1.31 ms total in Zero and 1.08 ms in Spatial.
+Average planning times increased in this single pair of runs per mode.
+The samples establish the storage savings and unchanged motion duration,
+but cannot isolate the effect on planning speed.
 
 ### Bounded resources and progress
 
@@ -383,7 +436,7 @@ capacity failure. Preserve feedback and cancellation progress independently.
    `proveSuffixStop` and `suffixStopFeasibilityPrefix`. Preserve the short
    proof, longer retry and reduced-speed search. Compile the matching
    prefix with private compiler state. Reuse the winning polynomials.
-2. Apply `verifyContinuousPlan` and `verifyStopBranch` to both routes. Check the actual
+2. Apply `verifyContinuousPlan` to both routes. Check the actual
    materialized prefix exit against the alternative entry and any moving
    successor using existing continuity tolerances. Verify stationary
    completion, geometry, coupled dynamics, axis limits, soft limits and
@@ -552,7 +605,7 @@ resident alternative.
 | Feed Hold or resume retiming crosses B | Use the selected normal or alternative route and preserve retiming, marker and output cursors |
 | Feed Hold reaches rest before S | Remain on the selected route until explicit Resume, then continue from the held cursor |
 | S or a terminal stationary endpoint reached during retiming | Establish rest, finish retiming and preserve any operator hold until explicit Resume |
-| Retiming encounters an incompatible independent cubic stop tail | Preserve the existing feed-retiming fault |
+| Trajectory integrity fails during retiming | Brake from the actual commanded PVA and latch the fault |
 | Operator hold at supply rest | Block automatic restart until explicit Resume and renewed Run acknowledgement |
 | M0 | Expose the pause after prior selected effects complete. Require a Resume issued after the pause becomes visible |
 | Controlled Stop | Abandon the epoch through existing stationary acknowledgement and cleanup |
@@ -675,7 +728,7 @@ arbitrary number of milliseconds is insufficient to establish ordering.
 | Overlapping pauses | Reach S before M0 or program end during Feed Hold. Verify pause visibility, explicit Resume semantics and completion without unintended motion. |
 | Pressure and reclamation | Admit A with insufficient remaining event credits for N. Stall draining, issue repeated Hold/Resume and stale requests, exhaust history before an end record and repeat thousands of abandoned candidates. Check reserves and live memory bounds. |
 | Accelerated playback | Force waits on activation, return, rest and cancellation at batch start and mid-batch. Verify that the clock advances whenever the producer depends on a tick. |
-| Independent tails | Exercise a feasible on-path stop near a soft limit with an infeasible independent tail. Verify explicit rejection or verified repartition without weakening protection. |
+| Fault braking | Admit a feasible on-path stop near a limit. Force a discontinuity and check the last valid command if the generated brake exceeds travel. |
 
 Start with [test.cpp](../src/test.cpp), [ProductionExecutorCoreTests.cpp](../src/ProductionExecutorCoreTests.cpp),
 [BackendConformanceTests.cpp](../src/BackendConformanceTests.cpp) and
@@ -719,5 +772,5 @@ Separate deliberately injected starvation from spontaneous occurrences.
   and executor response. Test delayed demands and
   commits independently. Confirm accelerated Simulation cannot deadlock
   while waiting for rest or ownership return.
-- Characterize independent cubic tail feasibility near soft limits.
+- Check generated fault stops near soft limits.
   Retain all current protection pending separate review.

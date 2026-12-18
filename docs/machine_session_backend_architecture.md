@@ -787,7 +787,7 @@ It owns:
 
 - plan and triggered-move execution;
 - execution-marker crossing;
-- stop-branch selection;
+- on-path alternative selection and trajectory fault braking
 - feed hold and resume;
 - probing input sampling and constrained stop;
 - homing/service triggered-joint execution;
@@ -1092,7 +1092,7 @@ validated normal `PlanChunk` polynomials, dependent continuations, axis-space
 constrained stops, same-epoch resume between service moves, stationary masked
 joint-coordinate assignment, constrained controlled-stop cancellation of
 triggered moves, constrained ordinary-plan controlled stop, executor-owned
-continuous and incremental jogging, terminal stop branches, ordered markers,
+continuous and incremental jogging, on-path alternatives, ordered markers,
 retirement, snapshots, and bounded fault
 transitions. Jogging uses fixed-capacity logical-axis-to-joint mappings,
 jerk-limited scalar trajectories, token-matched velocity updates and stops,
@@ -1107,9 +1107,14 @@ acceleration authority, while configured tangential jerk shapes the scalar
 rate profile. Full coupled and per-axis jerk remain diagnostic rather than
 feed-hold feasibility limits. The retimer preserves the marker cursor, reaches
 a stationary `BackendHeld`, and resumes without reconstructing geometry or
-replaying markers. Reaching a stop branch during feed-hold braking or resume
-retiming is a backend fault. Axis-space triggered feed hold uses the move's
-constrained-stop limits, retains the active target and input condition, keeps
+replaying markers. An absent optional successor selects the resident on-path
+alternative, preserving retiming. A required continuation that is missing
+or discontinuous, or an invalid moving admission, instead starts
+[fault braking](atomic_planning_windows.md#loss-of-trajectory-integrity)
+from the current commanded state. The generated brake has per-sample axis
+and joint position checks and no preflight position proof. It ends in a
+latched fault without a held acknowledgement. Axis-space triggered feed hold
+uses the move's constrained-stop limits, retains the active target and input condition, keeps
 sampling during braking, and regenerates the remaining approach from the held
 zero-PVA state on Resume. A sampled trigger during braking supersedes the hold
 and completes through the ordinary triggered-stop result. The
@@ -1127,8 +1132,8 @@ unsupported inputs. They also cover mid-span ordinary-plan controlled stop,
 per-tick acceleration and jerk bounds, ordered horizon retirement, marker
 suppression, and same-epoch resume rejection. Ordinary-plan feed-hold tests
 cover bounded braking and resume, stationary cursor retention, ordered marker
-retention, continued braking across a dependent chunk boundary, and the fatal
-stop-branch transition. Axis-space triggered feed-hold tests cover constrained
+retention, continued braking across a dependent chunk boundary, and a
+trajectory fault during retiming. Axis-space triggered feed-hold tests cover constrained
 braking, stationary target-preserving Resume, duplicate and stale request
 rejection, trigger supersession during braking, and controlled Stop from the
 held state. Scheduled spindle-output events activate exactly once before their
@@ -1186,7 +1191,7 @@ retains an already-enabled held state.
 - Complete a production-grade feed-hold/resume design. Complete for ordinary
   `PlanChunk` motion, axis-space triggered moves, and scheduled spindle-output
   events.
-- Verify stop branches, triggered stops, jogging, homing, markers, and fault
+- Verify alternative selection, triggered stops, jogging, homing, markers, and fault
   transitions under the production executor. Complete for the current
   backend-conformance scope and end-to-end homing sequence.
 

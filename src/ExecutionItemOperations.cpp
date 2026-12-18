@@ -81,17 +81,13 @@ namespace ngc::execution_item {
         bool validPlanChunk(const PlanChunk &chunk) noexcept {
             if (chunk.epoch == 0 || chunk.id == 0 || chunk.branch == 0
                 || !chunk.normalMotion.validSize()
-                || !chunk.stopTail.validSize()
                 || !chunk.events.validSize()
                 || !chunk.markers.validSize()
                 || chunk.normalMotion.size == 0
-                || chunk.stopTail.size == 0
-                || (chunk.stopTailPolicy != StopTailPolicy::ContinuationRequired
-                    && chunk.stopTailPolicy != StopTailPolicy::StopAllowed)
+                || (chunk.exit != ChunkExit::ContinuationRequired
+                    && chunk.exit != ChunkExit::Terminal)
                 || !finiteMotionState(chunk.branchState)
-                || !finiteMotionState(chunk.stopState)
-                || !std::ranges::all_of(chunk.normalMotion, validSpan)
-                || !std::ranges::all_of(chunk.stopTail, validSpan)) {
+                || !std::ranges::all_of(chunk.normalMotion, validSpan)) {
                 return false;
             }
 

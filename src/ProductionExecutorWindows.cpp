@@ -325,7 +325,7 @@ namespace ngc {
         w.failure = request;
         const auto &target = request.target;
         if (m_snapshot.state == BackendState::Faulted || m_snapshot.state == BackendState::Disabled
-                || m_planStop || m_stopTailFaultCode || m_demand.mode == ExecutorDemandMode::Stop
+                || m_planStop || m_demand.mode == ExecutorDemandMode::Stop
                 || m_demand.mode == ExecutorDemandMode::Disabled) {
             reportWindowFailure(WindowFailureStatus::Interrupted);
             return;
@@ -366,7 +366,7 @@ namespace ngc {
         const bool running = (!m_sessionManaged || w.ownedEpoch == m_snapshot.epoch)
             && m_demandEstablished && m_snapshot.demandAccepted && demandAllowsActivation() && m_snapshot.state != BackendState::Faulted;
         const bool moving = w.phase == WindowPhase::Normal && !w.active->terminal()
-            && !m_planStop && !m_stopTailFaultCode && m_demand.epoch == m_snapshot.epoch
+            && !m_planStop && m_demand.epoch == m_snapshot.epoch
             && (running || m_demand.mode == ExecutorDemandMode::FeedHold);
         const bool initial = running && stationary() && m_snapshot.state == BackendState::Held
             && (w.phase == WindowPhase::None || w.phase == WindowPhase::Terminal);
@@ -405,8 +405,7 @@ namespace ngc {
         const auto status = w.pool.admit(boundary);
         if (status == Pool::Status::ProtocolFault || status == Pool::Status::Discontinuity) {
             if (moving) {
-                // The current packet and its independent tail are trusted.
-                m_stopTailFaultCode = PLAN_CONTINUATION_DISCONTINUITY_FAULT;
+                beginPlanFault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
             } else {
                 fault(PLAN_START_DISCONTINUITY_FAULT);
             }
@@ -515,31 +514,29 @@ namespace ngc {
             choice = successor ? WindowChoice::Successor : WindowChoice::Alternative;
         }
 
+        if (rest && chunk.exit == ChunkExit::ContinuationRequired) {
+            beginPlanFault(PLAN_UNDERRUN_FAULT);
+
+            return;
+        }
         if (!rest) {
             const auto *outgoing = successor ? nullptr : w.pool.chunk(d.handle, next);
-            if (!outgoing && !successor) {
-                m_stopTailFaultCode = PLAN_UNDERRUN_FAULT;
-            } else if (!verifyWindowSeam(successor ? successor->entry : executionSpanStart(outgoing->normalMotion[0]))) {
-                m_stopTailFaultCode = PLAN_CONTINUATION_DISCONTINUITY_FAULT;
-            }
-        }
-        if (m_stopTailFaultCode) {
-            if (m_feedRetiming.holding || m_feedRetiming.resuming) {
-                faultFeedRetimingAtStopBranch();
+            if (!successor && (!outgoing || !outgoing->normalMotion.size)) {
+                beginPlanFault(PLAN_UNDERRUN_FAULT);
 
                 return;
             }
-            emitWindow({epoch, w.id, WindowDecision{chunk.branch, WindowChoice::FaultTail}});
-            m_stopping = true;
-            m_span = 0;
+            if (!verifyWindowSeam(successor ? successor->entry : executionSpanStart(outgoing->normalMotion[0]))) {
+                beginPlanFault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
 
-            return;
+                return;
+            }
         }
 
         if (rest) {
             auto endpoint = executionSpanEnd(chunk.normalMotion[m_span - 1]);
             if (!continuous(endpoint, d.rest) || !atRest(endpoint) || !atRest(m_snapshot.commanded)) {
-                fault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
+                beginPlanFault(PLAN_CONTINUATION_DISCONTINUITY_FAULT);
 
                 return;
             }

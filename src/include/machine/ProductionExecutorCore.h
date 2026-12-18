@@ -109,7 +109,7 @@ namespace ngc {
         double executionRateAcceleration = 0.0;
         double executionRateJerk = 0.0;
         bool feedHolding = false;
-        bool stopTail = false;
+        bool triggeredStop = false;
         bool plannedMotion = false;
         bool crossedChunk = false;
         TriggeredMoveId completedMove = 0;
@@ -364,6 +364,7 @@ namespace ngc {
         };
 
         struct PlanStopRuntime {
+            std::uint32_t faultCode = 0;
             MotionState origin{};
             double elapsed = 0.0;
             bool stationary = false;
@@ -409,7 +410,7 @@ namespace ngc {
             const ExecutionPolynomialEvaluation &reference) const noexcept;
         void finishFeedHold() noexcept;
         void resetFeedRetiming() noexcept;
-        void faultFeedRetimingAtStopBranch() noexcept;
+        void beginPlanFault(std::uint32_t code) noexcept;
         bool beginPlanStop() noexcept;
         void advancePlanStop(double &seconds) noexcept;
         void completePlanStop() noexcept;
@@ -524,10 +525,8 @@ namespace ngc {
         TriggeredMoveStatus m_triggeredJointCompletionStatus =
             TriggeredMoveStatus::ReachedTarget;
         EpochId m_controlledStoppedEpoch = 0;
-        std::uint32_t m_stopTailFaultCode = 0;
         LogicalDigitalInputImage m_digitalInputs;
         LogicalDigitalInputImage m_previousDigitalInputs;
-        bool m_stopping = false;
         bool m_faultEventEmitted = false;
         bool m_demandEstablished = false;
     };

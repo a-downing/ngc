@@ -55,7 +55,7 @@ namespace {
         const auto selected = compiler.compile(SpindleStop{}).value();
         check(selected.epoch == 7 && selected.predecessorBranch == first.branch && selected.branch == selected.id
             && selected.id == next.chunk && selected.id > abandoned.id, "selection restores branch without recycling chunks");
-        check(selected.normalMotion[0].id == next.span && next.span > abandoned.stopTail[0].id
+        check(selected.normalMotion[0].id == next.span && next.span == abandoned.normalMotion[abandoned.normalMotion.size - 1].id + 1
             && selected.markers[0].id == next.marker && next.marker > abandoned.markers[0].id,
             "selection preserves execution span and marker allocation");
         check(selected.branchState.position.length() == 0, "selected physical origin");
@@ -1053,8 +1053,8 @@ sub _tool_change[#tool_number] {
         DriverFixture f;
         f.untilMoving();
         const auto &moving = f.driver.planningDiagnostics().windows;
-        check(moving.sampledChunk == f.entered.back() && moving.remainingNormal > 0 && moving.remainingAlternative > 0
-            && moving.independentTail > 0, "normal horizon, resident alternative and independent tail are distinct");
+        check(moving.sampledChunk == f.entered.back() && moving.remainingNormal > 0 && moving.remainingAlternative > 0,
+            "normal horizon and resident alternative are distinct");
         PreparedFeedbackMessage result;
         for (unsigned i = 0; i < 80000 && !f.feedback.tryPop(result); ++i) {
             f.sim.advanceTick();
@@ -1570,7 +1570,7 @@ sub _tool_change[#tool_number] {
         const auto plan = planner.planOne().value();
         const auto &chunk = std::get<PlanChunk>(plan->items.front());
         check(chunk.predecessorBranch == 0 && chunk.branchState.position.length() == 0
-            && chunk.id > stop.chunks.back().id && chunk.normalMotion[0].id > stop.chunks.back().stopTail[0].id,
+            && chunk.id > stop.chunks.back().id && chunk.normalMotion[0].id > stop.chunks.back().normalMotion[stop.chunks.back().normalMotion.size - 1].id,
             "abandoned initial candidate cannot advance the planner pose or recycle physical IDs");
     }
 
@@ -1765,7 +1765,6 @@ sub _tool_change[#tool_number] {
             const auto &a = std::get<PlanChunk>(result->items[i]);
             const auto &b = std::get<PlanChunk>(reference->items[i]);
             compare(a.normalMotion, b.normalMotion);
-            compare(a.stopTail, b.stopTail);
         }
     }
 
@@ -2290,13 +2289,10 @@ sub _tool_change[#tool_number] {
             chunk.epoch = 1;
             chunk.id = chunk.branch = i + 1;
             chunk.predecessorBranch = i;
-            chunk.stopTailPolicy = i + 1 == count ? StopTailPolicy::StopAllowed : StopTailPolicy::ContinuationRequired;
+            chunk.exit = i + 1 == count ? ChunkExit::Terminal : ChunkExit::ContinuationRequired;
             AxisPolynomialSpan interval{.id = i + 1, .degree = ExecutionPolynomialDegree::Quintic,
                 .duration = 1, .inverseDuration = 1, .inverseDurationSquared = 1, .inverseDurationCubed = 1};
             chunk.normalMotion.push(interval);
-            interval.degree = ExecutionPolynomialDegree::Cubic;
-            interval.id += count;
-            chunk.stopTail.push(interval);
             const auto through = [&](unsigned chunks) {
                 return emptyFirst ? markers * (chunks ? chunks - 1 : 0) / (count - 1) : markers * chunks / count;
             };
@@ -2315,14 +2311,19 @@ sub _tool_change[#tool_number] {
         check(core.publishDemand({generation, epoch, mode}) == DemandPublishResult::Published, "publish lifecycle");
     }
 
-    std::unique_ptr<Core> executor(const double period = 0.001) {
+    ProductionExecutorConfiguration motionConfiguration() {
         ProductionExecutorConfiguration config;
         config.controlledStopLimits.velocity.x = 2;
         config.controlledStopLimits.acceleration.x = 20;
         config.controlledStopLimits.jerk.x = 200;
         config.feedHold.tangentialAcceleration = 20;
         config.feedHold.tangentialJerk = 200;
-        auto core = std::make_unique<Core>(period, config, 123);
+
+        return config;
+    }
+
+    std::unique_ptr<Core> executor(const double period = 0.001) {
+        auto core = std::make_unique<Core>(period, motionConfiguration(), 123);
         demand(*core, 1, ExecutorDemandMode::Run);
 
         return core;
@@ -2365,7 +2366,6 @@ sub _tool_change[#tool_number] {
             chunk.predecessorBranch = i ? chunk.id - 1 : (offset ? offset - 1 : 0);
             auto &span = chunk.normalMotion[0];
             span.id += offset * 2;
-            chunk.stopTail[0].id += offset * 2;
             span.duration = duration;
             span.inverseDuration = 1 / duration;
             span.inverseDurationSquared = span.inverseDuration * span.inverseDuration;
@@ -2444,8 +2444,6 @@ sub _tool_change[#tool_number] {
         auto first = timed(f, 1, 1, tick);
         constantMotion(first, {tick, tiny}, 1, 1);
         auto next = timed(f, 1, 0, tick, 2);
-        auto &chunk = std::get<PlanChunk>(next->items.front());
-        chunk.stopTail[0].id = 3000;
         std::vector<double> durations(16, tiny);
         durations.insert(durations.end(), {tick, tick});
         constantMotion(next, durations, over ? 256 : 255, 0);
@@ -3220,6 +3218,97 @@ sub _tool_change[#tool_number] {
         }
     }
 
+    Plan movingFork(const Fixture &f) {
+        // Split the unit rest-to-rest quintic at half time. The seam is
+        // exactly representable with X = 0.5, V = 1.875 and A = 0.
+        auto plan = timed(f, 1, 1, 0.5);
+        auto &first = std::get<PlanChunk>(plan->items.front());
+        auto &left = first.normalMotion[0];
+        left.coefficients[2].x = 1.25;
+        left.coefficients[3].x = -0.9375;
+        left.coefficients[4].x = 0.1875;
+        plan->window->normalExit = first.branchState = executionSpanEnd(left);
+        auto &alternative = *plan->window->alternative;
+        auto &last = alternative.chunks.front();
+        auto &right = last.normalMotion[0];
+        right.origin.x = 0.5;
+        right.coefficients[0].x = 0.9375;
+        right.coefficients[2].x = -0.625;
+        right.coefficients[4].x = 0.1875;
+        alternative.rest = last.branchState = executionSpanEnd(right);
+
+        return plan;
+    }
+
+    void checkFault(Core &core, std::uint32_t code) {
+        const auto s = core.currentSnapshot();
+        check(s.state == BackendState::Faulted && s.faultCode == code && !s.activeChunk && !s.queuedExecutionItems
+            && core.outputState().safeOutputsRequired && !core.outputState().executorEnabled, "fault must disable outputs and drain motion");
+        ExecutionEvent event;
+        check(core.tryTakeEvent(event) && std::get<BackendFault>(event).code == code && !core.tryTakeEvent(event),
+            "expected one fault and no hold acknowledgement");
+    }
+
+    void movingAdmissionFault(const Fixture &f, ExecutorDemandMode overrideMode) {
+        auto core = std::make_unique<Core>(0.001, motionConfiguration(), 123, Core::WindowMode::Session);
+        auto &writer = *core->planningWindows();
+        demand(*core, 1, ExecutorDemandMode::Run);
+        check(writer.registerEpoch(1, 0) && writer.requestWindows(1), "register moving fault");
+        core->serviceImmediate();
+        const auto first = movingFork(f);
+        const auto active = submit(writer, first, f.planner);
+        for (unsigned i = 0; i < 250; ++i) {
+            core->servoTick();
+        }
+        demand(*core, 2, ExecutorDemandMode::FeedHold);
+        for (unsigned i = 0; i < 20; ++i) {
+            core->servoTick();
+        }
+        const auto before = core->currentSnapshot();
+        check(before.executionRate < 1 && before.commanded.velocity.x > 0, "fault while retimed");
+        const auto wrong = timed(f, 1, 0, 1, 2);
+        const auto rejected = submit(writer, wrong, f.planner);
+        core->servoTick();
+        check(core->currentSnapshot().state == BackendState::Holding && core->outputState().safeOutputsRequired
+            && core->outputState().executorEnabled, "brake with safe spindle output");
+
+        demand(*core, 3, overrideMode);
+        auto previous = before.commanded;
+        for (unsigned i = 0; i < 500; ++i) {
+            const auto s = core->currentSnapshot();
+            check(s.commanded.position.x >= previous.position.x && std::abs(s.commanded.acceleration.x) <= 20.000001
+                && std::abs(s.commanded.acceleration.x - previous.acceleration.x) <= 0.200001
+                && std::abs(s.commanded.velocity.x - previous.velocity.x) <= 0.020001, "discontinuous fault braking");
+            if (s.state == BackendState::Faulted) {
+                break;
+            }
+            check(s.state == BackendState::Holding && s.spanProgress == before.spanProgress
+                && s.acknowledgedDemandGeneration == 2 && s.committedNormalMotionSeconds == 0, "fault stop lost ownership");
+            previous = s.commanded;
+            core->servoTick();
+        }
+        checkFault(*core, PLAN_CONTINUATION_DISCONTINUITY_FAULT);
+        const auto end = core->currentSnapshot().commanded;
+        check(end.position.x > before.commanded.position.x && end.position.x < 0.5
+            && end.velocity.length() == 0 && end.acceleration.length() == 0, "fault stop did not brake to rest");
+
+        ExecutionEpochFence fence;
+        check(writer.pollFence(fence) && fence.result == EpochResult::Faulted && fence.partial.chunk == before.activeChunk
+            && fence.partial.polynomial == before.activeSpan && fence.partial.parameter == before.spanProgress
+            && !writer.pollFence(fence), "fault fence lost partial cursor");
+        const auto events = effects(*core);
+        check(events.size() == 2 && std::holds_alternative<ChunkAccepted>(events.front().effect)
+            && std::get<ExecutionMarkerReached>(events.back().effect).marker == 1, "fault credited abandoned motion");
+        reply(writer, active, Status::Ok, first);
+        reply(writer, active, Status::Activated, first);
+        reply(writer, rejected, Status::Discontinuity, wrong);
+        reply(writer, active, Status::Retired, first);
+        check(writer.releaseWindows(1), "fault ticket drain");
+        core->servoTick();
+        check(writer.ownership() == WindowOwnership::Service && core->currentSnapshot().state == BackendState::Faulted
+            && core->currentSnapshot().commanded.position.x == end.position.x, "late demand cleared a fault");
+    }
+
     void independentFaults(const Fixture &f) {
         auto core = executor(0.01);
         auto &pool = *core->windowPool();
@@ -3229,16 +3318,89 @@ sub _tool_change[#tool_number] {
         std::get<PlanChunk>(wrong->items.front()).predecessorBranch = 0;
         const auto n = submit(pool, wrong, f.planner);
         core->servoTick();
-        check(pool.returned(n) && !pool.returned(a) && core->currentSnapshot().state == BackendState::Running,
-            "bad predecessor selects independent tail");
-        for (unsigned i = 0; i < 101; ++i) {
-            core->servoTick();
+        checkFault(*core, PLAN_CONTINUATION_DISCONTINUITY_FAULT);
+        check(pool.returned(n) && pool.returned(a) && effects(*core).size() == 2, "bad predecessor at rest must fault immediately");
+
+        for (const auto mode : {ExecutorDemandMode::Stop, ExecutorDemandMode::Disabled, ExecutorDemandMode::Run, ExecutorDemandMode::FeedHold}) {
+            movingAdmissionFault(f, mode);
         }
-        const auto events = effects(*core);
-        check(pool.returned(a) && core->currentSnapshot().faultCode == PLAN_CONTINUATION_DISCONTINUITY_FAULT
-            && core->outputState().safeOutputsRequired && events.size() == 4
-            && std::get<WindowDecision>(events.back().effect).choice == WindowChoice::FaultTail,
-            "independent tail finishes with fault");
+
+        enum class Failure { Missing, Discontinuous, WithinPacket, Generation, Speed, Limit, JointLimit, Emergency, Host };
+        for (const auto failure : {Failure::Missing, Failure::Discontinuous, Failure::WithinPacket, Failure::Generation, Failure::Speed,
+                Failure::Limit, Failure::JointLimit, Failure::Emergency, Failure::Host}) {
+            auto config = motionConfiguration();
+            if (failure == Failure::Generation) {
+                config.controlledStopLimits.jerk.x = 0;
+            } else if (failure == Failure::Speed) {
+                config.controlledStopLimits.velocity.x = 1.8;
+            } else if (failure == Failure::Limit || failure == Failure::JointLimit) {
+                config.controlledStopLimits.acceleration.x = 1;
+                if (failure == Failure::Limit) {
+                    config.axisPosition.maximum.x = 1;
+                } else {
+                    config.axes[0].joints = config.positionLimitedJoints = 1;
+                    config.axes[0].coordinateScale[0] = -2;
+                    config.jointMinimum[0] = -2;
+                }
+            }
+            auto rt = std::make_unique<Core>(0.003, config, 12);
+            demand(*rt, 1, ExecutorDemandMode::Run);
+            auto &resident = *rt->windowPool();
+            auto plan = movingFork(f);
+            const auto internal = failure == Failure::WithinPacket;
+            if (internal) {
+                auto &packet = std::get<PlanChunk>(plan->items.front());
+                const auto &stop = *plan->window->alternative;
+                check(packet.normalMotion.push(stop.chunks.front().normalMotion[0]), "internal continuation");
+                packet.exit = ChunkExit::Terminal;
+                packet.branchState = plan->window->normalExit = stop.rest;
+                plan->window->alternative.reset();
+            }
+
+            const auto h = submit(resident, plan, f.planner);
+            rt->servoTick();
+            // Inject damage after the writer's proof on this single-threaded test clock.
+            auto &next = *const_cast<PlanChunk *>(resident.chunk(h, internal ? 0 : 1));
+            if (failure == Failure::Missing) {
+                next.normalMotion.size = 0;
+            } else {
+                next.normalMotion[internal ? 1 : 0].origin.x += 1;
+            }
+            for (unsigned i = 1; i < 167; ++i) {
+                rt->servoTick();
+            }
+            auto code = failure == Failure::Missing ? PLAN_UNDERRUN_FAULT : PLAN_CONTINUATION_DISCONTINUITY_FAULT;
+            if (failure == Failure::Generation || failure == Failure::Speed) {
+                check(rt->currentSnapshot().commanded.position.x == 0.5, "invalid brake moved beyond the seam");
+            } else {
+                const auto atSeam = rt->currentSnapshot();
+                check(atSeam.state == BackendState::Holding && atSeam.commanded.position.x > 0.5
+                    && atSeam.commanded.position.x < 0.502, "fault must consume the residual millisecond braking");
+                if (failure == Failure::Emergency) {
+                    rt->latchEmergencyStop();
+                    code = EMERGENCY_STOP_FAULT;
+                } else if (failure == Failure::Host) {
+                    rt->reportHostFault(123);
+                    code = 123;
+                }
+                auto previous = atSeam.commanded;
+                for (unsigned i = 0; i < 1000 && !resident.returned(h); ++i) {
+                    previous = rt->currentSnapshot().commanded;
+                    rt->servoTick();
+                }
+                const auto end = rt->currentSnapshot().commanded;
+                if (failure == Failure::Limit || failure == Failure::JointLimit) {
+                    code = SOFT_LIMIT_INVARIANT_FAULT;
+                    check(end.position.x == previous.position.x && end.position.x <= 1 && end.position.x > 0.99,
+                        "soft limit must retain the last valid command");
+                } else if (failure == Failure::Missing || failure == Failure::Discontinuous || internal) {
+                    check(end.position.x > 0.6 && end.position.x < 0.7 && end.velocity.length() == 0 && end.acceleration.length() == 0,
+                        "missing or discontinuous motion must brake to rest");
+                }
+            }
+            checkFault(*rt, code);
+            check(resident.returned(h) && effects(*rt).size() == 3, "untrusted continuation entered or retired");
+        }
 
         ProductionExecutorConfiguration config;
         config.axisPosition.maximum.x = 0.1;
@@ -3372,7 +3534,6 @@ sub _tool_change[#tool_number] {
             chunk.branch += 2;
             chunk.predecessorBranch = chunk.id == 3 ? 1 : chunk.id - 1;
             chunk.normalMotion[0].id += 4;
-            chunk.stopTail[0].id += 4;
             for (auto &marker : chunk.markers) {
                 marker.id += 4;
             }
@@ -3411,11 +3572,9 @@ sub _tool_change[#tool_number] {
                 "abandoned candidate releases ownership without credit");
             chunk.id = i;
             chunk.normalMotion[0].id = 2 * i;
-            chunk.stopTail[0].id = 2 * i + 1;
             tracker.observeSelected({.entered = &chunk});
             if (i > history) {
                 check(!tracker.executionSpanDiagnostic(1, 2 * (i - history))
-                    && !tracker.executionSpanDiagnostic(1, 2 * (i - history) + 1)
                     && tracker.executionSpanDiagnostic(1, 2 * (i - history + 1)), "bounded selected diagnostic eviction");
             }
         }
@@ -4040,7 +4199,7 @@ sub _tool_change[#tool_number] {
         auto &proxy = b.proxy;
         b.core->serviceImmediate();
         check(b.core->tryPublish(test::serviceProbe(1, 1, 0)) == PublishResult::Published, "proxy service publication");
-        // Include the one-second service stop tail.
+        // Allow the service probe to finish braking.
         for (unsigned i = 0; i < 1003; ++i) {
             b.core->servoTick();
         }
@@ -4996,16 +5155,6 @@ sub _tool_change[#tool_number] {
                 add(chunk->normalMotion[i], std::ranges::count(chunk->markers, i, &ExecutionMarker::span),
                     i + 1 == chunk->normalMotion.size);
             }
-            if (!suffix) {
-                const auto branch = time;
-                const auto count = path.size();
-                for (const auto &span : chunk->stopTail) {
-                    add(span, 0, false);
-                }
-                evaluate();
-                time = branch;
-                path.resize(count);
-            }
         }
         evaluate();
 
@@ -5058,16 +5207,9 @@ sub _tool_change[#tool_number] {
             auto markers = timed(f, 1, 1, unit);
             constantMotion(markers, {unit}, 254 + extra, 1);
             verify(markers, !extra);
-            auto tail = timed(f, 1, 0, unit);
-            constantMotion(tail, std::vector<double>(48 + extra, unit), 0, 0);
-            auto &stop = std::get<PlanChunk>(tail->items.front()).stopTail;
-            setDuration(stop[0], unit);
-            for (unsigned j = 1; j < 16; ++j) {
-                auto span = stop[0];
-                span.id += j;
-                check(stop.push(span), "tail size");
-            }
-            verify(tail, !extra);
+            auto dense = timed(f, 1, 0, unit);
+            constantMotion(dense, std::vector<double>(64 + extra, unit), 0, 0);
+            verify(dense, !extra);
 
             // Exercise eviction before and after an interior burst.
             std::vector<double> durations(80, 256 * unit);
@@ -5098,7 +5240,7 @@ sub _tool_change[#tool_number] {
         setDuration(first->window->alternative->chunks[0].normalMotion[0], unit);
         const unsigned normal = scenario == Seam::Transitions || scenario == Seam::Snapshot ? 7 : 6;
         auto next = timed(f, normal, 1, unit, 2);
-        constantMotion(next, std::vector<double>(62 - normal + (scenario == Seam::Intervals || scenario == Seam::Snapshot), unit),
+        constantMotion(next, std::vector<double>(63 - normal + (scenario == Seam::Intervals), unit),
             254 - 2 * normal + (scenario == Seam::Markers), 0);
 
         return {first, next};
@@ -5231,7 +5373,7 @@ sub _tool_change[#tool_number] {
     }
 
     // Eight completions with one more chunk entered. The last touch
-    // leaves both fixed arrays to scan during snapshot publication.
+    // leaves a full array to scan during snapshot publication.
     std::pair<Plan, Plan> snapshotSeam(const Fixture &f) {
         auto [first, next] = denseSeam(f, Seam::Snapshot);
         auto &stop = *next->window->alternative;
@@ -5242,11 +5384,6 @@ sub _tool_change[#tool_number] {
             auto span = chunk.normalMotion[0];
             span.id = 3000 + i;
             check(chunk.normalMotion.push(span), "full normal array");
-        }
-        for (unsigned i = 1; i < MAX_STOP_SPANS_PER_CHUNK; ++i) {
-            auto span = chunk.stopTail[0];
-            span.id = 4000 + i;
-            check(chunk.stopTail.push(span), "full tail array");
         }
 
         return {first, next};
@@ -5302,7 +5439,7 @@ sub _tool_change[#tool_number] {
                     const auto events = effects(*core);
                     check(pool.returned(a) && !pool.returned(n) && s.phase == WindowPhase::Alternative
                         && s.execution.activeChunk == 10 && s.execution.spanProgress > 0 && s.execution.spanProgress < 1
-                        && s.execution.stopBranchRemainingSeconds == 16 && events.size() == 281
+                        && s.execution.activeNormalMotionRemainingSeconds > 255 * 256 * unit && events.size() == 281
                         && std::ranges::count_if(events, [](const auto &e) {
                             return std::holds_alternative<ExecutionMarkerReached>(e.effect);
                         }) == 256, "64 touches through active alternative");
@@ -5586,7 +5723,6 @@ sub _tool_change[#tool_number] {
             chunk.branch = chunk.id;
             chunk.predecessorBranch = chunk.id == 41 ? 39 : chunk.id - 1;
             chunk.normalMotion[0].id += 80;
-            chunk.stopTail[0].id += 80;
             for (auto &marker : chunk.markers) {
                 marker.id += 4096;
             }
@@ -5736,13 +5872,8 @@ sub _tool_change[#tool_number] {
             span.id = ++id;
             check(chunk.normalMotion.push(span), "fill normal array");
         }
-        while (chunk.stopTail.size < MAX_STOP_SPANS_PER_CHUNK) {
-            auto span = chunk.stopTail[0];
-            span.id = ++id;
-            check(chunk.stopTail.push(span), "fill independent tail");
-        }
         peerEquivalent(f, full);
-        check(!chunk.normalMotion.push({}) && !chunk.stopTail.push({}) && !chunk.markers.push({}), "fixed array overflow");
+        check(!chunk.normalMotion.push({}) && !chunk.markers.push({}), "fixed array overflow");
         for (unsigned i = 0; i < MAX_EVENTS_PER_CHUNK; ++i) {
             check(chunk.events.push({0, SpindleEvent{}}), "physical event array");
         }
@@ -5812,8 +5943,8 @@ sub _tool_change[#tool_number] {
                 case 5: chunk.events[0].value = SpindleEvent{false, Direction::CW, 1}; break;
                 case 6: chunk.events[0].value = SpindleEvent{true, Direction::CW, NAN}; break;
                 case 7: span.coefficients[0].x = 1e-10; break;
-                case 8: chunk.stopTail[0].coefficients[0].x = 1e-10; break;
-                case 9: chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+                case 8: chunk.branchState.velocity.x = 1e-6; break;
+                case 9: chunk.exit = ChunkExit::ContinuationRequired; break;
             }
             Pool local(17, 0.001);
             PeerFixture peer;
@@ -5854,23 +5985,23 @@ sub _tool_change[#tool_number] {
             auto &chunk = plan->window->alternative->chunks.front();
             switch (i) {
                 case 0: chunk.normalMotion.size = MAX_NORMAL_SPANS_PER_CHUNK + 1; break;
-                case 1: chunk.stopTail.size = 0; break;
+                case 1: chunk.normalMotion.size = 0; break;
                 case 2: chunk.normalMotion[0].duration = std::numeric_limits<double>::quiet_NaN(); break;
-                case 3: chunk.stopTail[0].origin.x += 1; break;
+                case 3: chunk.branchState.position.x += 1; break;
                 case 4: chunk.events.push({0, SpindleEvent{}}); break;
                 case 5: chunk.markers[0].span = 1; break;
                 case 6: chunk.markers[0].id = 1; break;
-                case 7: chunk.stopTail[0].id = 1; break;
+                case 7: chunk.normalMotion[0].id = 1; break;
                 case 8: ++chunk.predecessorBranch; break;
                 case 9: ++chunk.epoch; break;
-                case 10: chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+                case 10: chunk.exit = ChunkExit::ContinuationRequired; break;
                 case 11: plan->window->normalExit.position.x += 1; break;
                 case 12: plan->window->alternative->rest.velocity.x = 1e-8; break;
                 case 13:
                     chunk.normalMotion[0].origin.x = chunk.branchState.position.x = 1;
-                    chunk.stopTail[0].origin.x = chunk.stopState.position.x = plan->window->alternative->rest.position.x = 1;
+                    plan->window->alternative->rest.position.x = 1;
                     break;
-                case 14: chunk.stopTail.size = MAX_STOP_SPANS_PER_CHUNK + 1; break;
+                case 14: chunk.exit = static_cast<ChunkExit>(255); break;
                 case 15: chunk.markers.size = MAX_EXECUTION_MARKERS_PER_CHUNK + 1; break;
                 case 16: chunk.events.size = MAX_EVENTS_PER_CHUNK + 1; break;
             }
@@ -5883,27 +6014,21 @@ sub _tool_change[#tool_number] {
         PeerFixture limited(limits);
         reject(limited, f.first, Status::Invalid);
 
-        // Keep the normal route at zero. Only the independent cubic tail
-        // travels outside the peer's local soft limit.
-        auto tailOnly = packets(f, 1, 0);
-        auto &packet = std::get<PlanChunk>(tailOnly->items.front());
-        auto interval = packet.stopTail[0];
-        packet.stopTail.size = 0;
-        for (double jerk : {1.0, -1.0, -1.0, 1.0}) {
-            interval.id = 2 + packet.stopTail.size;
-            interval.origin = packet.stopState.position;
-            interval.coefficients[0] = packet.stopState.velocity;
-            interval.coefficients[1].x = packet.stopState.acceleration.x / 2;
-            interval.coefficients[2].x = jerk / 6;
-            check(packet.stopTail.push(interval), "independent tail fixture");
-            packet.stopState = executionSpanEnd(interval);
-        }
-        check(f.planner.verifiedContinuousPacket(packet) && packet.stopState.position.x > 0.1, "valid unrestricted tail");
-        reject(limited, tailOnly, Status::Invalid);
+        // Only the alternative travels outside the peer's limits.
+        auto moving = timed(f, 1, 1, 2);
+        auto &stop = *moving->window->alternative;
+        auto &packet = stop.chunks.front();
+        auto &polynomial = packet.normalMotion[0];
+        polynomial.coefficients[2].x = 10;
+        polynomial.coefficients[3].x = -15;
+        polynomial.coefficients[4].x = 6;
+        stop.rest = packet.branchState = executionSpanEnd(polynomial);
+        check(f.planner.verifiedContinuousPacket(packet) && stop.rest.position.x == 1, "valid unrestricted alternative");
+        reject(limited, moving, Status::Invalid);
         limits.axisPosition.maximum.x = 3;
         limits.axisJerk.x = 0.5;
         PeerFixture dynamic(limits);
-        reject(dynamic, tailOnly, Status::Invalid);
+        reject(dynamic, moving, Status::Invalid);
 
         const auto first = timed(f, 4, 1, 0.00001);
         const auto h = peer.stage(first);
@@ -5915,7 +6040,7 @@ sub _tool_change[#tool_number] {
             auto &chunk = std::get<PlanChunk>(plan->items.front());
             switch (i) {
                 case 0: chunk.id = chunk.branch = 5; break;
-                case 1: chunk.normalMotion[0].id = 10; break;
+                case 1: chunk.normalMotion[0].id = 5; break;
                 case 2: chunk.markers[0].id = 10; break;
             }
             reject(peer, plan, Status::Invalid);
@@ -5975,12 +6100,12 @@ sub _tool_change[#tool_number] {
             const auto plan = std::make_shared<PlannedExecution>(*f.first);
             auto &stop = plan->window->alternative->chunks.front();
             switch (i) {
-                case 0: stop.stopTail.size = 0; break;
+                case 0: stop.normalMotion.size = 0; break;
                 case 1: stop.normalMotion[0].duration = 0; break;
                 case 2: ++stop.predecessorBranch; break;
-                case 3: stop.stopTail[0].origin.x += 0.1; break;
+                case 3: stop.branchState.position.x += 0.1; break;
                 case 4: ++plan->activations.front().marker; break;
-                case 5: stop.normalMotion[0].id = stop.stopTail[0].id; break;
+                case 5: stop.normalMotion[0].id = std::get<PlanChunk>(plan->items.front()).normalMotion[0].id; break;
                 case 6: stop.events.push({0, SpindleEvent{}}); break;
                 case 7: stop.normalMotion.size = MAX_NORMAL_SPANS_PER_CHUNK + 1; break;
             }

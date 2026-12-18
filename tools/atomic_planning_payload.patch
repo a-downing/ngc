@@ -60,7 +60,7 @@
                      return planned;
 --- a/src/WindowPlanningCoordinator.cpp
 +++ b/src/WindowPlanningCoordinator.cpp
-@@ -283,6 +283,39 @@
+@@ -283,6 +283,37 @@
                  next.stopped = Cursor{{next.plan, &stop->remainder}, stop->rest, stop->rest,
                      stop->chunks.back().branch, std::nullopt};
              }
@@ -69,16 +69,14 @@
 +                return plan.items.capacity() * sizeof(ExecutionItem) + (stop ? stop->chunks.capacity() * sizeof(PlanChunk) : 0);
 +            };
 +            struct Range {
-+                unsigned spans = 0, tails = 0, markers = 0, outputs = 0;
-+                unsigned maxSpans = 0, maxTail = 0, maxMarkers = 0;
++                unsigned spans = 0, markers = 0, outputs = 0;
++                unsigned maxSpans = 0, maxMarkers = 0;
 +
 +                void add(const PlanChunk &chunk) {
 +                    spans += chunk.normalMotion.size;
-+                    tails += chunk.stopTail.size;
 +                    markers += chunk.markers.size;
 +                    outputs += chunk.events.size;
 +                    maxSpans = std::max(maxSpans, chunk.normalMotion.size);
-+                    maxTail = std::max(maxTail, chunk.stopTail.size);
 +                    maxMarkers = std::max(maxMarkers, chunk.markers.size);
 +                }
 +            };
@@ -91,11 +89,11 @@
 +                    a.add(chunk);
 +                }
 +            }
-+            std::println("PAYLOAD window={} normal={} alternative={} spans={} altSpans={} tails={} altTails={} markers={} altMarkers={} "
-+                "outputs={} maxSpans={} maxTail={} maxMarkers={} arrays={} active={} recovery={}",
++            std::println("PAYLOAD window={} normal={} alternative={} spans={} altSpans={} markers={} altMarkers={} "
++                "outputs={} maxSpans={} maxMarkers={} arrays={} active={} recovery={}",
 +                window.id, next.plan->items.size(), window.alternative ? window.alternative->chunks.size() : 0,
-+                n.spans, a.spans, n.tails, a.tails, n.markers, a.markers, n.outputs + a.outputs,
-+                std::max(n.maxSpans, a.maxSpans), std::max(n.maxTail, a.maxTail), std::max(n.maxMarkers, a.maxMarkers),
++                n.spans, a.spans, n.markers, a.markers, n.outputs + a.outputs,
++                std::max(n.maxSpans, a.maxSpans), std::max(n.maxMarkers, a.maxMarkers),
 +                arrays(*next.plan), m_active ? arrays(*m_active->plan) : 0, m_alternative);
              const auto incoming = m_active && !m_alternative ? m_active->normalSuffix : Pool::Work{};
              const auto measured = Pool::measure(*next.plan, m_limits.referencePeriod, incoming,

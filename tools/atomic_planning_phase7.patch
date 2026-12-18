@@ -60,16 +60,12 @@
          stop.elapsed += consumed;
  
          std::array<double, 6> position{};
-@@ -1636,6 +1639,14 @@
+@@ -1636,6 +1639,10 @@
                  if (!applyAxisMotionState(reference.state)) {
                      return;
                  }
 +            }
-+            if (m_stopping) {
-+                benchmark::servo.tail += consumed;
-+            } else {
-+                benchmark::servo.polynomial += consumed;
-+            }
++            benchmark::servo.polynomial += consumed;
 +            if (!benchmark::servo.firstMotion && reference.state.velocity.length() > 0) {
 +                benchmark::servo.firstMotion = benchmark::elapsed();
              }
@@ -83,18 +79,17 @@
          m_triggered.elapsed += consumed;
          const auto stopping = m_triggered.stopping;
          const auto origin = stopping
-@@ -2694,6 +2706,11 @@
+@@ -2694,6 +2702,10 @@
      }
  
      void ProductionExecutorCore::completeSpan() noexcept {
 +        ++benchmark::servo.spans;
-+        benchmark::servo.tailSpans += m_stopping;
-+        if (!m_stopping && m_span + 1 == activeChunk().normalMotion.size) {
++        if (m_span + 1 == activeChunk().normalMotion.size) {
 +            ++benchmark::servo.chunks;
 +        }
          m_spanElapsed = 0.0;
          ++m_span;
-         const auto count = m_stopping
+         if (m_span == activeChunk().normalMotion.size) {
 @@ -2790,6 +2807,7 @@
                  .parameter = marker.parameter,
              };
@@ -195,15 +190,15 @@
          m_stats.restartCommits += m_restartSubmitted;
 --- a/src/WindowPlanningCoordinator.cpp
 +++ b/src/WindowPlanningCoordinator.cpp
-@@ -337,6 +337,8 @@
-             // A revoked candidate spends physical IDs but leaves its input
-             // and single-command diagnostics pending until activation.
-             auto result = m_planner.compileOne(true);
-+            // recordSingle already accounts for the exact solve time.
-+            benchmark::planning.solve(result, 0);
-             m_planner.m_continuousBoundary = origin;
-             m_planner.m_compiler.selectBoundary(origin.position, predecessor);
-             collect(m_planner, std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
+@@ -456,6 +456,8 @@
+     void WindowPlanningCoordinator::collect(TrajectoryPlanner &planner, Result result, double seconds) {
++        // recordSingle already accounts for the exact solve time.
++        benchmark::planning.solve(result, planner.m_preparedChain ? seconds : 0);
+         ++m_stats.solves;
+         m_stats.recoverySolves += m_solveTarget.scope == WindowFailureScope::Restart;
+         m_stats.solveSeconds += seconds;
+         m_stats.maximumSolveSeconds = std::max(m_stats.maximumSolveSeconds, seconds);
+         if (result && *result) {
 @@ -661,6 +663,9 @@
          m_excess.reset();
          m_retryTarget = 0;
@@ -233,25 +228,6 @@
  
  #include <algorithm>
  #include <array>
-@@ -1410,6 +1412,18 @@
- 
-         std::expected<std::unique_ptr<PlannedExecution>, std::string> planWindowImpl(bool allowTerminalStop, bool speculative,
-                 std::size_t retryTarget = 0, std::size_t upper = 0) {
-+            const bool continuous = m_preparedWindow.has_value();
-+            const auto measured = benchmark::Clock::now();
-+            auto result = solveWindow(allowTerminalStop, speculative, retryTarget, upper);
-+            if (continuous) {
-+                benchmark::planning.solve(result, benchmark::elapsed(measured));
-+            }
-+
-+            return result;
-+        }
-+
-+        std::expected<std::unique_ptr<PlannedExecution>, std::string> solveWindow(bool allowTerminalStop, bool speculative,
-+                std::size_t retryTarget, std::size_t upper) {
-             if(!m_preparedWindow&&m_window.empty())
-                 return std::unique_ptr<PlannedExecution>{};
-             if(m_preparedWindow&&(m_preparedWindow->commands.empty()
 @@ -1439,6 +1453,8 @@
              const auto routeEntry = m_emittedExit.value_or(m_continuousBoundary);
              const auto finalize = [&](std::unique_ptr<ContinuousTrajectoryPlan> continuous,

@@ -157,7 +157,7 @@ namespace {
                                const ngc::SpanId span, const double from,
                                const double to, const double duration) {
         ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.exit = ngc::ChunkExit::Terminal;
         chunk.epoch = epoch;
         chunk.id = id;
         chunk.predecessorBranch = predecessor;
@@ -165,11 +165,7 @@ namespace {
         require(chunk.normalMotion.push(
                     linearSpan(span, from, to, duration)),
                 "normal span did not fit");
-        require(chunk.stopTail.push(
-                    linearSpan(span + 1, to, to, 0.25)),
-                "stop span did not fit");
         chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[0]);
-        chunk.stopState.position.x = to;
 
         return chunk;
     }
@@ -180,12 +176,9 @@ namespace {
         require(chunk.normalMotion.push(
                     linearSpan(span, from, to, duration)),
                 "additional normal span did not fit");
-        chunk.stopTail[0] =
-            linearSpan(span + 1, to, to, 0.25);
         chunk.branchState =
             ngc::executionSpanEnd(chunk.normalMotion[
                 chunk.normalMotion.size - 1]);
-        chunk.stopState = chunk.branchState;
     }
 
     ngc::TriggeredMove triggeredMove(
@@ -771,8 +764,6 @@ namespace {
                     "one fixed tick did not evaluate the polynomial");
         requireNear(snapshot.activeNormalMotionRemainingSeconds, 0.75,
                     "active normal duration was not reported");
-        requireNear(snapshot.stopBranchRemainingSeconds, 0.25,
-                    "stop-tail duration was not reported separately");
         requireNear(snapshot.committedNormalMotionSeconds, 0.75,
                     "committed normal duration was not reported");
         require(snapshot.queuedExecutionItems == 0,
@@ -859,7 +850,7 @@ namespace {
         for (int variant = 0; variant < 6; ++variant) {
             ProductionExecutorCore executor(0.01);
             auto first = test::packet(32, 1, 0, 1, 1);
-            first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+            first.exit = ChunkExit::ContinuationRequired;
             auto second = test::packet(32, 2, 1, 2, 1);
             second.predecessorBranch = first.branch;
             switch (variant) {
@@ -867,7 +858,7 @@ namespace {
                 case 1: second.normalMotion[0].origin.x += 0.1; break;
                 case 2: second.normalMotion[0].coefficients[0].x += 0.1; break;
                 case 3: second.normalMotion[0].coefficients[1].x += 0.1; break;
-                case 4: second.stopTailPolicy = StopTailPolicy::ContinuationRequired; break;
+                case 4: second.exit = ChunkExit::ContinuationRequired; break;
                 case 5: first.events.push({0, SpindleEvent{true, Direction::CW, 1000}}); break;
             }
             install(executor, {first, second}, PlanningWindowPool::Status::Invalid);
@@ -886,7 +877,7 @@ namespace {
             auto chunk = test::packet(33, i + 1, i, i + 1, std::nextafter(1.0, 2.0));
             chunk.predecessorBranch = i;
             if (i != 8) {
-                chunk.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+                chunk.exit = ChunkExit::ContinuationRequired;
             }
             for (unsigned j = 1; j <= MAX_EXECUTION_MARKERS_PER_CHUNK / 2; ++j) {
                 require(chunk.markers.push({i * MAX_EXECUTION_MARKERS_PER_CHUNK + j, 0, 1}), "endpoint marker capacity");
@@ -1755,7 +1746,7 @@ namespace {
             0.01, controlledStopConfiguration());
         auto active = ngc::test::packet(92, 921, 0, 1, 2);
         auto queued = ngc::test::packet(92, 922, 1, 2, 2);
-        active.stopTailPolicy = ngc::StopTailPolicy::ContinuationRequired;
+        active.exit = ngc::ChunkExit::ContinuationRequired;
         queued.predecessorBranch = active.branch;
         require(active.markers.push({1201, 0, 0.1}) && active.markers.push({1202, 0, 0.9})
                 && queued.markers.push({1203, 0, 0}), "controlled-stop markers did not fit");
@@ -2148,7 +2139,7 @@ namespace {
         ProductionExecutorCore core(0.01, feedHoldConfiguration());
         auto first = test::packet(93, 1, 0, 10, 10);
         auto second = test::packet(93, 2, 10, 11, 3);
-        first.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+        first.exit = ChunkExit::ContinuationRequired;
         second.predecessorBranch = first.branch;
         require(first.markers.push({933, 0, 0.05}) && first.markers.push({934, 0, 0.7})
                 && second.markers.push({935, 0, 0}), "feed hold marker capacity");

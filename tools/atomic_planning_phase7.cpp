@@ -96,7 +96,7 @@ int main(int argc, char **argv) {
     planning.published.report("published");
     planning.committedAlternative.report("committedAlternative");
     const auto compilation = [](const char *name, const ngc::ContinuousCompilationTiming &t) {
-        std::println("METRIC {}Calls={} {}Seconds={} {}Tails={}", name, t.calls, name, t.totalSeconds, name, t.stopTailSeconds);
+        std::println("METRIC {}Calls={} {}Seconds={}", name, t.calls, name, t.totalSeconds);
     };
     compilation("prefix", p.rollingPrefixProbeTimeLaw.compilation);
     compilation("suffix", p.rollingSuffixProbeTimeLaw.compilation);
@@ -140,8 +140,8 @@ int main(int argc, char **argv) {
         w.peakBytes, w.peakTimingPieces, w.peakCommands, w.peakMessages);
     std::println("METRIC window_peakTickets={} window_liveTickets={}",
         w.peakTickets, w.liveTickets);
-    std::println("METRIC trigger={} braking={} tail={} polynomial={} tailSpans={}",
-        servo.trigger, servo.braking, servo.tail, servo.polynomial, servo.tailSpans);
+    std::println("METRIC trigger={} braking={} polynomial={}",
+        servo.trigger, servo.braking, servo.polynomial);
     std::println("METRIC forks={} forkSum={} forkMin={} forkMax={}", servo.forks, servo.forkSum, servo.forkMin, servo.forkMax);
     if (!finalSnapshot.error.empty()) {
         std::println(stderr, "{}", finalSnapshot.error);

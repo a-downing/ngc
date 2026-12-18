@@ -165,20 +165,16 @@ namespace {
         const ngc::EpochId epoch, const ngc::ChunkId id,
         const double from, const double to, const double duration) {
         ngc::PlanChunk chunk;
-        chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
+        chunk.exit = ngc::ChunkExit::Terminal;
         chunk.epoch = epoch;
         chunk.id = id;
         chunk.branch = id + 100;
         require(chunk.normalMotion.push(
                     linearSpan(id + 200, from, to, duration)),
                 "IPC normal span fixture did not fit");
-        require(chunk.stopTail.push(
-                    linearSpan(id + 201, to, to, 0.01)),
-                "IPC stop span fixture did not fit");
         require(chunk.markers.push({id + 300, 0, 0.5}),
                 "IPC marker fixture did not fit");
         chunk.branchState = ngc::executionSpanEnd(chunk.normalMotion[0]);
-        chunk.stopState.position.x = to;
 
         return chunk;
     }
@@ -204,11 +200,11 @@ namespace {
         require(ngc::validateIpcSharedRegion(*region, identity()) == ngc::IpcRejection::RegionLayout,
             "reject mismatched service capacity");
         --region->capacities[0];
-        ++region->abiVersion;
+        region->abiVersion = 15;
         require(ngc::validateIpcSharedRegion(*region, identity())
                     == ngc::IpcRejection::AbiVersion,
                 "IPC ABI version mismatch should be rejected");
-        --region->abiVersion;
+        region->abiVersion = ngc::IPC_ABI_VERSION;
         ++region->regionSize;
         require(ngc::validateIpcSharedRegion(*region, identity())
                     == ngc::IpcRejection::RegionLayout,
@@ -329,7 +325,7 @@ namespace {
         require(std::abs(program.snapshot.commanded.position.x - 0.125) < 1e-8, "IPC exact endpoint");
 
         auto incomplete = linearChunk(18, 27, 0.125, 0.25, 0.03);
-        incomplete.stopTailPolicy = StopTailPolicy::ContinuationRequired;
+        incomplete.exit = ChunkExit::ContinuationRequired;
         require(backend.tryPublish(incomplete) == PublishResult::Invalid, "incomplete continuation cannot bypass atomic admission");
         program.request(ExecutorDemandMode::Disabled);
         waitForProgram(program, [&] { return program.snapshot.state == BackendState::Disabled; });
@@ -1277,8 +1273,7 @@ sub _tool_change[#tool_number] {
             chunk.predecessorBranch = i;
             chunk.branch = chunk.id;
             chunk.normalMotion[0].degree = ExecutionPolynomialDegree::Quintic;
-            chunk.stopTail[0].id += 8;
-            chunk.stopTailPolicy = i == 7 ? StopTailPolicy::StopAllowed : StopTailPolicy::ContinuationRequired;
+            chunk.exit = i == 7 ? ChunkExit::Terminal : ChunkExit::ContinuationRequired;
             require(ipcTryPush(wire.uploads, *packet), "hosted upload");
         }
         post(Finish{handle, 8, false});

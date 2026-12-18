@@ -29,7 +29,6 @@ namespace ngc {
     struct PresentationExecutionSpanDiagnostic {
         ChunkId chunk = 0;
         std::uint32_t ordinal = 0;
-        bool stopTail = false;
         double duration = 0.0;
         double distance = 0.0;
         double startVelocity = 0.0;

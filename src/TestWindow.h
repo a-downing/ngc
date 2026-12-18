@@ -23,17 +23,15 @@ namespace ngc::test {
         return span;
     }
 
-    inline PlanChunk packet(EpochId epoch, ChunkId id, double from, double to, double duration, double tail = 0.25) {
+    inline PlanChunk packet(EpochId epoch, ChunkId id, double from, double to, double duration) {
         PlanChunk chunk;
         chunk.epoch = epoch;
         chunk.branch = chunk.id = id;
-        chunk.stopTailPolicy = StopTailPolicy::StopAllowed;
-        auto stop = smooth(id * 2, to, to, tail);
-        stop.degree = ExecutionPolynomialDegree::Cubic;
-        if (!chunk.normalMotion.push(smooth(id * 2 - 1, from, to, duration)) || !chunk.stopTail.push(stop)) {
+        chunk.exit = ChunkExit::Terminal;
+        if (!chunk.normalMotion.push(smooth(id * 2 - 1, from, to, duration))) {
             throw std::runtime_error("packet capacity");
         }
-        chunk.branchState.position.x = chunk.stopState.position.x = to;
+        chunk.branchState.position.x = to;
 
         return chunk;
     }

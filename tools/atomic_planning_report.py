@@ -22,7 +22,6 @@ def summarize(path):
     result = dict(rate=rate, fixture=name, status=final["status"], elapsed_s=final["t"], planned_s=final["planned"],
                   planner_s=final["planner_processing"], worst_window_s=final["worst_window"],
                   search_s=rolling["rolling_search"], suffix_ms=suffix["total_ms"],
-                  suffix_tail_ms=suffix["stop_tails_ms"], published_tail_ms=published["stop_tails_ms"],
                   failed_ms=fields("compile failed_rolling ")["total_ms"], candidates=rolling["candidates"],
                   suffix_failures=rolling["suffix_failures"], prefix_failures=rolling["prefix_failures"],
                   peak_working_set_bytes=peak)
@@ -37,8 +36,11 @@ def summarize(path):
         for key, value in counts.items():
             high[key] = max(high.get(key, 0), value)
 
+    lines = path.read_text(errors="replace").splitlines()
+    layout = next(line.split()[2:] for line in lines if line.startswith("TRACE bytes "))
+    chunk_bytes, item_bytes = map(int, layout[:2])
     attempts = 0
-    for line in path.read_text(errors="replace").splitlines():
+    for line in lines:
         if not line.startswith("TRACE "):
             continue
         _, kind, *args = line.split()
@@ -62,23 +64,21 @@ def summarize(path):
             windows += 1
             normal = tuple(map(int, args[:7]))
             stop = alternative if selected else (0,) * 7
-            _, chunks, markers, spans, tails, outputs, _ = (a + b for a, b in zip(normal, stop))
+            _, chunks, markers, spans, _, outputs, _ = (a + b for a, b in zip(normal, stop))
             # Provisional event model in atomic_planning_phase1.md.
             normal_over_eight += int(selected and normal[1] > 8)
             pair_over_eight += int(selected and chunks > 8)
             normal_cost = normal[2] + 3 * normal[1]
             route = markers + 3 * chunks + 1
             observe(normal_chunks=normal[1], stop_chunks=stop[1], chunks=chunks, markers=markers,
-                    spans=spans, tails=tails, outputs=outputs, route=route,
-                    adjacent=route + (previous or 0), finalize_bytes=normal[6] * 98408 + normal[1] * 98416)
+                    spans=spans, outputs=outputs, route=route,
+                    adjacent=route + (previous or 0), finalize_bytes=normal[6] * chunk_bytes + normal[1] * item_bytes)
             previous = normal_cost if selected else None
             selected = False
             alternative = None
         elif kind == "tick":
             result.update(zip(("tick_spans", "tick_events", "tick_markers", "tick_branches",
                                "ring_peak", "min_buffer_s", "worst_tick_s", "worst_branch_tick_s"), args, strict=True))
-        elif kind == "bytes":
-            assert args[:2] == ["98408", "98416"], "update Windows byte model for this ABI"
     assert not selected and "ring_peak" in result
     assert proofs == int(suffix["calls"]) and windows == int(published["calls"])
     result.update(windows=windows, moving=moving, extended=retries, extended_wins=wins,

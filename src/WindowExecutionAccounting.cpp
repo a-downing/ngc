@@ -148,23 +148,21 @@ namespace ngc {
             if (!choice || choice->branch != chunk.branch || (choice->choice != WindowChoice::Successor && choice->successor)) {
                 return false;
             }
-            if (choice->choice != WindowChoice::FaultTail) {
-                if (m_index + 1 < count) {
-                    if (choice->choice != WindowChoice::Internal) {
-                        return false;
-                    }
-                } else if (stop || !window.alternative) {
-                    if (choice->choice != WindowChoice::Complete) {
-                        return false;
-                    }
-                } else if (choice->choice == WindowChoice::Successor) {
-                    const auto next = m_tickets.find(choice->successor);
-                    if (next == m_tickets.end() || next->second.plan->window->predecessor != window.id) {
-                        return false;
-                    }
-                } else if (choice->choice != WindowChoice::Alternative) {
+            if (m_index + 1 < count) {
+                if (choice->choice != WindowChoice::Internal) {
                     return false;
                 }
+            } else if (stop || !window.alternative) {
+                if (choice->choice != WindowChoice::Complete) {
+                    return false;
+                }
+            } else if (choice->choice == WindowChoice::Successor) {
+                const auto next = m_tickets.find(choice->successor);
+                if (next == m_tickets.end() || next->second.plan->window->predecessor != window.id) {
+                    return false;
+                }
+            } else if (choice->choice != WindowChoice::Alternative) {
+                return false;
             }
             m_decision = *choice;
             m_stats.alternatives += choice->choice == WindowChoice::Alternative;
@@ -176,7 +174,7 @@ namespace ngc {
         const auto *retired = std::get_if<ChunkRetired>(&event.effect);
         const auto &coverage = stop ? stop->completesThrough : plan.completesThrough;
         if (!retired || retired->epoch != event.epoch || retired->chunk != chunk.id
-                || m_decision->choice == WindowChoice::FaultTail || coverage.size() != count) {
+                || coverage.size() != count) {
             return false;
         }
         if (const auto completed = coverage[m_index]) {
@@ -206,7 +204,6 @@ namespace ngc {
                 m_selected = m_decision->successor;
                 break;
             case WindowChoice::Complete: m_awaitingRest = true; break;
-            case WindowChoice::FaultTail: return false;
         }
         m_decision.reset();
 
@@ -232,7 +229,6 @@ namespace ngc {
         m_stats.remainingNormal = 0;
         m_stats.remainingAlternative = 0;
         m_stats.readySuccessor = 0;
-        m_stats.independentTail = 0;
         const auto active = m_tickets.find(m_selected);
         if (!m_entered || snapshot.window != m_selected || active == m_tickets.end()
                 || snapshot.execution.epoch != active->second.identity.epoch || snapshot.phase != m_stats.phase) {
@@ -245,7 +241,6 @@ namespace ngc {
             return;
         }
         m_stats.sampledChunk = chunk.id;
-        m_stats.independentTail = snapshot.execution.stopBranchRemainingSeconds;
         const auto duration = [](const PlanChunk &packet) {
             double seconds = 0;
             for (const auto &span : packet.normalMotion) {

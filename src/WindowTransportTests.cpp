@@ -91,7 +91,7 @@ namespace {
         const Connection machine{17, 0.001};
         require(accepts({machine}, machine), "valid handshake refused");
         Handshake stale{machine};
-        stale.contract.abi = 13;
+        stale.contract.abi = 15;
         require(!accepts(stale, machine), "incompatible ABI accepted");
         require(!accepts({machine}, {18, 0.001}), "stale session");
         require(!accepts({machine}, {17, 0.002}), "wrong servo period");

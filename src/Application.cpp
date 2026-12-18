@@ -3098,9 +3098,8 @@ public:
                     planning.lastPlanningSeconds, planning.maximumPlanningSeconds,
                     planning.totalPlanningSeconds);
                 ImGui::Text(
-                    "Maximum window commands: %zu | Normal spans: %u | Stop spans: %u",
-                    planning.maximumWindowCommands, planning.maximumNormalSpans,
-                    planning.maximumStopSpans);
+                    "Maximum window commands: %zu | Normal spans: %u",
+                    planning.maximumWindowCommands, planning.maximumNormalSpans);
                 ImGui::Text(
                     "Rolling candidates: %llu | Suffix failures: %llu | "
                     "Prefix failures: %llu | Search: %.6f s",
@@ -3141,17 +3140,16 @@ public:
                 const auto &windows = simulation.trajectoryPlanning.windows;
                 if (windows.sampledChunk && windows.sampledChunk == simulation.trajectoryBackendChunk
                         && windows.epoch == simulation.trajectoryBackendEpoch) {
-                    ImGui::Text("Remaining normal %.6f s | Alternative %.6f s | Ready successor %.6f s | Fault tail %.6f s",
-                        windows.remainingNormal, windows.remainingAlternative, windows.readySuccessor, windows.independentTail);
+                    ImGui::Text("Remaining normal %.6f s | Alternative %.6f s | Ready successor %.6f s",
+                        windows.remainingNormal, windows.remainingAlternative, windows.readySuccessor);
                 } else if (!windows.chain) {
                     ImGui::Text(
                         "Normal motion: %.6f s committed (%.6f active + %.6f queued, "
-                        "%u items) | Stop branch: %.6f s",
+                        "%u items)",
                         simulation.trajectoryBackendCommittedNormalSeconds,
                         simulation.trajectoryBackendActiveNormalRemainingSeconds,
                         simulation.trajectoryBackendQueuedNormalSeconds,
-                        simulation.trajectoryBackendQueuedExecutionItems,
-                        simulation.trajectoryBackendStopBranchSeconds);
+                        simulation.trajectoryBackendQueuedExecutionItems);
                 }
                 ImGui::Text(
                     "Last branch: %llu | Fault code: %u",

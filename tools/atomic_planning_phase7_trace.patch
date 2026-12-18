@@ -42,7 +42,7 @@
                  .chunk = observation.chunk,
 @@ -449,6 +455,13 @@
                  .feedHolding = observation.feedHolding,
-                 .stopTail = observation.stopTail,
+                 .triggeredStop = observation.triggeredStop,
              });
 +            if (growing) {
 +                const auto duration = benchmark::elapsed(started);
@@ -117,8 +117,8 @@
      const auto observed = benchmark::elapsed();
      worker.stop(authority);
 @@ -143,6 +145,7 @@
-     std::println("METRIC trigger={} braking={} tail={} polynomial={} tailSpans={}",
-         servo.trigger, servo.braking, servo.tail, servo.polynomial, servo.tailSpans);
+     std::println("METRIC trigger={} braking={} polynomial={}",
+         servo.trigger, servo.braking, servo.polynomial);
      std::println("METRIC forks={} forkSum={} forkMin={} forkMax={}", servo.forks, servo.forkSum, servo.forkMin, servo.forkMax);
 +    std::println("METRIC pollMs={} copies={} copySeconds={} maxCopy={}", poll, copies, copySeconds, maxCopy);
      if (!finalSnapshot.error.empty()) {

@@ -11,7 +11,7 @@ namespace ngc {
         EpochId epoch = 0;
         ChunkId chunk = 0;
         SpanId span = 0;
-        bool stopTail = false;
+        bool triggeredStop = false;
         std::vector<position_t> positions;
     };
 
@@ -35,7 +35,7 @@ namespace ngc {
         double executionRateAcceleration = 0.0;
         double executionRateJerk = 0.0;
         bool feedHolding = false;
-        bool stopTail = false;
+        bool triggeredStop = false;
     };
 
     // Development-only retained diagnostics. This is deliberately separate from

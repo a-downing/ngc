@@ -86,8 +86,6 @@ namespace ngc {
                 return true;
             }
 
-            // Both preflight and final admission include every independent
-            // tail without extending the ordinary route through its padding.
             std::optional<Pool::Work> packet(const PlanChunk &chunk) {
                 std::array<Pool::Work, MAX_NORMAL_SPANS_PER_CHUNK> work{};
                 for (const auto &marker : chunk.markers) {
@@ -103,23 +101,8 @@ namespace ngc {
                         return suffix;
                     }
                 }
-                auto fault = *this;
-                for (const auto &span : chunk.stopTail) {
-                    if (!fault.append(span.duration, {1})) {
-                        return fault.suffix;
-                    }
-                }
-                maximumFaultPrefix = std::max(maximumFaultPrefix, fault.prefix.intervals);
 
                 return {};
-            }
-
-            unsigned maximumFaultPrefix = 0;
-            Pool::Work incoming() const {
-                auto result = prefix;
-                result.intervals = std::max(result.intervals, maximumFaultPrefix);
-
-                return result;
             }
         };
 
@@ -171,7 +154,7 @@ namespace ngc {
                 const auto &chunk = chunks[i];
                 if (!execution_item::valid(chunk) || chunk.epoch != d.id.epoch || chunk.id != chunk.branch
                         || chunk.predecessorBranch != branch || chunk.id <= branch || chunk.id <= ids.chunk
-                        || (chunk.stopTailPolicy == StopTailPolicy::StopAllowed) != (i + 1 == count)
+                        || (chunk.exit == ChunkExit::Terminal) != (i + 1 == count)
                         || !(count == 1 && d.id.entry == Pool::Entry::Initial
                             && chunk.normalMotion[0].degree == ExecutionPolynomialDegree::Cubic
                             ? TrajectoryPlanner::verifiedExactPacket(chunk, policy)
@@ -210,17 +193,6 @@ namespace ngc {
                 if (path.packet(chunk)) {
                     return Status::WorkCapacity;
                 }
-                auto tailState = previous;
-                for (const auto &span : chunk.stopTail) {
-                    if (span.id <= lower.polynomial || !spans.insert(span.id).second || !continuous(tailState, executionSpanStart(span))) {
-                        return Status::Invalid;
-                    }
-                    ids.polynomial = std::max(ids.polynomial, span.id);
-                    tailState = executionSpanEnd(span);
-                }
-                if (!continuous(tailState, chunk.stopState)) {
-                    return Status::Invalid;
-                }
                 if (i + 1 == d.normal.chunks) {
                     if (!continuous(previous, d.normalExit)) {
                         return Status::Invalid;
@@ -240,7 +212,7 @@ namespace ngc {
                     remaining += span.duration;
                 }
             }
-            d.prefix = path.incoming();
+            d.prefix = path.prefix;
             if (!stationary(previous) || !stationary(d.rest) || !continuous(previous, d.rest)) {
                 return Status::Invalid;
             }
@@ -271,7 +243,7 @@ namespace ngc {
             markers += chunk.markers.size;
 
             return chunk.markers.validSize() && chunk.events.validSize() && chunk.normalMotion.validSize()
-                && chunk.stopTail.validSize() && std::ranges::all_of(chunk.events, [&](const auto &event) {
+                && std::ranges::all_of(chunk.events, [&](const auto &event) {
                     return event.span < chunk.normalMotion.size;
                 }) && std::ranges::all_of(chunk.markers, [&](const auto &marker) {
                     return marker.span < chunk.normalMotion.size;
@@ -335,7 +307,7 @@ namespace ngc {
                 suffix = path.suffix;
             }
         }
-        const auto seam = predecessor + path.incoming();
+        const auto seam = predecessor + path.prefix;
         if (!seam.fits()) {
             return std::unexpected(workError(seam));
         }

@@ -64,7 +64,7 @@ GeometryStreamProducer
        -> MotionBackend
 ```
 
-`Worker` retains immutable prepared curves and presentation metadata as Preview's sole toolpath representation. `MachineSessionManager` owns the persistent Simulation session that consumes the same prepared stream through `PreparedTrajectoryExecutionDriver`. Ordinary motion becomes timed axis-polynomial `PlanChunk` values in atomic planning windows; probes and homing/service moves use executor-owned triggered moves. Before publication, the NRT trajectory compiler proves the per-axis position range of every normal and stop-tail execution span against configured soft limits and validates triggered-move endpoints. The RT executor independently checks each current commanded axis position and projected limited-joint position before committing it; a violation faults motion and preserves the last valid command.
+`Worker` retains immutable prepared curves and presentation metadata as Preview's sole toolpath representation. `MachineSessionManager` owns the persistent Simulation session that consumes the same prepared stream through `PreparedTrajectoryExecutionDriver`. Ordinary motion becomes timed axis-polynomial `PlanChunk` values in atomic planning windows; probes and homing/service moves use executor-owned triggered moves. Before publication, the NRT trajectory compiler proves the per-axis position range of every execution span on both resident routes against configured soft limits and validates triggered-move endpoints. The RT executor independently checks each current commanded axis position and projected limited-joint position before committing it; a violation faults motion and preserves the last valid command.
 
 `InProcessSimulationRuntime` owns the persistent `SimulationExecutor`, its
 sleeping servo-scheduler thread, accelerated-playback coordination, synthetic
@@ -77,7 +77,7 @@ scheduling is activated only for an active program epoch, while homing and
 jogging currently use runtime-owned synchronous service stepping.
 `ProductionExecutorCore` is the initial platform-independent, fixed-period,
 allocation-free execution core for normal `PlanChunk` motion, axis-space
-triggered moves, joint-space triggered moves, stop branches, markers,
+triggered moves, joint-space triggered moves, on-path alternatives, markers,
 retirement, snapshots, faults, scheduled spindle-output events,
 ordinary-plan controlled stop, and executor-owned jogging.
 Only triggered service moves use the ordered SPSC execution-item queue.
@@ -122,10 +122,17 @@ generates a fixed-size axis-space velocity-stop trajectory from commanded PVA
 under configuration-carried physical velocity, acceleration and jerk limits.
 It returns the abandoned horizon with its partial cursor, suppresses future
 markers and permanently rejects resume for that epoch. A verified terminal
-route ends at rest without executing the independent safety tail. Missing
-or discontinuous required continuations are trajectory-trust faults. Retain
-the proved independent stop tails and latch the corresponding fault. An
-absent optional moving successor instead selects the resident alternative.
+route ends at rest. An absent optional moving successor selects the proved
+resident on-path alternative. A missing required continuation, discontinuous
+seam or invalid moving admission instead freezes the cursor, requests safe
+outputs and uses the same fixed-size stop generator from the actual commanded
+PVA, including during retiming. No precomputed axis-space stop is stored.
+This fault stop has no advance path or position proof. Check axis speeds,
+axis positions and projected joint positions on every sample. Fault immediately
+if generation fails or a sample violates a limit. Otherwise latch the
+trajectory fault at rest, return the partial cursor without completion credit
+and never acknowledge a hold or operator Stop. Emergency stop and host
+protection remain independent.
 Continuous and incremental jogs use a fixed-capacity
 logical-axis-to-joint mapping,
 jerk-limited scalar trajectories, token-matched velocity updates and stops,
@@ -141,12 +148,10 @@ cancellation of axis- and joint-space triggered moves. For ordinary
 retiming the existing polynomial cursor, intersecting aggregate and per-axis
 acceleration authority while using configured tangential jerk to shape the
 scalar rate profile, and preserving ordered marker progress. Full coupled and
-per-axis jerk remain diagnostic rather than feed-hold feasibility limits. It
-faults rather than entering a stop
-branch while feed-hold braking or resume retiming is active. For axis-space
-triggered moves, feed hold generates a constrained stop while retaining the
-target and input condition, continues sampling during braking, and regenerates
-the remaining approach on Resume. A sampled trigger during braking supersedes
+per-axis jerk remain diagnostic rather than feed-hold feasibility limits.
+For axis-space triggered moves, feed hold generates a constrained stop while
+retaining the target and input condition, continues sampling during braking,
+and regenerates the remaining approach on Resume. A sampled trigger during braking supersedes
 only the Feed Hold generation that initiated braking. A delayed probe result
 must preserve a newer Hold.
 Homing joint moves carry executor-checked absolute position envelopes derived
@@ -503,7 +508,7 @@ Reserve `PANIC` for internal invariants and impossible program states. Unsupport
 
 ## Prepared geometry and G64 construction
 
-`PreparedGeometry` is immutable NRT data shared by Preview and timed planning. A prepared curve is an exact line, the shared endpoint-exact arc reference, or a spline containing its degree, controls, knots, derivative control nets, arc-length bracket table, and exact inverse-cache policy. `PreparedPathPiece` selects an interval of that curve and carries stable piece/command identity, programmed feed, ordered curve-distance presentation activation stations, replaced source intervals, and geometric samples. The geometry producer owns source-command-to-curve activation placement; the trajectory compiler maps those prepared stations to exact normalized execution markers in emitted packets. Every spline carries timing data and independent geometric samples per non-empty knot interval, so each interval becomes one timing piece. Adjacent intervals duplicate their common knot sample and retain their own one-sided third derivative; do not share `q'''` across a merely C2 knot. Cluster intervals additionally carry producer-computed static geometric velocity caps and local programmed feeds. These caps remain separate from programmed feed so later feed scaling can reuse them. Dynamic time laws, execution spans, packetization, and stop tails do not belong in prepared geometry.
+`PreparedGeometry` is immutable NRT data shared by Preview and timed planning. A prepared curve is an exact line, the shared endpoint-exact arc reference, or a spline containing its degree, controls, knots, derivative control nets, arc-length bracket table, and exact inverse-cache policy. `PreparedPathPiece` selects an interval of that curve and carries stable piece/command identity, programmed feed, ordered curve-distance presentation activation stations, replaced source intervals, and geometric samples. The geometry producer owns source-command-to-curve activation placement; the trajectory compiler maps those prepared stations to exact normalized execution markers in emitted packets. Every spline carries timing data and independent geometric samples per non-empty knot interval, so each interval becomes one timing piece. Adjacent intervals duplicate their common knot sample and retain their own one-sided third derivative; do not share `q'''` across a merely C2 knot. Cluster intervals additionally carry producer-computed static geometric velocity caps and local programmed feeds. These caps remain separate from programmed feed so later feed scaling can reuse them. Dynamic time laws, execution spans and packetization do not belong in prepared geometry.
 
 The endpoint-exact arc reference is authoritative for Preview and planning. It supports directed CW/CCW major arcs, full circles, helices, non-XY planes, and accepted decimal-IJK radius mismatch while reaching both canonical endpoints exactly. Preserve ordered distance association and certified adaptive-integral inversion; do not substitute tolerance-near cache matches, unchecked table interpolation, unordered nearest-geometry tests, or a constant-radius assumption.
 
@@ -557,8 +562,8 @@ and chooses once at the moving exit. Supply hold retains window ownership.
 Every Simulation and Machine Program or MDI epoch uses `PlanningWindowBackend`.
 The session is the only publisher. One exact command uses one initial
 terminal window, even when the prepared slice contains many commands.
-The padded cubic route must have one entry marker and a stationary constant
-tail. At most one spindle event is eligible, at ordinal zero on a single
+The padded cubic route must have one entry marker and a stationary
+exit. At most one spindle event is eligible, at ordinal zero on a single
 constant normal polynomial. Charge output work to traversal and present
 the effect at selected packet entry. Continuous normal motion remains
 quintic and event-free. Local and peer writers independently verify payload,
@@ -580,7 +585,7 @@ private cancellation releases an upload without a disposition. Apply ordered
 proxy deliveries before the next service pass and require transport drain
 in addition to the epoch fence.
 
-Linux Machine IPC uses ABI 15. Both the configured Mesa backend and the
+Linux Machine IPC uses ABI 16. Both the configured Mesa backend and the
 hardware-free peer bind a fresh connection session, configuration fingerprints
 and independently resolved servo period and trajectory limits. Reject
 incompatible peers. The explicit `MachinePeerForTesting` constructor selects
@@ -664,13 +669,13 @@ seals an epoch. Reject sealed work and discard abandoned obligations without
 crediting partial or unentered commands. Keep protective actions independent
 of reader progress.
 
-PathTempo owns continuous scalar timing. NGC supplies ordered timing pieces with differential stations and boundary PVA, then materializes the scalar law into axis-space execution polynomials. Continuous timing must enforce programmed feed, aggregate path limits, per-axis limits, coupled acceleration `q' a + q'' v^2`, and coupled jerk `q' j + 3 q'' v a + q''' v^3`. PathTempo always applies its sampled differential-station corrections during the initial timing passes using the configured limits without caller-side derating. NGC then adaptively constructs local-coordinate endpoint-PVA quintics for all normal continuous motion, certifies their derivative-control bounds and ordered geometry, returns unresolved per-piece corrections to PathTempo in one batch, and emits the complete verified quintic sequence only after the corrected solve converges. NGC's materializer and final packet gates allow a one-percent verification tolerance above configured aggregate and per-axis acceleration and jerk limits; velocity uses only a `1e-7` relative numerical ratio tolerance. A sub-servo quintic that exceeds the tolerated pointwise jerk limit may pass only when its complete acceleration-control hull proves that the resulting acceleration excursion fits within the same tolerated servo-period jerk budget. NGC's emitted-polynomial extrema, C2 continuity, capacity, activation ownership, and stop safety remain final gates. Exact-stop normal motion and every stop tail remain cubics padded into the same degree-aware representation and use the same one-percent dynamic-limit verification tolerance. Bounded planning resource exhaustion is a detailed fatal error, not permission to publish partial or unproved work.
+PathTempo owns continuous scalar timing. NGC supplies ordered timing pieces with differential stations and boundary PVA, then materializes the scalar law into axis-space execution polynomials. Continuous timing must enforce programmed feed, aggregate path limits, per-axis limits, coupled acceleration `q' a + q'' v^2`, and coupled jerk `q' j + 3 q'' v a + q''' v^3`. PathTempo always applies its sampled differential-station corrections during the initial timing passes using the configured limits without caller-side derating. NGC then adaptively constructs local-coordinate endpoint-PVA quintics for all normal continuous motion, certifies their derivative-control bounds and ordered geometry, returns unresolved per-piece corrections to PathTempo in one batch, and emits the complete verified quintic sequence only after the corrected solve converges. NGC's materializer and final packet gates allow a one-percent verification tolerance above configured aggregate and per-axis acceleration and jerk limits; velocity uses only a `1e-7` relative numerical ratio tolerance. A sub-servo quintic that exceeds the tolerated pointwise jerk limit may pass only when its complete acceleration-control hull proves that the resulting acceleration excursion fits within the same tolerated servo-period jerk budget. NGC's emitted-polynomial extrema, C2 continuity, capacity, activation ownership and certified rest remain final gates. Exact-stop motion uses cubics padded into the same degree-aware representation with the same one-percent dynamic-limit verification tolerance. Bounded planning resource exhaustion is a detailed fatal error, not permission to publish partial or unproved work.
 
 Production `PlanChunk` values carry a fixed-capacity ordered array of generic execution markers. Each marker contains only an opaque ID, normal-span ordinal, and normalized span parameter. `MotionBackend` emits the opaque marker event when its actual normal-trajectory cursor crosses that parameter, including every ordered marker crossed in one servo tick. Feed hold and resume preserve the marker cursor, so they neither emit a marker early nor repeat it. The NRT execution driver maps marker IDs to presentation state; G-code commands, presentation objects, and UI state never enter the backend. Marker capacity exhaustion is fatal planning evidence, not permission to activate early or drop an event. Production activation does not require polynomial splitting.
 
 NGC must not duplicate PathTempo's differential-station reduction into caller-supplied per-piece acceleration or jerk limits. It supplies programmed feed, prepared static geometric velocity caps, differential stations, and machine-wide path/axis limits; PathTempo returns the effective per-piece limits used by NGC's materialization and diagnostics.
 
-Continuous compilation stages verified NRT polynomials and packetizes them into `PlanChunk` values with at most 256 normal execution spans and 16 stop-tail spans. `AxisPolynomialSpan` is a bounded, trivially copyable degree-aware local-coordinate representation for padded cubics and quintics; the backend evaluates position, velocity, acceleration, and jerk directly from it without allocation. Geometry pieces may cross packet boundaries. Every packet must pass the stop-branch gate: the cubic tail starts from the immutable quintic branch state, is position/velocity/acceleration continuous, respects the numerical velocity tolerance and tolerated dynamic-limit verification, matches its declared terminal state, and ends stationary. Selecting a stop tail while an unpublished moving suffix exists is fatal until a proved resume path exists.
+Continuous compilation packetizes verified NRT polynomials into `PlanChunk` values with at most 256 execution spans each. `AxisPolynomialSpan` is a bounded, trivially copyable degree-aware local-coordinate representation for padded cubics and quintics. The backend evaluates position, velocity, acceleration and jerk directly without allocation. Geometry pieces may cross packet boundaries. The branch state must match the emitted endpoint. Only the final packet of the complete route to rest may declare `ChunkExit::Terminal`. Every other packet requires a verified continuation, including the last normal packet of a moving window.
 
 The RT-facing contract contains only bounded, allocation-free execution, control, event, and snapshot data transported by SPSC channels. `ExecutionItem` contains `PlanChunk`, axis-space `TriggeredMove`, or joint-space `TriggeredJointMove`. Only the latter two may enter the fixed-size `ServiceMove` queue. Direct `tryPublish` of a `PlanChunk` must fail. Do not add G-code entities, prepared curves, UI strings, TOML objects, simulated-input policy, debug geometry, or unbounded ownership to `MotionBackend`. Planning diagnostics are NRT-only and may be exposed through `SimulationSnapshot` or mock-only diagnostic interfaces, never the generic backend.
 
@@ -694,7 +699,7 @@ Mock probing and homing policy stay outside `MotionBackend`. Synthetic mock inpu
 
 Jogging uses the bounded backend control/event channel, never generated G-code or `ExecutionItem`. Continuous jogs require renewal of a stable token before a fixed-tick dead-man lease expires; expiry and UI release request a constrained stop. Axis, coupled-joint-group, and individual-joint targets are mutually exclusive with other motion ownership. `MachineSessionManager` is the sole NRT producer of mock jog controls; the GUI must not write directly to the backend. The backend lease remains authoritative if UI renewal stops.
 
-Program feed hold is backend-owned motion, not a frozen NRT scheduler or servo clock. A hold request begins on-path braking on the next servo tick by retiming the precomputed trajectory, reports `Holding` while moving, and reports `Paused` only after `BackendHeld` establishes zero velocity and acceleration. Resume from a feed hold retains the normal-branch execution cursor and ramps the reference execution rate back to one; it must not reconstruct geometry, reset span progress, or replay events. During an axis-space triggered probe approach, feed hold uses the executor's constrained-stop machinery while retaining the active `TriggeredMove`, target, and input transition; it must not report probe completion or select the probe branch. Continue sampling the probe input while feed-hold braking: a detected transition latches the servo-sampled trigger state, supersedes the feed hold, and completes the probe through its ordinary constrained-stop result. If no transition occurs, Resume regenerates the remaining approach from the held zero-PVA state. Reaching a stop branch while normal-path feed-hold braking or resume retiming remains active is a fatal backend condition, not permission to enter the stop tail or resume from it. The ordinary-plan retimer constrains acceleration at the advanced reference position and uses the requested tangential braking/acceleration jerk to shape the scalar rate profile. Executed per-axis and aggregate jerk remain diagnostic; feed hold does not establish or enforce a full coupled jerk guarantee.
+Program feed hold is backend-owned motion, not a frozen NRT scheduler or servo clock. A hold request begins on-path braking on the next servo tick by retiming the precomputed trajectory, reports `Holding` while moving, and reports `Paused` only after `BackendHeld` establishes zero velocity and acceleration. Resume from a feed hold retains the normal-branch execution cursor and ramps the reference execution rate back to one; it must not reconstruct geometry, reset span progress, or replay events. During an axis-space triggered probe approach, feed hold uses the executor's constrained-stop machinery while retaining the active `TriggeredMove`, target, and input transition; it must not report probe completion or select the probe branch. Continue sampling the probe input while feed-hold braking: a detected transition latches the servo-sampled trigger state, supersedes the feed hold, and completes the probe through its ordinary constrained-stop result. If no transition occurs, Resume regenerates the remaining approach from the held zero-PVA state. Retiming can cross a verified moving seam onto either resident route. The ordinary-plan retimer constrains acceleration at the advanced reference position and uses the requested tangential braking/acceleration jerk to shape the scalar rate profile. Executed per-axis and aggregate jerk remain diagnostic; feed hold does not establish or enforce a full coupled jerk guarantee.
 
 Session Stop is a controlled, non-resumable operation stop, not an immediate
 Simulation reset. Moving program and triggered motion must brake through the

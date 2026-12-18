@@ -107,13 +107,9 @@ namespace ngc {
             m_chunks[key].active = m_snapshot.activePresentation;
             auto &history = m_selectedDiagnostics.emplace_back();
             history.first = key;
-            const auto remember = [&](const auto &motion) {
-                for (unsigned i = 0; i < motion.size; ++i) {
-                    history.second.emplace_back(chunk.epoch, motion[i].id);
-                }
-            };
-            remember(chunk.normalMotion);
-            remember(chunk.stopTail);
+            for (const auto &span : chunk.normalMotion) {
+                history.second.emplace_back(chunk.epoch, span.id);
+            }
             constexpr auto historyLimit = PlanningWindowPool::SLOTS * PlanningWindowPool::CHUNKS;
             if (m_selectedDiagnostics.size() > historyLimit) {
                 const auto &[old, spans] = m_selectedDiagnostics.front();
@@ -140,15 +136,14 @@ namespace ngc {
     }
 
     void PresentationTracker::indexChunk(const PlanChunk &chunk) {
-        const auto retainSpan = [&](const AxisPolynomialSpan &span,
-                                    const std::uint32_t ordinal, const bool stopTail) {
+        for (std::uint32_t index = 0; index < chunk.normalMotion.size; ++index) {
+            const auto &span = chunk.normalMotion[index];
             const auto start = executionSpanStart(span);
             const auto end = executionSpanEnd(span);
             m_executionSpans.try_emplace(SpanKey {chunk.epoch, span.id},
                 PresentationExecutionSpanDiagnostic {
                     .chunk = chunk.id,
-                    .ordinal = ordinal,
-                    .stopTail = stopTail,
+                    .ordinal = index,
                     .duration = span.duration,
                     .distance = (end.position - start.position).length(),
                     .startVelocity = start.velocity.length(),
@@ -156,12 +151,6 @@ namespace ngc {
                     .startAcceleration = start.acceleration.length(),
                     .endAcceleration = end.acceleration.length(),
                 });
-        };
-        for (std::uint32_t index = 0; index < chunk.normalMotion.size; ++index) {
-            retainSpan(chunk.normalMotion[index], index, false);
-        }
-        for (std::uint32_t index = 0; index < chunk.stopTail.size; ++index) {
-            retainSpan(chunk.stopTail[index], index, true);
         }
     }
 

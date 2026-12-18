@@ -403,8 +403,8 @@ namespace ngc {
                 || m_trajectory.spans.back().epoch != observation.epoch
                 || m_trajectory.spans.back().chunk != observation.chunk
                 || m_trajectory.spans.back().span != observation.span
-                || m_trajectory.spans.back().stopTail
-                    != observation.stopTail) {
+                || m_trajectory.spans.back().triggeredStop
+                    != observation.triggeredStop) {
                 if (!m_trajectory.spans.empty()
                     && (m_trajectory.spans.back().positions.empty()
                         || (m_trajectory.spans.back().positions.back()
@@ -416,7 +416,7 @@ namespace ngc {
                     .epoch = observation.epoch,
                     .chunk = observation.chunk,
                     .span = observation.span,
-                    .stopTail = observation.stopTail,
+                    .triggeredStop = observation.triggeredStop,
                     .positions = {},
                 };
                 span.positions.push_back(observation.spanStart);
@@ -444,7 +444,7 @@ namespace ngc {
                     observation.executionRateAcceleration,
                 .executionRateJerk = observation.executionRateJerk,
                 .feedHolding = observation.feedHolding,
-                .stopTail = observation.stopTail,
+                .triggeredStop = observation.triggeredStop,
             });
         }
 
