@@ -1453,25 +1453,44 @@ namespace ngc {
 
     TrajectoryCompiler::TrajectoryCompiler(TrajectoryLimits limits) : m_limits(limits) { }
 
-    double TrajectoryCompiler::rollingLineSpeed(const PreparedPathPiece &neighbor, const double distance, const double limit) const {
+    double TrajectoryCompiler::rollingLineSpeed(const PreparedPathPiece &neighbor, const bool preceding, const double distance, const double limit) const {
         if (neighbor.kind != PreparedPieceKind::JunctionBlend) {
             return limit;
         }
 
-        // Estimate the blend speed from |q'''| v^3. Leave 5% speed
-        // headroom for coupled jerk and propagate a symmetric zero-end-
-        // acceleration ramp across the retained line in either direction.
-        // This only seeds the search. Both routes still need full proofs.
+        auto samples = std::span{neighbor.geometricSamples};
+        const bool zero = m_continuousPlanningEffort.boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Zero;
+        if (zero && !neighbor.splineKnotIntervals.empty()) {
+            // Only the adjacent timing piece limits the speed at the join.
+            const auto &interval = preceding ? neighbor.splineKnotIntervals.back() : neighbor.splineKnotIntervals.front();
+            if (interval.firstGeometricSample > samples.size() || interval.geometricSampleCount > samples.size() - interval.firstGeometricSample) {
+                return limit;
+            }
+            samples = samples.subspan(interval.firstGeometricSample, interval.geometricSampleCount);
+        }
+
         double peak = 0.0;
-        for (const auto &sample : neighbor.geometricSamples) {
+        for (const auto &sample : samples) {
             peak = std::max(peak, sample.curvatureDerivative.length());
         }
-        if (!(peak > 0.0)) {
+        if (!(peak > 0.0 && std::isfinite(peak))) {
             return limit;
         }
 
-        const auto blendSpeed = 0.95 * std::cbrt(m_limits.pathJerk / peak);
-        return path_tempo::reachableVelocity(blendSpeed, limit, distance, m_limits.pathAcceleration, m_limits.pathJerk);
+        const auto blendSpeed = std::cbrt(m_limits.pathJerk / peak);
+        const auto reachable = [&](double speed) {
+            return path_tempo::reachableVelocity(speed, limit, distance, m_limits.pathAcceleration, m_limits.pathJerk);
+        };
+        if (zero) {
+            // At fixed cut speed, the zero-acceleration transition distance
+            // is concave in the lower speed (both ramp regimes meet C1).
+            // Its minimum on [0, blendSpeed] is at one of the endpoints.
+            // Include rest even if the short proof ends inside this line.
+            return std::max(reachable(0.0), reachable(blendSpeed));
+        }
+
+        // Spatial uses a seed with 5% headroom for coupled jerk.
+        return reachable(0.95 * blendSpeed);
     }
 
     bool TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {

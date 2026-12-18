@@ -1601,19 +1601,28 @@ namespace ngc {
                         return std::accumulate(cut + 1, pieces.end(), preparedNominalDuration(split->right),
                             [](double time, const auto &piece) { return time + preparedNominalDuration(piece); });
                     };
-                    const bool spatialLine = cut->kind == PreparedPieceKind::RetainedLineSection
-                        && m_compiler.continuousPlanningEffort().boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Spatial;
-                    if (spatialLine) {
+                    const auto mode = m_compiler.continuousPlanningEffort().boundaryAccelerationMode;
+                    const bool estimateLineSpeed = cut->kind == PreparedPieceKind::RetainedLineSection
+                        && (mode == ContinuousBoundaryAccelerationMode::Zero || mode == ContinuousBoundaryAccelerationMode::Spatial);
+                    if (estimateLineSpeed) {
                         auto seed = split->velocityLimit;
                         if (cut != pieces.begin()) {
-                            seed = m_compiler.rollingLineSpeed(*(cut - 1), split->left.length(), seed);
+                            seed = m_compiler.rollingLineSpeed(*(cut - 1), true, split->left.length(), seed);
                         }
                         if (cut + 1 != pieces.end()) {
-                            seed = m_compiler.rollingLineSpeed(*(cut + 1), split->right.length(), seed);
+                            seed = m_compiler.rollingLineSpeed(*(cut + 1), false, split->right.length(), seed);
                         }
-                        initialVelocityFraction = std::min(initialVelocityFraction, std::max(0.01, seed / split->velocityLimit));
+                        if (mode == ContinuousBoundaryAccelerationMode::Zero) {
+                            // Keep the original trial speeds. Skip only those
+                            // beyond the bound, allowing for PVA roundoff.
+                            while (initialVelocityFraction >= 0.02 && exceeds(initialVelocityFraction * split->velocityLimit, seed)) {
+                                initialVelocityFraction *= 0.5;
+                            }
+                        } else {
+                            initialVelocityFraction = std::min(initialVelocityFraction, std::max(0.01, seed / split->velocityLimit));
+                        }
                     }
-                    if (spatialLine && suffixDuration() < initialProofDuration(split->velocityLimit)) {
+                    if (estimateLineSpeed && mode == ContinuousBoundaryAccelerationMode::Spatial && suffixDuration() < initialProofDuration(split->velocityLimit)) {
                         // A short nominal horizon can contain thousands of timing
                         // pieces. Try the smaller side first, including late cuts.
                         prefixFirst = candidate.prefixPieces < m_windowTimingPieces + 1 - candidate.prefixPieces;

@@ -700,7 +700,7 @@ namespace ngc {
         PhysicalIds m_ids;
         friend class WindowPlanningCoordinator;
         friend class TrajectoryPlanner;
-        double rollingLineSpeed(const PreparedPathPiece &neighbor, double distance, double limit) const;
+        double rollingLineSpeed(const PreparedPathPiece &neighbor, bool preceding, double distance, double limit) const;
         struct Cancelled { };
         const std::atomic<bool> *m_cancel = nullptr;
         const std::function<void()> *m_timingCheckpoint = nullptr;

@@ -57,6 +57,65 @@ lengths and original feed profiles across rolling cuts, checks single commands
 and rejects moving endpoints on whole-chain plans. It does not infer a
 whole-program bound from a partial run.
 
+## Rolling Zero on 1002_3d
+
+For solver timing within a full run, use the Release diagnostic in an isolated
+Simulation directory. Copy `machine.toml`, `physical_backend.toml`,
+`tool_table.txt` and `autoload` there. Use the full
+[1002_3d validation fixture](../tools/atomic_planning_validation.py).
+Its private copy of `1002_3d.ngc` adds `G10 L2 P1 Z-5` after `N15 G20`
+and `G49` before the final `N88265 G53 G0 Z0.` so the tool change and
+retract fit the Z limits. Check the resulting `1002_3d.nc` against the
+[fixture hash](atomic_planning_validation.sha256). Run the following
+command from that directory with the diagnostic on the executable path.
+
+```sh
+ngc_simulation_diagnostic 1002_3d.nc 10000 25 --mode=zero --smoother=velocity-targeted
+```
+
+Compare `compile all path_tempo_ms` for scalar timing across all attempts.
+It excludes the materialization callbacks. The broader `planner_processing`
+measurement includes rolling search, both routes and polynomial verification.
+Require completion and zero supply rests for this comparison.
+
+For a cut on a retained line, Zero can rule out high speeds before
+compiling either route. Let `c` be the cut speed and `u` the lower
+speed at the adjacent junction blend. The nearest knot interval supplies
+an upper bound `B` on `u` from its peak full geometric jerk coefficient.
+For `c > B`, the symmetric transition distance is concave in `u` on
+`[0, B]`. Both the triangular and acceleration-limited formulas have
+negative second derivatives and match in slope at the crossover.
+The minimum distance therefore occurs at zero or at `B`. Invert both
+with PathTempo's reachability function and keep the larger speed.
+Including zero also covers a stop inside the line. Skip initial halvings
+above that bound while retaining the normal prefix and stop proofs.
+
+Three alternating pairs of Release runs on a Ryzen 7 7700X with Clang
+22.1.8 gave the following medians. The baseline used NGC `07d4b3b` and
+PathTempo `94bf251`. All six runs completed with zero supply rests.
+
+| Measurement | Baseline | With Zero changes |
+|---|---:|---:|
+| PathTempo time across all attempts | 422.05 ms | 129.34 ms |
+| Continuous compilation including PathTempo | 663.71 ms | 311.84 ms |
+| Total planner processing | 1,001.75 ms | 602.87 ms |
+| Mean planning time per window | 5.298 ms | 3.187 ms |
+| Failed rolling probes | 369 | 8 |
+| Completed trajectory duration | 807.379872 s | 806.654107 s |
+
+The timing gain includes both faster solves and fewer attempts. To
+separate them, a temporary harness replayed the same 742 baseline
+requests with 153,521 timing pieces and 2,043,082 differential stations.
+It returned the recorded callback results and timed only the in-memory
+solves on one CPU. The seven-run median fell from 424.92 to 137.99 ms.
+All success and failure outcomes matched. Use the full Simulation runs
+for trajectory duration since the replay also includes stop proofs.
+
+The direct three-phase solution and rolling speed bound preserved the
+baseline motion time in separate runs. The small motion saving came
+from using a checked lower-jerk pair on short curves. Results depend on
+geometry and the active constraints.
+
 ## Adaptive refinement
 
 Use --adaptive in place of --divisions. The scalar LP runs once on the

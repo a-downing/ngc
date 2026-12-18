@@ -8451,11 +8451,11 @@ G1 F60 X2
                 "short proof must use candidate speed and preserve the complete suffix");
     }
 
-    void testSpatialRollingBlendSpeed() {
+    void testRollingBlendSpeed(const ngc::ContinuousBoundaryAccelerationMode mode) {
         ngc::TrajectoryLimits limits;
         limits.pathJerk = 500;
         ngc::TrajectoryPlanner planner(limits, 5);
-        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = mode});
         planner.reset(1);
 
         // Short retained lines leave little distance to brake into the
@@ -8481,8 +8481,16 @@ G1 F60 X2
         require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
         const auto plan = planner.planWindow(false);
         require(plan && *plan && (*plan)->window && (*plan)->window->alternative, "expected a moving prefix with a verified stop");
-        require((*plan)->window->normalExit.velocity.length() > 0.3 && planner.diagnostics().rollingBoundaryCandidates == 1,
-                "the first cut should use the nearby blend speeds and avoid repeated full-feed probes");
+        const auto speed = (*plan)->window->normalExit.velocity.length();
+        if (mode == ngc::ContinuousBoundaryAccelerationMode::Zero) {
+            requireNear(speed, 0.25, "Zero should keep the first reachable speed in the original halving sequence");
+        } else {
+            require(speed > 0.3, "Spatial should seed the cut from the nearby blend speeds");
+        }
+        const auto &stats = planner.diagnostics();
+        require(stats.rollingBoundaryCandidates == 1 && stats.rollingSuffixProbeTimeLaw.compilation.calls == 1
+                    && stats.rollingPrefixProbeTimeLaw.compilation.calls == 1,
+                "the first cut should prove both routes without probing unreachable speeds");
     }
 
     void testSuffixStopProof(const ngc::ContinuousBoundaryAccelerationMode mode) {
@@ -9875,7 +9883,8 @@ int main() {
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Optimized);
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Spatial);
         testExecutionPolynomialEvaluation();
-        testSpatialRollingBlendSpeed();
+        testRollingBlendSpeed(Mode::Zero);
+        testRollingBlendSpeed(Mode::Spatial);
         testSuffixStopProof(Mode::Zero);
         testSuffixStopProof(Mode::Spatial);
         testRollingPrefixFailureReuse();
