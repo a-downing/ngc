@@ -1665,9 +1665,19 @@ namespace ngc {
                         return std::accumulate(cut + 1, pieces.end(), preparedNominalDuration(split->right),
                             [](double time, const auto &piece) { return time + preparedNominalDuration(piece); });
                     };
-                    if (cut->kind == PreparedPieceKind::RetainedLineSection
-                        && m_compiler.continuousPlanningEffort().boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Spatial
-                        && suffixDuration() < initialProofDuration(split->velocityLimit)) {
+                    const bool spatialLine = cut->kind == PreparedPieceKind::RetainedLineSection
+                        && m_compiler.continuousPlanningEffort().boundaryAccelerationMode == ContinuousBoundaryAccelerationMode::Spatial;
+                    if (spatialLine) {
+                        auto seed = split->velocityLimit;
+                        if (cut != pieces.begin()) {
+                            seed = m_compiler.rollingLineSpeed(*(cut - 1), split->left.length(), seed);
+                        }
+                        if (cut + 1 != pieces.end()) {
+                            seed = m_compiler.rollingLineSpeed(*(cut + 1), split->right.length(), seed);
+                        }
+                        initialVelocityFraction = std::min(initialVelocityFraction, std::max(0.01, seed / split->velocityLimit));
+                    }
+                    if (spatialLine && suffixDuration() < initialProofDuration(split->velocityLimit)) {
                         // A short nominal horizon can contain thousands of timing
                         // pieces. Try the smaller side first, including late cuts.
                         prefixFirst = candidate.prefixPieces < m_windowTimingPieces + 1 - candidate.prefixPieces;

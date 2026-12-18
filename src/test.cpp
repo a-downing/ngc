@@ -7193,6 +7193,18 @@ G1 F60 X2
         requireNear(range.maximum, 1.0,
                     "position-range validation missed an interior extremum");
 
+        // t(1-t)(t-1/2)^3 has a double stationary root at 1/2
+        // and two extrema at 1/2 +/- sqrt(3/20).
+        interior.coefficients[0].x = -0.125;
+        interior.coefficients[1].x = 0.875;
+        interior.coefficients[2].x = -2.25;
+        interior.coefficients[3].x = 2.5;
+        interior.coefficients[4].x = -1.0;
+        const auto quintic = ngc::trajectory_detail::axisPositionRange(interior, &ngc::position_t::x);
+        const auto peak = 0.015 * std::sqrt(0.15);
+        requireNear(quintic.minimum, -peak, "missed the quintic minimum before a flat stationary point");
+        requireNear(quintic.maximum, peak, "missed the quintic maximum after a flat stationary point");
+
         const ngc::ProbeMove probe {
             1, {}, {1.1, 0, 0, 0, 0, 0}, 60.0, true, false,
         };
@@ -8457,6 +8469,40 @@ G1 F60 X2
         require(stats.maximumRollingSuffixProbePieces == 2 && stats.rollingSuffixProbeFailures == 0
                     && planner.preparedPieceCount() == 3 && planner.hasRollingContinuation(),
                 "short proof must use candidate speed and preserve the complete suffix");
+    }
+
+    void testSpatialRollingBlendSpeed() {
+        ngc::TrajectoryLimits limits;
+        limits.pathJerk = 500;
+        ngc::TrajectoryPlanner planner(limits, 5);
+        planner.setContinuousPlanningEffort({.boundaryAccelerationMode = ngc::ContinuousBoundaryAccelerationMode::Spatial});
+        planner.reset(1);
+
+        // Short retained lines leave little distance to brake into the
+        // neighboring junction blends. Halving from 2 would reach 0.25.
+        std::vector<ngc::PreparedCommandRecord> commands;
+        ngc::position_t from{};
+        for (std::size_t i = 1; i <= 12; ++i) {
+            const ngc::position_t to{0.012 * i, i % 2 ? 0.00024 : 0.0, 0, 0, 0, 0};
+            ngc::PreparedCommandRecord line;
+            line.id = i;
+            line.command = ngc::MoveLine{from, to, 120.0};
+            line.metadata.pathMode = ngc::ExecutablePathMode::Continuous;
+            line.metadata.pathTolerance = 0.001;
+            commands.push_back(line);
+            from = to;
+        }
+
+        auto geometry = ngc::prepareContinuousGeometry(commands, 0.001, {});
+        require(geometry.has_value(), geometry ? "" : geometry.error());
+        const ngc::PreparedGeometrySlice slice{
+            .epoch = 1, .sequence = 1, .chain = 1, .commands = commands, .pieces = std::move(geometry->pieces),
+        };
+        require(planner.enqueuePrepared(slice), planner.lastPreparedEnqueueError());
+        const auto plan = planner.planWindow(false);
+        require(plan && *plan && (*plan)->window && (*plan)->window->alternative, "expected a moving prefix with a verified stop");
+        require((*plan)->window->normalExit.velocity.length() > 0.3 && planner.diagnostics().rollingBoundaryCandidates == 1,
+                "the first cut should use the nearby blend speeds and avoid repeated full-feed probes");
     }
 
     void testSpatialSuffixStopProof() {
@@ -9844,6 +9890,7 @@ int main() {
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Optimized);
         testClusterSplinePreparesKnotIntervalSamplesAndFeeds(Mode::Spatial);
         testExecutionPolynomialEvaluation();
+        testSpatialRollingBlendSpeed();
         testSpatialSuffixStopProof();
         testRollingPrefixFailureReuse();
         testOwnedRollingWindows();

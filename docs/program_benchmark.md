@@ -594,3 +594,65 @@ before trying short line handoffs, then compiles both sides for verification.
 Accelerated Simulation also checks rolling supply at mid-batch refills.
 Five additional 1x runs and three additional 50x runs completed without
 underrun. Physical Machine performance was not measured.
+
+### Rolling Spatial on 1002_3d.ngc
+
+Linux Clang 22.1.8 Release on a Ryzen 7 7700X. The baseline used NGC
+`bcb78e9` and PathTempo `4bc4b55`. In a temporary Simulation directory,
+copy `machine.toml`, `physical_backend.toml`, `tool_table.txt` and
+`autoload/`. As in the repository's validation fixture, insert
+`G10 L2 P1 Z-5` after `N15 G20` and `G49` before `N88265` in a copy
+of the program to keep the approach and final retract within Z travel.
+Use the programmed feed, default rolling lookahead and this invocation
+from the temporary directory with each build on PATH in turn.
+
+```sh
+ngc_simulation_diagnostic 1002_3d.ngc 86400 50 --mode=spatial --smoother=velocity-targeted
+```
+
+The rolling search estimates speed from the largest sampled full
+geometric jerk coefficient on each adjacent junction blend. It reserves
+5% of that speed for coupled motion and uses the zero-acceleration
+S-curve distance inverse to estimate how fast the line can be traversed
+at the cut. The reserve is empirical. The compiler still verifies the
+prefix and a complete stop from the same boundary.
+
+For short curved timing pieces Spatial can try two equal-duration cubic
+phases before the general transition solver. With fixed endpoint speeds
+and scalar jerk magnitude bounded by J, the speed lies below the chord
+between the endpoints plus J t (T - t) / 2. The distance therefore cannot
+exceed T (v_start + v_end) / 2 + J T^3 / 12. If that bound at 99% of the
+trial duration falls short, a general solve with the same endpoint states
+cannot save 1% of the trial time. The shortcut still requires scalar and
+sampled coupled checks. The bound applies to one transition with fixed
+endpoints and says nothing about global optimality.
+
+Three alternating runs per build with CSV output off. Planning and
+PathTempo times are elapsed medians. PathTempo is part of planning and
+includes unsuccessful attempts. The slowest window row gives the median
+of each run's maximum. Separate CSV runs split planned time by motion type.
+Planned totals exclude triggered probes, operator waits and computation.
+
+| Metric | Baseline | Updated |
+| --- | ---: | ---: |
+| Planning (ms) | 1,908.1 | 1,156.4 |
+| PathTempo (ms) | 1,029.3 | 737.5 |
+| Slowest window (ms) | 24.8 | 20.4 |
+| Failed suffix proofs | 370 | 7 |
+| Failed prefix proofs | 3 | 1 |
+| Published Spatial repair rounds | 807 | 1,488 |
+| G64 motion (s) | 765.818617 | 762.861876 |
+| Rapids (s) | 19.551055 | 19.551055 |
+| Fixed commands (s) | 0.000004 | 0.000004 |
+| Planned total (s) | 785.369676 | 782.412935 |
+
+The new cuts required more local repair rounds. Fewer rejected rolling
+attempts, cheaper short transitions and faster polynomial extrema checks
+reduced overall planning time. These results cover this Simulation
+fixture only.
+
+Adding `--time-law-distribution=run` for the separate CSV runs yielded
+65,269 timing pieces per build with matching lengths, prepared kinds,
+source lines, programmed feeds and static speed caps. The sum of their
+durations plus the single commands matched each reported planned total
+within one microsecond.

@@ -443,6 +443,20 @@ namespace ngc {
                 return {};
             }
 
+            // On [0,1], multiplying an interval by the parameter extends
+            // it to include zero. Bound Horner's recurrence before isolating
+            // derivative roots. Keep near-zero and repeated roots on the
+            // full path, including the tolerance used at critical points.
+            constexpr auto VALUE_TOLERANCE = 1e-12;
+            double lower = 0.0, upper = 0.0;
+            for (auto it = coefficients.rbegin(); it != coefficients.rend(); ++it) {
+                lower = std::min(0.0, lower) + *it;
+                upper = std::max(0.0, upper) + *it;
+            }
+            if (lower > VALUE_TOLERANCE || upper < -VALUE_TOLERANCE) {
+                return {};
+            }
+
             std::vector<double> derivative(coefficients.size() - 1);
             for (std::size_t index = 1; index < coefficients.size(); ++index) {
                 derivative[index - 1] =
@@ -460,7 +474,6 @@ namespace ngc {
                 boundaries.end());
 
             std::vector<double> roots;
-            constexpr auto VALUE_TOLERANCE = 1e-12;
             const auto add = [&](const double root) {
                 roots.push_back(std::clamp(root, 0.0, 1.0));
             };
@@ -479,10 +492,16 @@ namespace ngc {
                    || std::signbit(leftValue) == std::signbit(rightValue)) {
                     continue;
                 }
-                for (unsigned iteration = 0; iteration < 80; ++iteration) {
-                    const auto middle = std::midpoint(left, right);
-                    const auto middleValue =
-                        evaluatePolynomial(coefficients, middle);
+                // Newton usually locates a simple crossing in a few steps.
+                // Preserve the sign bracket and the full bisection budget
+                // for flat crossings and steps outside the bracket.
+                constexpr unsigned NEWTON_STEPS = 8;
+                auto middle = std::midpoint(left, right);
+                for (unsigned iteration = 0; iteration < NEWTON_STEPS + 80; ++iteration) {
+                    if (middle == left || middle == right) {
+                        break;
+                    }
+                    const auto middleValue = evaluatePolynomial(coefficients, middle);
                     if (middleValue == 0.0) {
                         left = middle;
                         right = middle;
@@ -494,6 +513,20 @@ namespace ngc {
                     } else {
                         right = middle;
                     }
+                    if (iteration < NEWTON_STEPS) {
+                        double slope = 0.0;
+                        for (std::size_t index = coefficients.size(); --index > 0;) {
+                            slope = slope * middle + index * coefficients[index];
+                        }
+                        if (slope != 0.0) {
+                            const auto trial = middle - middleValue / slope;
+                            if (trial > left && trial < right) {
+                                middle = trial;
+                                continue;
+                            }
+                        }
+                    }
+                    middle = std::midpoint(left, right);
                 }
                 add(std::midpoint(left, right));
             }
@@ -1526,6 +1559,27 @@ namespace ngc {
     }
 
     TrajectoryCompiler::TrajectoryCompiler(TrajectoryLimits limits) : m_limits(limits) { }
+
+    double TrajectoryCompiler::rollingLineSpeed(const PreparedPathPiece &neighbor, const double distance, const double limit) const {
+        if (neighbor.kind != PreparedPieceKind::JunctionBlend) {
+            return limit;
+        }
+
+        // Estimate the blend speed from |q'''| v^3. Leave 5% speed
+        // headroom for coupled jerk and propagate a symmetric zero-end-
+        // acceleration ramp across the retained line in either direction.
+        // This only seeds the search. Both routes still need full proofs.
+        double peak = 0.0;
+        for (const auto &sample : neighbor.geometricSamples) {
+            peak = std::max(peak, sample.curvatureDerivative.length());
+        }
+        if (!(peak > 0.0)) {
+            return limit;
+        }
+
+        const auto blendSpeed = 0.95 * std::cbrt(m_limits.pathJerk / peak);
+        return path_tempo::reachableVelocity(blendSpeed, limit, distance, m_limits.pathAcceleration, m_limits.pathJerk);
+    }
 
     bool TrajectoryCompiler::assignAlternativeIds(ContinuousTrajectoryPlan &stop) {
         auto after = m_ids;
