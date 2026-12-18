@@ -1121,19 +1121,22 @@ namespace ngc {
                     source.endCurvatureDerivative = curvatureDerivativeAtDistance(
                         *entities[right].curve, endDistance, workspace);
                     const auto fullDensity = controls.size() - 3;
+                    source.knotIntervals = fullDensity;
                     if (shortEdge) {
                         // Try a sparse fit first. The ordered source-tube proof
                         // covers every source boundary even at reduced density.
                         source.knotIntervals = std::max<std::size_t>(4, (fullDensity + 7) / 8);
                     }
-                    const auto fit = [&] {
+                    const auto fit = [&](const bool certifyTube) {
                         return spline_detail::reconstructSpline(controls, source, blendScale,
-                            shortEdge || effort.certifySourceTube, effort.splineFitSolver);
+                            certifyTube, effort.splineFitSolver);
                     };
-                    auto fitted = fit();
-                    while (!fitted && shortEdge && source.knotIntervals < 4 * fullDensity) {
+                    auto fitted = fit(shortEdge || effort.certifySourceTube);
+                    // A sharp turn inside a cluster can defeat the initial fit
+                    // even with two long anchors. Certify every finer retry.
+                    while (!fitted && source.knotIntervals < 4 * fullDensity) {
                         source.knotIntervals = std::min(2 * source.knotIntervals, 4 * fullDensity);
-                        fitted = fit();
+                        fitted = fit(true);
                     }
                     if (!fitted) {
                         return std::unexpected(fitted.error());

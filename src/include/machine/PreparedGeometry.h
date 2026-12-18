@@ -71,10 +71,13 @@ namespace ngc {
                                 right.workCoordinateSystem->offset))) return false;
         const auto protectedModes = [](const std::vector<std::string> &modes) {
             std::vector<std::string_view> result;
-            for(const auto &mode : modes) {
-                if(mode == "G0" || mode == "G1" || mode == "G2" || mode == "G3"
-                   || mode == "G38.2" || mode == "G38.3" || mode == "G38.4"
-                   || mode == "G38.5") continue;
+            for (const auto &mode : modes) {
+                // The canonical motion already encodes the selected plane.
+                if (mode == "G0" || mode == "G1" || mode == "G2" || mode == "G3"
+                    || mode == "G17" || mode == "G18" || mode == "G19"
+                    || mode == "G38.2" || mode == "G38.3" || mode == "G38.4" || mode == "G38.5") {
+                    continue;
+                }
                 result.push_back(mode);
             }
             return result;

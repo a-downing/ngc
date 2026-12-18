@@ -958,6 +958,97 @@ sub _tool_change[#tool_number] {
         check(run(false) == run(true), "starvation preserves mixed feed and repeated-position activation order");
     }
 
+    void continuousPlaneChanges() {
+        InterpreterSession session(Machine::Unit::Inch, InterpretationMode::Simulation);
+        session.setPrograms({{
+            "G20 G90 G91.1 G64 P0.01\n"
+            "G17 G1 X1 F30\n"
+            "G18\n"
+            "G2 X2 Z1 K1\n"
+            "G19 G2 Y1 Z2 J1\n"
+            "G17 G3 X3 Y2 Z2.1 I1\n"
+            "G1 X3.02\n"
+            "G18 G1 X3.04\n"
+            "X4\n"
+            "G19 G64 P0.005 X5\n"
+            "G17 G91 X1\n", "planes.ngc"}});
+        session.compile([](const auto &callback) { callback(); });
+        check(session.compiled(), "compile mixed-plane program");
+        session.begin();
+
+        DriverFixture f;
+        PreparedGeometryForwardChannel prepared;
+        GeometryStreamProducer producer(session, prepared, f.feedback, f.cancelled);
+        if (!producer.run(1)) {
+            throw std::runtime_error(producer.diagnostics().lastFailure);
+        }
+        check(producer.diagnostics().continuousEndsPublished == 3, "only scale and distance mode split the mixed-plane path");
+        check(f.driver.begin(), "begin mixed-plane execution");
+
+        PreparedForwardMessage message;
+        bool cluster = false;
+        while (prepared.tryPop(message)) {
+            if (const auto *slice = std::get_if<PreparedGeometrySlice>(message.get())) {
+                for (const auto &record : slice->commands) {
+                    check(record.metadata.pathTolerance == (record.id < 8 ? 0.01 : 0.005), "preserve G64 scale");
+                    if (record.id >= 2 && record.id <= 4) {
+                        const auto &arc = std::get<MoveArc>(record.command);
+                        if (record.id == 2) {
+                            check(arc.axis().y == -1 && arc.center().z == 1 && arc.to().x == 2, "G18 clockwise XZ arc");
+                        } else if (record.id == 3) {
+                            check(arc.axis().x == -1 && arc.center().y == 1 && arc.to().z == 2, "G19 clockwise YZ arc");
+                        } else {
+                            check(arc.axis().z == 1 && arc.center().x == 3 && arc.to().z == 2.1, "G17 counterclockwise helix");
+                        }
+                    }
+                }
+                cluster |= std::ranges::any_of(slice->pieces, [](const auto &piece) {
+                    return piece.kind == PreparedPieceKind::ClusterSpline;
+                });
+            }
+            check(f.forward.tryPush(std::move(message)), "forward mixed-plane stream");
+        }
+
+        constexpr std::array planes{"G17", "G18", "G19", "G17", "G17", "G18", "G18", "G19", "G17"};
+        std::vector<double> speeds;
+        for (unsigned tick = 0; tick < 100000 && f.driver.state() != PreparedDriverState::Completed; ++tick) {
+            f.sim.advanceTick();
+            awaitPlanning(f.driver);
+            f.driver.serviceBackend([](const ExecutionEvent &) {}, [&](const SelectedExecutionEffect &effect) {
+                f.tracker.observeSelected(effect);
+                if (effect.entered) {
+                    for (const auto &marker : effect.entered->markers) {
+                        const auto &span = effect.entered->normalMotion[marker.span];
+                        speeds.push_back(evaluateExecutionPolynomial(span, marker.parameter).state.velocity.length());
+                    }
+                }
+                if (effect.activated) {
+                    const auto &modes = f.tracker.snapshot().activePresentation.modalGCodes;
+                    check(effect.activated == f.markers.size() + 1 && std::ranges::find(modes, planes.at(f.markers.size())) != modes.end(),
+                        "display plane at ordered activation");
+                    f.markers.push_back(effect.activated);
+                }
+            });
+            f.driver.pumpOne([](const MachineCommand &, const ExecutionItem &) {},
+                [&](const InterpreterBlockLifecycle &record, PreparedCommandId through) {
+                    f.tracker.observeOrderedLifecycle(record, through);
+                });
+            if (f.driver.error()) {
+                throw std::runtime_error(*f.driver.error());
+            }
+        }
+
+        const auto endpoint = f.sim.currentSnapshot().commanded;
+        const auto &stats = f.driver.planningDiagnostics().windows;
+        check(f.driver.state() == PreparedDriverState::Completed && stationary(endpoint)
+            && (endpoint.position - position_t{6, 2, 2.1, 0, 0, 0}).length() < 1e-8, "stationary mixed-plane completion");
+        check(f.markers.size() == planes.size() && speeds.size() == planes.size(), "one marker per mixed-plane motion");
+        check(speeds[1] > 0 && speeds[2] > 0, "tangent line-to-arc and arc-to-arc plane changes stay moving");
+        check(cluster && speeds[5] > 0, "mixed-plane short-entity cluster stays moving");
+        check(speeds[7] == 0 && speeds[8] == 0 && stats.terminalRests == 3 && !stats.supplyRests && !stats.liveTickets,
+            "G64 scale and distance mode still require rest");
+    }
+
     void driverTerminal() {
         DriverFixture f;
         f.untilMoving();
@@ -6042,6 +6133,7 @@ int main(int argc, char **argv) {
             check(camRecovery(false) == camRecovery(true), "CAM ordered activations and completions");
             return 0;
         }
+        continuousPlaneChanges();
         traversalPreflight(true);
         traversalPreflight(false);
         modalCompletionOrder();
