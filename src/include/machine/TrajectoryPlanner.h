@@ -102,37 +102,30 @@ namespace ngc {
         std::vector<TrajectoryPlannerInput> inputs;
         std::vector<TimedCommandActivation> activations;
 
-        // items, inputs and activations own the normal route. The legacy
-        // driver publishes only those items.
+        // One entry per normal item. Zero means no command ends here.
+        // The alternative owns its own completion sequence.
         std::optional<ContinuousWindow> window;
         std::vector<PreparedCommandId> completesThrough;
 
-        template<typename Item>
-        PlannedExecution(MachineCommand commandValue, TrajectoryPlanningMetadata metadataValue,
-                         Item &&itemValue, std::vector<TrajectoryPlannerInput> inputValues,
-                         const SpanId activationSpan = 0,
-                         const ExecutionMarkerId activationMarker = 0,
-                         const double activationParameter = 0.0)
-            : command(std::move(commandValue)), metadata(std::move(metadataValue)),
-              items{ExecutionItem{std::forward<Item>(itemValue)}}, inputs(std::move(inputValues)) {
-            if(!inputs.empty()&&inputs.front().presentationActivation)
-                activations.push_back({
-                    .input = 0,
-                    .span = activationSpan,
-                    .chunk = 0,
-                    .marker = activationMarker,
-                    .parameter = activationParameter,
-                });
+        bool hasItemCoverage() const {
+            return completesThrough.size() == items.size();
         }
 
-        PlannedExecution(MachineCommand commandValue,TrajectoryPlanningMetadata metadataValue,
-                         std::vector<ExecutionItem> itemValues,
-                         std::vector<TrajectoryPlannerInput> inputValues,
-                         std::vector<TimedCommandActivation> activationValues)
-            : command(std::move(commandValue)),metadata(std::move(metadataValue)),
-              items(std::move(itemValues)),inputs(std::move(inputValues)),
-              activations(std::move(activationValues)) { }
+        PlannedExecution(TrajectoryPlannerInput &&input, ExecutionItem &&item, SpanId span, ExecutionMarkerId marker)
+            : command(input.command), metadata(input.metadata), completesThrough{input.commandId} {
+            items.push_back(std::move(item));
+            inputs.push_back(std::move(input));
+            if (inputs.front().presentationActivation) {
+                activations.push_back({.input = 0, .span = span, .chunk = 0, .marker = marker, .parameter = 0.0});
+            }
+        }
 
+        PlannedExecution(MachineCommand commandValue, TrajectoryPlanningMetadata metadataValue,
+                         std::vector<ExecutionItem> itemValues, std::vector<TrajectoryPlannerInput> inputValues,
+                         std::vector<TimedCommandActivation> activationValues, std::vector<PreparedCommandId> coverage)
+            : command(std::move(commandValue)), metadata(std::move(metadataValue)),
+              items(std::move(itemValues)), inputs(std::move(inputValues)),
+              activations(std::move(activationValues)), completesThrough(std::move(coverage)) { }
     };
 
     // NRT observations for a shared epoch. No plan or presentation ownership.
@@ -1362,8 +1355,7 @@ namespace ngc {
                 }
             },*item);
             return std::make_unique<PlannedExecution>(
-                input.command, input.metadata, std::move(*item),
-                std::vector<TrajectoryPlannerInput>{std::move(input)},
+                std::move(input), std::move(*item),
                 std::get<0>(activation), std::get<1>(activation));
         }
 
@@ -1433,9 +1425,9 @@ namespace ngc {
                 const auto assemble = [&] {
                     auto planned = std::make_unique<PlannedExecution>(
                         std::move(representativeCommand), std::move(representativeMetadata),
-                        std::move(items), std::move(inputs), std::move(continuous->activations));
+                        std::move(items), std::move(inputs), std::move(continuous->activations),
+                        std::move(continuous->completesThrough));
                     planned->window = std::move(window);
-                    planned->completesThrough = std::move(continuous->completesThrough);
                     ++m_nextWindow;
 
                     return planned;

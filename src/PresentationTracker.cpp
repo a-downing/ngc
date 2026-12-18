@@ -32,12 +32,6 @@ namespace ngc {
         m_executionSpans.clear();
         m_chunksWithMarkers.clear();
         m_indexedDiagnosticChunks.clear();
-        m_blockChunks.clear();
-        m_deferredCompletedBlocks.clear();
-        m_completionOrder.clear();
-        m_nextCompletion = 0;
-        m_retiredChunks.clear();
-        m_interpretedBlocks.clear();
     }
 
     const MachinePresentationSnapshot &PresentationTracker::snapshot() const {
@@ -82,32 +76,6 @@ namespace ngc {
         }
         if (block.line >= 0) {
             flags[static_cast<std::size_t>(block.line)] = 1;
-        }
-    }
-
-    void PresentationTracker::observeLifecycle(const InterpreterBlockLifecycle &lifecycle) {
-        if (lifecycle.phase == BlockLifecyclePhase::Entered) {
-            m_interpretedBlocks.push_back(lifecycle.block);
-            return;
-        }
-
-        const auto match = std::ranges::find_if(m_interpretedBlocks,
-            [&](const auto &block) { return block.id == lifecycle.block.id; });
-        if (match != m_interpretedBlocks.end()) {
-            m_interpretedBlocks.erase(match);
-        }
-
-        const auto owner = m_blockChunks.find(lifecycle.block.id);
-        if (owner == m_blockChunks.end()) {
-            const auto [order, inserted] = m_completionOrder.try_emplace(lifecycle.block.id, m_nextCompletion);
-            if (inserted) {
-                ++m_nextCompletion;
-            }
-            m_deferredCompletedBlocks.insert_or_assign(order->second, lifecycle.block);
-        } else if (m_retiredChunks.contains(owner->second)) {
-            completeBlock(lifecycle.block);
-        } else {
-            m_chunks[owner->second].completedBlocks.push_back(lifecycle.block);
         }
     }
 
@@ -203,31 +171,12 @@ namespace ngc {
             indexChunk(*chunk);
         }
 
-        std::vector<std::uint64_t> completions;
-        for (const auto &block : captured.activeBlocks) {
-            m_blockChunks.insert_or_assign(block.id, key);
-            if (const auto found = m_completionOrder.find(block.id); found != m_completionOrder.end()) {
-                completions.push_back(found->second);
-                m_completionOrder.erase(found);
-            }
-        }
-        std::ranges::sort(completions);
-        for (const auto order : completions) {
-            auto completed = m_deferredCompletedBlocks.extract(order);
-            presentation.completedBlocks.push_back(std::move(completed.mapped()));
-        }
-
         if (activationMarker != 0) {
             m_markerPresentations.insert_or_assign(
                 MarkerKey {key.first, activationMarker}, presentation);
             m_chunksWithMarkers.insert(key);
         }
 
-        const auto existing = m_chunks.find(key);
-        if (existing != m_chunks.end()) {
-            presentation.completedBlocks.insert(presentation.completedBlocks.end(),
-                existing->second.completedBlocks.begin(), existing->second.completedBlocks.end());
-        }
         m_chunks.insert_or_assign(key, std::move(presentation));
     }
 
@@ -269,42 +218,15 @@ namespace ngc {
         }
     }
 
-    void PresentationTracker::observeChunkRetired(const ChunkRetired &retired) {
-        const ChunkKey key {retired.epoch, retired.chunk};
-        const auto found = m_chunks.find(key);
-        if (found != m_chunks.end()) {
-            for (const auto &block : found->second.completedBlocks) {
-                completeBlock(block);
-            }
-        }
-        m_retiredChunks.insert(key);
-    }
-
     void PresentationTracker::finishOrderedProgram() {
         // Keep earned flags and diagnostic history. Command IDs start over
         // even when the next MDI preserves the current presentation.
         m_completedThrough = 0;
         m_orderedClosures.clear();
         m_markerPresentations.clear();
-        m_blockChunks.clear();
-        m_deferredCompletedBlocks.clear();
-        m_completionOrder.clear();
-        m_nextCompletion = 0;
-        m_retiredChunks.clear();
-        m_interpretedBlocks.clear();
         for (auto &[key, chunk] : m_chunks) {
-            chunk.completedBlocks.clear();
             chunk.command.reset();
         }
-    }
-
-    void PresentationTracker::completeDeferredBlocks() {
-        for (const auto &[order, block] : m_deferredCompletedBlocks) {
-            completeBlock(block);
-        }
-        m_deferredCompletedBlocks.clear();
-        m_completionOrder.clear();
-        m_nextCompletion = 0;
     }
 
     std::optional<position_t> PresentationTracker::toolOffsetForChunk(

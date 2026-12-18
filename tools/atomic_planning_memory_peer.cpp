@@ -11,8 +11,9 @@ namespace {
     using Status = Pool::Status;
 
     std::shared_ptr<PlannedExecution> payload(bool successor) {
-        auto plan = std::make_shared<PlannedExecution>(SpindleStop{}, TrajectoryPlanningMetadata{}, PlanChunk{},
-            std::vector<TrajectoryPlannerInput>{});
+        auto plan = std::make_shared<PlannedExecution>(SpindleStop{}, TrajectoryPlanningMetadata{},
+            std::vector<ExecutionItem>{}, std::vector<TrajectoryPlannerInput>{},
+            std::vector<TimedCommandActivation>{}, std::vector<PreparedCommandId>{});
         auto &window = plan->window.emplace();
         window.epoch = 2;
         window.id = successor ? 2 : 1;
@@ -25,7 +26,6 @@ namespace {
         // One second per constant polynomial keeps the predecessor active.
         // The second slot exercises both ID sets at their maximum sizes.
         constexpr unsigned count = Pool::CHUNKS;
-        plan->items.clear();
         plan->items.reserve(count);
         SpanId polynomial = successor ? count * (256 + 16) : 0;
         for (unsigned i = 0; i < count; ++i) {
@@ -51,6 +51,11 @@ namespace {
                     plan->activations.push_back({j, first, i, j + 1, 0});
                 }
             }
+        }
+
+        plan->completesThrough.resize(plan->items.size());
+        if (window.alternative) {
+            window.alternative->completesThrough.resize(window.alternative->chunks.size());
         }
 
         return plan;

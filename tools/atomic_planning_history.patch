@@ -1,9 +1,11 @@
 --- a/src/WindowPlanningCoordinator.cpp
 +++ b/src/WindowPlanningCoordinator.cpp
-@@ -1,10 +1,14 @@
+@@ -1,12 +1,16 @@
  #include "machine/WindowPlanningCoordinator.h"
 
+ #include <semaphore>
  #include <stdexcept>
+ #include <thread>
 +#include "../tools/PlanningHistoryProbe.h"
 
  namespace ngc {

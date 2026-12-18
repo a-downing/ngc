@@ -2819,3 +2819,269 @@ For 7.9 review these separately against the retained tests.
 
 No PathTempo, scheduler, servo period, limits, feed override, physical
 selection or persistent host changes were made.
+
+## Phase 7.9 · Simplification and consolidation
+
+### Presentation and command completion
+
+The production Program and MDI paths already passed the latest issued
+logical command ID with each interpreter return. The sole caller of the
+older lifecycle API was the nested tracker test. The manager's successful
+completion callback could only flush a collection that production never
+filled. Removed that callback, the second lifecycle path, the interpreted
+block list, the block-to-chunk map, the deferred order maps and counter,
+per-chunk closure copies and the retired-chunk set. The tracker no longer
+receives storage retirements.
+
+[PresentationTracker](../src/PresentationTracker.cpp) still applies marker
+and markerless presentation, including spindle state, and keeps tool and
+execution span diagnostics. A modal-only return at an already earned ID
+can complete immediately. Otherwise the ordered queue waits for selected
+execution to reach that ID. Several nested returns can share one ID.
+[MachineSession](../src/include/machine/MachineSession.h) still checks
+outstanding closures at drain. Terminal cleanup clears pending returns,
+command credit and transient marker associations while preserving earned
+history. A fresh program resets the snapshot. MDI can preserve it while
+starting command and block IDs over. Stop and failure do not flush unearned
+returns into the completed-line flags.
+
+[PlannedExecution](../src/include/machine/TrajectoryPlanner.h) now takes
+the completion sequence during construction. An individual exact stop,
+spindle command or probe carries its input ID even when the physical item
+has no marker. Continuous compilation still assigns the last command ending
+in each packet, or zero when none ends. The separate alternative keeps its
+own records. Resource-only synthetic packets explicitly carry zeros.
+The [driver](../src/include/machine/PreparedTrajectoryExecutionDriver.h)
+checks the count for every normal batch before publication. Its ordered
+queue of chunk and completion IDs now also supplies the outstanding count
+for barriers, handoff, state and diagnostics. This removes both the
+single-command fallback and a counter maintained in lockstep with the queue.
+
+Retirement must still match the epoch and queued chunk. During unregistered
+Legacy Stop a discarded item can retire, so the driver conservatively
+withholds new completion credit during abandonment. Exact partial progress
+there remains unresolved. Shared execution still checks the selected
+route's count and ordered effects independently. These records remain NRT
+data. No change to IPC ABI 13, physical IDs, worker ownership, restart
+authorization, resident or peer verification, capacities, pacing or limits.
+
+### Regression coverage
+
+* [Tracker tests](../src/test.cpp) retain nested order, active blocks, tool
+  diagnostics, flags and reset checks. They now distinguish earlier progress
+  from completion of the last command and exercise cleanup with an
+  outstanding return.
+* [Window tests](../src/PlanningWindowPoolTests.cpp) run the five-line
+  reduction from 7.8 through Program and preserved-state MDI in both modes.
+  Each epoch must produce IDs and lines 1 through 5 and stop at X 0.02.
+  Individual planning checks IDs 41 and 42 on an exact stop and a probe
+  and detects missing and extra records. Replaying the dense selected
+  route checks retirement credit, zero records and malformed counts on
+  each route. The malformed copies never reach the executor.
+* Six session tests share private Simulation setup and manual servicing.
+  Tests still choose when to advance time, which snapshot to deliver and
+  when to withhold work. Shared assertions check stationary motion, marker
+  identity and branch retirement. The CAM tool-change policy and forced
+  N84270 recovery remain explicit. Mixed-path expected stations still come
+  from unsplit prepared geometry. The producer's independent lifecycle log,
+  selected execution log and bounded overflow checks are unchanged.
+
+### Simulation evidence
+
+Both [presentation only](atomic_planning_79_presentation.csv) and
+[uniform completion coverage](atomic_planning_79_coverage.csv) matched
+all 48 distinct fixture, mode and rate combinations in the
+[corrected 7.8 results](atomic_planning_validation.csv). Both private
+manifests matched [the original hashes](atomic_planning_validation.sha256).
+The ten 50× inputs and the section, linear and gentle controls at 3× and
+1× used the same transformations and solver policy as 7.8. No separate
+1001_3d input was available.
+
+| Checkpoint | Hits | Closures | Visible M0 resumes | Supply rests | Restarts | Obsolete candidates |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Presentation | 4,122,168 | 4,122,606 | 21 | 1,064 | 1,062 | 90 |
+| Coverage | 4,122,168 | 4,122,606 | 21 | 1,264 | 1,262 | 38 |
+
+Each oracle checked activation ownership and the nested return sequence,
+including the final command watermark. Both comparisons matched completion
+order hashes, XYZABC within 1e-8, zero final velocity, acceleration, queued
+items and live tickets, and Completed fences for Shared. Entered and
+completed packet counts agreed within each trial. Only the two 50× Shared
+linear runs per checkpoint closed an exhausted supply rest without a
+restart. Obsolete work earned no command credit.
+
+For example, on full Rosette the final synchronous and worker runs took
+23 and 7 moving successors and restarted 580 and 594 times respectively.
+Both covered 1,200,004 commands and 1,200,008 returns. Their wall times
+were 161.66 and 162.25 seconds, with simulated program durations of
+4,810.78 and 4,812.32 seconds. Modes ran concurrently in isolated
+directories. Some compilation overlapped the Simulation runs. Timing
+and branch counts are observations only. These trials support no
+performance comparison or deadline claim.
+
+The [four negative controls](atomic_planning_79_controls.csv) reproduced
+both earlier errors at each checkpoint. The original 1001 exceeded the
+Z limit of 0.001 at execution span 54 (upper bound 0.42181167). With
+only the offset it exceeded the same limit at execution span 2337
+(upper bound 1.40910283). Partial execution before failure can vary.
+None of these runs contributes to the positive totals.
+
+### Reproduction
+
+Run from the repository root with the Phase 7.9 working changes on
+Linux main 2f2cef3 and PathTempo 4bc4b55. Use a fresh directory each time.
+For the presentation-only probe, replace the first two shell commands
+below with the following staging step. Restoring just the two headers in
+the disposable copy reproduces the first probe's instrumented sources.
+The window test translation unit differs between stages and is not linked
+into the probe.
+
+~~~bash
+stage=$(mktemp -d build/stage79-XXXXXX)
+cp -r src tools tests CMakeLists.txt 1002_3d.ngc "$stage/"
+for dep in imgui glfw tomlplusplus path_tempo; do
+    ln -s "$PWD/$dep" "$stage/$dep"
+done
+for name in TrajectoryPlanner PreparedTrajectoryExecutionDriver; do
+    file=src/include/machine/$name.h
+    git show "2f2cef3:$file" >"$stage/$file"
+done
+(cd "$stage" && python3 tools/atomic_planning_oracle.py --root "$PWD/replay")
+d="$stage/replay"
+~~~
+
+For the final probe use the current tree directly. Both paths use the same
+build and validation commands starting with CMake.
+
+~~~bash
+d=$(mktemp -d build/validation79-XXXXXX)
+python3 tools/atomic_planning_oracle.py --root "$d"
+cmake -S "$d/source" -B "$d/bin" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$d/bin" -j8 --target ngc_simulation_diagnostic
+cp "$d/bin/ngc_simulation_diagnostic" "$d/probe"
+python3 tools/atomic_planning_validation.py --root "$d" prepare >"$d/hashes"
+diff docs/atomic_planning_validation.sha256 "$d/hashes"
+for mode in legacy shared worker; do
+    (
+        python3 tools/atomic_planning_validation.py --root "$d" run --modes "$mode"
+        python3 tools/atomic_planning_validation.py --root "$d" run --modes "$mode" --fixtures full
+        python3 tools/atomic_planning_validation.py --root "$d" run --modes "$mode" --fixtures section linear gentle --rates 3 1
+    ) >"$d/$mode.log" 2>&1 &
+done
+wait
+python3 tools/atomic_planning_validation.py --root "$d" collect >"$d/results.csv"
+python3 - "$d/results.csv" <<'PY'
+import csv, sys
+def load(path):
+    with open(path) as stream:
+        rows = list(csv.DictReader(stream))
+    index = {(r['fixture'],r['mode'],r['rate']):r for r in rows}
+    assert len(index) == len(rows) == 48
+    return index
+base = load("docs/atomic_planning_validation.csv")
+new = load(sys.argv[1])
+assert base.keys() == new.keys()
+for k,r in new.items():
+    b = base[k]
+    assert b.keys() == r.keys()
+    for f in "exit status error oracle expected hits through closures blocks order resumes velocity acceleration queued tickets fence".split():
+        assert r[f] == b[f], (k,f,b[f],r[f])
+    for f in "xyzabc":
+        assert abs(float(r[f])-float(b[f])) <= 1e-8, (k,f,b[f],r[f])
+    assert r['entered'] == r['completed']
+    assert int(r['admissions']) == int(r['activations']) + int(r['revocations'])
+    assert int(r['restarts']) <= int(r['rests']) == int(r['alternatives'])
+print("48 matched", {f:sum(int(r[f]) for r in new.values()) for f in "hits closures resumes rests restarts obsolete".split()})
+PY
+~~~
+
+For the negative controls create two more fresh directories outside the
+collector's trial pattern. Copy the same private autoload directory,
+machine.toml and tool_table.txt. In one use 1001.ngc unchanged as test.nc,
+in the other insert only G10 L2 P1 Z-5 immediately after N15 G20. Check
+the SHA-256 values against the [7.8 reductions](atomic_planning_validation_reductions.csv).
+Run the absolute probe path with `test.nc 50 legacy` in each directory,
+retaining the METRIC fields, input hash and exit status separately.
+Expect exit 1, Error and an unfinished oracle in each case.
+
+The current oracle copier found all insertion points in both private
+trees. The separate older history and payload generators initially stopped
+at stale context in the coordinator trace patch. Refreshed context around
+solve cancellation, the thread includes and planner assembly. Only context
+changed in the patches. Smoke checks of both generated Release diagnostics
+completed the linear fixture with history, closure and allocation records
+in one, and payload and copy records in the other. The synthetic memory
+peer was syntax-checked only. No configured RT test ran.
+
+~~~bash
+for mode in history payload; do
+    t=$(mktemp -d build/diagnostic79-XXXXXX)
+    python3 tools/atomic_planning_source.py --"$mode" --directory "${t#build/}"
+    cmake -S "$t/source" -B "$t/bin" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+    cmake --build "$t/bin" -j8 --target ngc_simulation_diagnostic
+    mkdir "$t/test"
+    cp -r "$d"/fixtures/{autoload,machine.toml,tool_table.txt,linear.nc} "$t/test"
+    (cd "$t/test" && ../bin/ngc_simulation_diagnostic linear.nc 86400 50 shared >log 2>&1)
+done
+~~~
+
+### Uninstrumented Linux Release
+
+Use unused log names. Run the two changed test targets at each checkpoint.
+After the final matrix, leave benchmarks idle through the focused suite and
+both full runs. The physical executable test remains excluded.
+
+~~~bash
+b=$(mktemp -d build/release79-XXXXXX)
+cmake -S . -B "$b" -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+cmake --build "$b" -j8
+ctest --test-dir "$b" -R '^ngc_(tests|window_pool_tests)$' --output-on-failure
+ctest --test-dir "$b" -R '^ngc_(tests|window_pool_tests|window_transport_tests|production_executor_tests|ipc_window_tests|ipc_window_manager_tests|ipc_tests)$' --output-on-failure --output-log /tmp/ngc79-focus.log
+set +e
+for i in 1 2; do
+    ctest --test-dir "$b" -E '^ngc_mesa_backend_configuration$' --output-on-failure --output-log "/tmp/ngc79-release$i.log"
+done
+~~~
+
+Compare only after both logs close. In Bash, normalize the project path
+and trailing elapsed time on each line.
+
+~~~bash
+normalize_log() {
+    sed -E 's|^Test project .*|Test project|; s/[0-9]+\.[0-9]+ sec$/TIME sec/' "$1"
+}
+for suite in focus release1 release2; do
+    diff -u <(normalize_log "/tmp/ngc78-$suite.log") <(normalize_log "/tmp/ngc79-$suite.log")
+done
+~~~
+
+### Assessment
+
+Both changed targets passed after each checkpoint. All seven focused
+targets passed in 165.55 s. The two full runs passed 19/21 in 167.41 s
+and 167.36 s. All three normalized logs matched their respective
+7.8 logs. Both full commands returned 8. The same two tests stopped at
+their existing first failures.
+
+* The [Mesa fixture](../src/MesaHostMot2Tests.cpp#L2013) rebases to 0.2
+  and then changes the command to 0.4 without another sample. The
+  [adapter](../src/mesa/MesaProductionExecutorIo.cpp#L332) compares
+  generated steps against the sampled target, still at the rebased
+  coordinate. That step does not create the discrepancy the test expects.
+* The [fake serial transport](../src/PhysicalBackendTests.cpp#L822)
+  returns control status 1. [writeControl](../src/physical/HuanyangSpindleHardware.cpp#L303)
+  checks the transaction and payload length but does not reject that
+  status byte. The startup Stop succeeds where the test expects rejection.
+
+Neither fixture uses the changed planner or tracker. No hardware code or
+expectations were modified. Cases after those failures in the same
+executables remain unverified.
+
+The two simplifications are ready for review within Linux Simulation
+and ordinary hardware-free IPC. Retain Legacy as default, synchronous
+Shared as a comparison path and the worker as opt-in. The full programs
+ran in Simulation. IPC used its controlled fixtures. The oracle checks
+logical order and coverage, while the independent station checks cover
+the mixed fixture only. This phase establishes no Windows, configured RT
+or physical readiness. Performance tuning, feed override and physical
+rollout remain deferred.

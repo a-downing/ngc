@@ -17,7 +17,7 @@
 +            m_solving, m_next.has_value(), m_upload.has_value());
          m_alternative = true;
          m_obsolete = m_solving;
-         m_excess.reset();
+         cancelSolve();
 --- a/src/InProcessSimulationRuntime.cpp
 +++ b/src/InProcessSimulationRuntime.cpp
 @@ -15,6 +15,10 @@

@@ -37,6 +37,7 @@
 #include "machine/OwningSpscChannel.h"
 #include "machine/PreparedGeometry.h"
 #include "machine/PresentationTracker.h"
+#include "machine/WindowExecutionAccounting.h"
 #include "machine/SimulationExecutor.h"
 #ifdef __linux__
 #include "machine/HostedExecutorRuntime.h"
@@ -3255,10 +3256,10 @@ sub _tool_change[#tool_number] {
             .source = "tool_change.ngc",
             .line = 12,
         };
-        tracker.observeLifecycle({outer, ngc::BlockLifecyclePhase::Entered});
-        tracker.observeLifecycle({nested, ngc::BlockLifecyclePhase::Entered});
-        tracker.observeLifecycle({nested, ngc::BlockLifecyclePhase::Completed});
-        tracker.observeLifecycle({outer, ngc::BlockLifecyclePhase::Completed});
+        tracker.observeOrderedLifecycle({outer, ngc::BlockLifecyclePhase::Entered}, 0);
+        tracker.observeOrderedLifecycle({nested, ngc::BlockLifecyclePhase::Entered}, 0);
+        tracker.observeOrderedLifecycle({nested, ngc::BlockLifecyclePhase::Completed}, 2);
+        tracker.observeOrderedLifecycle({outer, ngc::BlockLifecyclePhase::Completed}, 2);
 
         ngc::PlanChunk chunk;
         chunk.stopTailPolicy = ngc::StopTailPolicy::StopAllowed;
@@ -3280,21 +3281,31 @@ sub _tool_change[#tool_number] {
             presentation, 0);
 
         require(tracker.snapshot().completedBlocks.empty(),
-                "completed blocks must wait for their owning packet retirement");
+                "completed blocks must wait for their last logical command");
         tracker.observeChunkAccepted({chunk.epoch, chunk.id});
         require(tracker.snapshot().activePresentation.activeBlocks.size() == 2,
                 "packet acceptance should activate nested block ownership");
-        tracker.observeChunkRetired({chunk.epoch, chunk.id});
+        tracker.observeSelected({.completed = 1});
+        require(tracker.snapshot().completedBlocks.empty(), "activation and earlier completion must leave nested blocks pending");
+        tracker.observeSelected({.completed = 2});
         require(tracker.snapshot().completedBlocks.size() == 2,
-                "packet retirement should publish both deferred block completions");
+                "logical completion should publish both deferred block completions");
         require(tracker.snapshot().completedBlocks[0].id == nested.id
                     && tracker.snapshot().completedBlocks[1].id == outer.id,
                 "nested block completion order must remain chronological");
         require(tracker.snapshot().completedLineFlags.at("presentation.ngc")[4] == 1
                     && tracker.snapshot().completedLineFlags.at("tool_change.ngc")[12] == 1,
-                "packet retirement should publish compact completed-line flags");
+                "logical completion should publish compact completed-line flags");
         requireNear(tracker.toolOffsetForChunk(chunk.epoch, chunk.id)->z, 1.75,
                     "chunk diagnostics should retain their owning tool geometry");
+
+        tracker.finishOrderedProgram();
+        tracker.observeOrderedLifecycle({outer, ngc::BlockLifecyclePhase::Completed}, 1);
+        require(!tracker.orderedCommandsComplete(), "preserved presentation must not carry completion credit into MDI");
+        tracker.finishOrderedProgram();
+        tracker.observeSelected({.completed = 1});
+        require(tracker.orderedCommandsComplete() && tracker.snapshot().completedBlocks.size() == 2,
+                "abandonment must discard pending closures and retain earned history");
 
         ngc::TrajectoryCommandPresentation resetPresentation;
         resetPresentation.tool.number = 7;

@@ -265,15 +265,69 @@ namespace {
             "worker Stop drains after cancellation");
     }
 
-    void sessionFenceOrder() {
+    struct SimulationSession {
         MachineConfiguration configuration;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
-        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
-        check(session.powerOn(), "power fence session");
-        const auto service = [&](const ExecutionSnapshot &snapshot, bool allowed) {
+        InProcessSimulationRuntime runtime;
+        MachineSession session;
+
+        explicit SimulationSession(SimulationWindowMode mode = SimulationWindowMode::Shared)
+            : runtime(configuration, mode), session(configuration.unit, InterpretationMode::Simulation, runtime, {}) {
+            check(session.powerOn(), "power Simulation session");
+        }
+
+        void advance(ExecutionSnapshot &snapshot, double seconds) {
+            runtime.advanceImmediate(seconds);
+            runtime.endpoint().tryTakeSnapshot(snapshot);
+        }
+
+        auto service(const ExecutionSnapshot &snapshot, bool allowed = true) {
             return session.serviceProgramOperation(snapshot, false, 64, [=] { return allowed; },
                 [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) {});
-        };
+        }
+    };
+
+    bool stationary(const MotionState &state) {
+        return state.velocity.length() == 0 && state.acceleration.length() == 0;
+    }
+
+    bool stationaryAtOrigin(const MotionState &state) {
+        return state.position.length() == 0 && stationary(state);
+    }
+
+    void modalCompletionOrder(SimulationWindowMode mode) {
+        SimulationSession simulation{mode};
+        auto &session = simulation.session;
+        ExecutionSnapshot snapshot{};
+        for (bool mdi : {false, true}) {
+            const auto epoch = session.beginExecutionEpoch(StartProgram{
+                .programs = {{"G20 G90\nG1 F60 X0.01\nG91\nG1 X0.01\nM30\n", mdi ? "mdi.ngc" : "modal.ngc"}},
+                .preserveState = mdi,
+                .activity = mdi ? MachineActivity::Mdi : MachineActivity::Program,
+            }, snapshot.commanded.position);
+            check(epoch.has_value(), "start modal epoch");
+            bool completed = false;
+            for (unsigned step = 0; step < 10000 && !completed; ++step) {
+                simulation.advance(snapshot, 0.001);
+                const auto result = simulation.service(snapshot);
+                check(!result.update.error, "modal execution");
+                completed = result.update.state == ProgramOperationState::Completed;
+            }
+            const auto &blocks = session.presentationTracker().snapshot().completedBlocks;
+            const unsigned offset = mdi ? 5 : 0;
+            check(completed && blocks.size() == offset + 5 && stationary(snapshot.commanded) && std::abs(snapshot.commanded.position.x - 0.02) < 1e-8,
+                "modal completion and preserved history");
+            for (unsigned i = 0; i < 5; ++i) {
+                const auto &block = blocks[offset + i];
+                check(block.id == i + 1 && block.line == static_cast<int>(i + 1), "motion must not overtake modal closures");
+            }
+            (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
+        }
+        check(session.powerOff(), "power off modal session");
+    }
+
+    void sessionFenceOrder() {
+        SimulationSession simulation;
+        auto &session = simulation.session;
 
         position_t origin{};
         for (unsigned i = 0; i < 8; ++i) {
@@ -286,9 +340,8 @@ namespace {
             ExecutionSnapshot before{};
             if (!stopping || i >= 4) {
                 for (unsigned step = 0; step < 10000; ++step) {
-                    runtime.advanceImmediate(0.001);
-                    runtime.endpoint().tryTakeSnapshot(before);
-                    const auto result = service(before, true);
+                    simulation.advance(before, 0.001);
+                    const auto result = simulation.service(before, true);
                     check(result.update.state == ProgramOperationState::Running, "no completion before terminal demand");
                     if (stopping ? before.state == BackendState::Running : session.driver().state() == PreparedDriverState::Completed) {
                         break;
@@ -297,12 +350,11 @@ namespace {
             }
             if (stopping) {
                 check(session.coordinator().commands().tryPush(Stop{}), "queue fence Stop");
-                check(service(before, false).update.state == ProgramOperationState::Holding, "Stop awaits stationary observation");
+                check(simulation.service(before, false).update.state == ProgramOperationState::Holding, "Stop awaits stationary observation");
             }
             ExecutionSnapshot terminal{};
             for (unsigned step = 0; step < 10000; ++step) {
-                runtime.advanceImmediate(0.001);
-                runtime.endpoint().tryTakeSnapshot(terminal);
+                simulation.advance(terminal, 0.001);
                 if (terminal.state == BackendState::Held && terminal.epoch == *epoch
                         && terminal.demandedMode == (stopping ? ExecutorDemandMode::Stop : ExecutorDemandMode::Idle)) {
                     break;
@@ -310,11 +362,11 @@ namespace {
             }
             check(terminal.epoch == *epoch && terminal.state == BackendState::Held, "stationary terminal snapshot");
             origin = terminal.commanded.position;
-            const auto first = service(snapshotFirst ? terminal : before, !snapshotFirst);
+            const auto first = simulation.service(snapshotFirst ? terminal : before, !snapshotFirst);
             check(first.update.state != ProgramOperationState::Completed && first.update.state != ProgramOperationState::StopComplete
                 && !first.update.error && session.executionEpochActive() && session.programExecution().active()
                 && session.driver().epochDrained() != snapshotFirst, "one observation cannot finalize the session");
-            const auto final = service(snapshotFirst ? before : terminal, true);
+            const auto final = simulation.service(snapshotFirst ? before : terminal, true);
             check(final.update.state == (stopping ? ProgramOperationState::StopComplete : ProgramOperationState::Completed)
                 && session.driver().epochDrained() && session.driver().epochFence()->epoch == *epoch
                 && session.driver().epochFence()->generation == terminal.acknowledgedDemandGeneration,
@@ -336,48 +388,38 @@ namespace {
     }
 
     void overrideSealedIdle(bool emergency) {
-        MachineConfiguration configuration;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
-        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
-        check(session.powerOn() && session.beginExecutionEpoch(StartProgram{.programs = {{"M2\n", "idle.ngc"}}}, {}),
+        SimulationSession simulation;
+        auto &session = simulation.session;
+        check(session.beginExecutionEpoch(StartProgram{.programs = {{"M2\n", "idle.ngc"}}}, {}).has_value(),
             "start final Idle race");
-        const auto service = [&](const ExecutionSnapshot &snapshot) {
-            return session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
-                [](auto update) { update(); }, [](const auto &, const auto &, const auto &, auto) {});
-        };
         ExecutionSnapshot before{};
         for (unsigned step = 0; step < 10000 && session.driver().state() != PreparedDriverState::Completed; ++step) {
-            runtime.advanceImmediate(0.001);
-            runtime.endpoint().tryTakeSnapshot(before);
-            service(before);
+            simulation.advance(before, 0.001);
+            simulation.service(before);
         }
-        runtime.advanceImmediate(0.001);
         ExecutionSnapshot idle{};
-        runtime.endpoint().tryTakeSnapshot(idle);
-        check(idle.demandedMode == ExecutorDemandMode::Idle && service(before).update.state == ProgramOperationState::Holding
+        simulation.advance(idle, 0.001);
+        check(idle.demandedMode == ExecutorDemandMode::Idle && simulation.service(before).update.state == ProgramOperationState::Holding
             && session.driver().epochDrained(), "fence first waits for final Idle");
         if (emergency) {
-            runtime.requestEmergencyStop(EmergencyStopSource::Gui);
+            simulation.runtime.requestEmergencyStop(EmergencyStopSource::Gui);
         } else {
             check(session.coordinator().commands().tryPush(Stop{}), "Stop during Idle drain");
-            check(service(idle).update.state == ProgramOperationState::Holding, "old Idle cannot acknowledge Stop");
+            check(simulation.service(idle).update.state == ProgramOperationState::Holding, "old Idle cannot acknowledge Stop");
         }
-        runtime.advanceImmediate(0.001);
         ExecutionSnapshot latest{};
-        runtime.endpoint().tryTakeSnapshot(latest);
-        const auto final = service(latest);
+        simulation.advance(latest, 0.001);
+        const auto final = simulation.service(latest);
         check(final.update.state == (emergency ? ProgramOperationState::Error : ProgramOperationState::StopComplete)
             && session.driver().epochFence()->result == EpochResult::Completed, "protection overrides pending completion");
         ExecutionEpochFence extra;
-        check(!runtime.endpoint().planningWindows()->pollFence(extra), "protective override cannot duplicate the fence");
+        check(!simulation.runtime.endpoint().planningWindows()->pollFence(extra), "protective override cannot duplicate the fence");
         (void)session.finishExecutionEpoch(emergency ? ExecutionEpochOutcome::Failed : ExecutionEpochOutcome::Stopped);
     }
 
     void sessionWindows() {
-        MachineConfiguration configuration;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
-        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
-        check(session.powerOn(), "power shared session");
+        SimulationSession simulation;
+        auto &session = simulation.session;
         const auto epoch = session.beginExecutionEpoch(StartProgram{.programs = {{
             "G20 G90 G64 P0.001\nG0 X0.1\nM3 S500\nG1 X0.2 F6\nX0.3\nM0\nM5\nG38.3 X0.5 F6\nG1 X0.6\nM2\n",
             "windows.ngc"}}}, {});
@@ -387,14 +429,13 @@ namespace {
         bool probe = false;
         bool window = false;
         for (unsigned i = 0; i < 10000; ++i) {
-            runtime.advanceImmediate(0.01);
-            runtime.endpoint().tryTakeSnapshot(snapshot);
-            window |= runtime.endpoint().planningWindows()->ownership() == WindowOwnership::Windows;
+            simulation.advance(snapshot, 0.01);
+            window |= simulation.runtime.endpoint().planningWindows()->ownership() == WindowOwnership::Windows;
             const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
                 [](auto update) { update(); }, [&](const auto &, const ExecutionItem &item, const auto &, auto) {
                     if (const auto *move = std::get_if<TriggeredMove>(&item)) {
                         check(paused && !probe && !session.driver().windowOutstanding(), "probe after legacy handoff");
-                        probe = runtime.configureSyntheticInput(move->moveId, {0.4, 0, 0, 0, 0, 0});
+                        probe = simulation.runtime.configureSyntheticInput(move->moveId, {0.4, 0, 0, 0, 0, 0});
                     }
                 });
             if (result.update.error) {
@@ -530,8 +571,7 @@ sub _tool_change[#tool_number] {
             if (delay) {
                 const auto &active = view.activePresentation.activeBlocks;
                 check(stats.successors == 14 && stats.supplyRests == 1 && !active.empty()
-                    && active.back().text.contains("N84270") && snapshot.commanded.velocity.length() == 0
-                    && snapshot.commanded.acceleration.length() == 0, "N84270 activated on junction blend before S");
+                    && active.back().text.contains("N84270") && stationary(snapshot.commanded), "N84270 activated on junction blend before S");
                 check(std::ranges::none_of(view.completedBlocks, [](const auto &block) {
                     return block.text.contains("N84270");
                 }), "retained section still owns N84270 completion");
@@ -547,8 +587,7 @@ sub _tool_change[#tool_number] {
                 check(std::ranges::count_if(view.completedBlocks, [](const auto &block) {
                     return block.text.contains("N84270");
                 }) == 1 && view.completedBlocks.size() == 2253, "CAM selected completions");
-                check(snapshot.demandedMode == ExecutorDemandMode::Idle && snapshot.commanded.velocity.length() == 0
-                    && snapshot.commanded.acceleration.length() == 0
+                check(snapshot.demandedMode == ExecutorDemandMode::Idle && stationary(snapshot.commanded)
                     && (snapshot.commanded.position - position_t{2.3116, 9.1742, 0, 0, 0, 0}).length() < 1e-8, "CAM final stationary pose");
                 (void)session.finishExecutionEpoch(ExecutionEpochOutcome::Completed);
                 check(session.powerOff(), "power off CAM session");
@@ -565,10 +604,8 @@ sub _tool_change[#tool_number] {
     }
 
     void sessionRecovery(bool stopDuringSolve) {
-        MachineConfiguration configuration;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
-        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
-        check(session.powerOn(), "power recovery session");
+        SimulationSession simulation;
+        auto &session = simulation.session;
         std::string program = "G20 G91 G64 P0.0001\nM3 S500\nG1 F60\n";
         for (unsigned i = 0; i < 820; ++i) {
             program += "X0.01\n";
@@ -588,10 +625,8 @@ sub _tool_change[#tool_number] {
         ExecutionSnapshot snapshot{};
         for (unsigned i = 0; i < 20000; ++i) {
             // Withhold NRT service for the entire resident route.
-            runtime.advanceImmediate(session.driver().windowOutstanding() ? 12.0 : 0.01);
-            runtime.endpoint().tryTakeSnapshot(snapshot);
-            const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
-                [](auto update) { update(); }, [](const auto &, const ExecutionItem &, const auto &, auto) {});
+            simulation.advance(snapshot, session.driver().windowOutstanding() ? 12.0 : 0.01);
+            const auto result = simulation.service(snapshot);
             if (result.update.error) {
                 throw std::runtime_error(*result.update.error);
             }
@@ -628,10 +663,8 @@ sub _tool_change[#tool_number] {
     }
 
     void sessionFailure(bool stop) {
-        MachineConfiguration configuration;
-        InProcessSimulationRuntime runtime(configuration, SimulationWindowMode::Shared);
-        MachineSession session(configuration.unit, InterpretationMode::Simulation, runtime, {});
-        check(session.powerOn(), "power protected session");
+        SimulationSession simulation;
+        auto &session = simulation.session;
         std::string program = "G20 G91 G64 P0.0001\nM3 S500\nG1 F60\n";
         for (unsigned i = 0; i < 820; ++i) {
             program += "X0.01\n";
@@ -642,10 +675,8 @@ sub _tool_change[#tool_number] {
         ExecutionSnapshot snapshot{};
         unsigned errors = 0;
         for (unsigned i = 0; i < 60000; ++i) {
-            runtime.advanceImmediate(0.001);
-            runtime.endpoint().tryTakeSnapshot(snapshot);
-            const auto result = session.serviceProgramOperation(snapshot, false, 64, [] { return true; },
-                [](auto update) { update(); }, [](const auto &, const ExecutionItem &, const auto &, auto) {});
+            simulation.advance(snapshot, 0.001);
+            const auto result = simulation.service(snapshot);
             for (const auto &message : result.effects.statusMessages) {
                 if (message.kind == InterpreterStatusKind::Error) {
                     ++errors;
@@ -658,8 +689,7 @@ sub _tool_change[#tool_number] {
             }
             if (result.update.state == (stop ? ProgramOperationState::StopComplete : ProgramOperationState::Error)) {
                 check(errors == 1 && result.update.stoppedPosition && !session.driver().windowOutstanding()
-                    && snapshot.state == BackendState::Held && snapshot.commanded.velocity.length() == 0
-                    && snapshot.commanded.acceleration.length() == 0 && result.update.stoppedPosition->x == snapshot.commanded.position.x
+                    && snapshot.state == BackendState::Held && stationary(snapshot.commanded) && result.update.stoppedPosition->x == snapshot.commanded.position.x
                     && snapshot.demandedMode == (stop ? ExecutorDemandMode::Stop : ExecutorDemandMode::Run), "session failure at rest");
                 (void)session.finishExecutionEpoch(stop ? ExecutionEpochOutcome::Stopped : ExecutionEpochOutcome::Failed);
                 check(session.interpreter().machine().checkpoint().position.x == snapshot.commanded.position.x
@@ -857,7 +887,7 @@ sub _tool_change[#tool_number] {
             }
             const auto endpoint = f.sim.currentSnapshot().commanded;
             check(f.driver.state() == PreparedDriverState::Completed && (from - endpoint.position).length() <= 1e-8
-                && !endpoint.velocity.length() && !endpoint.acceleration.length() && stats.markers == records.size()
+                && stationary(endpoint) && stats.markers == records.size()
                 && f.completed == records.back().id && !stats.liveTickets && (starve ? stats.restartActivations > 0 : !stats.supplyRests),
                 "mixed path reaches selected endpoint");
             return f.markers;
@@ -2068,6 +2098,8 @@ sub _tool_change[#tool_number] {
         plan->window->entry = {};
         plan->window->chainEnded = true;
         plan->items.clear();
+        // Resource fixtures have no logical completion obligations.
+        plan->completesThrough.assign(count, 0);
         plan->inputs.assign(markers, f.first->inputs.front());
         plan->activations.clear();
         plan->items.reserve(count);
@@ -2176,6 +2208,8 @@ sub _tool_change[#tool_number] {
                 window.alternative->chunks.push_back(chunk);
             }
         }
+        plan->window->alternative->completesThrough.resize(count - normal);
+        plan->completesThrough.resize(normal);
         plan->items.resize(normal);
         plan->inputs.erase(plan->inputs.begin() + 2 * normal, plan->inputs.end());
         plan->activations.resize(2 * normal);
@@ -2708,6 +2742,30 @@ sub _tool_change[#tool_number] {
         check(writer.ownership() == WindowOwnership::Legacy, "Stop closes supply hold");
     }
 
+    void individualCoverage() {
+        TrajectoryPlanner planner;
+        planner.reset(7);
+        const position_t from{1, 0, 0, 0, 0, 0};
+        const auto plan = [&](MachineCommand command, PreparedCommandId id) {
+            TrajectoryPlannerInput input{std::move(command)};
+            input.commandId = id;
+            check(planner.enqueue(std::move(input)), "enqueue individual item");
+            auto result = planner.planWindow().value();
+            check(result && !result->window && result->items.size() == 1 && result->hasItemCoverage()
+                && result->completesThrough.front() == id, "individual command coverage");
+
+            return result;
+        };
+        auto line = plan(MoveLine{{}, from, 60}, 41);
+        check(std::holds_alternative<PlanChunk>(line->items.front()), "exact stop packet");
+        line->completesThrough.clear();
+        check(!line->hasItemCoverage(), "reject missing completion");
+        auto probe = plan(ProbeMove{1, from, {2, 0, 0, 0, 0, 0}, 60, true, true}, 42);
+        check(std::holds_alternative<TriggeredMove>(probe->items.front()), "triggered probe packet");
+        probe->completesThrough.push_back(0);
+        check(!probe->hasItemCoverage(), "reject extra completion even when zero");
+    }
+
     void denseMotion() {
         TrajectoryLimits limits;
         limits.pathJerk = 500;
@@ -2751,7 +2809,7 @@ sub _tool_change[#tool_number] {
         const auto s = observe(*core);
         check(pool.returned(h) && s.phase == WindowPhase::SupplyHeld
             && (s.execution.commanded.position - stop.rest.position).length() < 1e-8
-            && s.execution.commanded.velocity.length() == 0 && s.execution.commanded.acceleration.length() == 0,
+            && stationary(s.execution.commanded),
             "dense route supply rest");
         const auto events = effects(*core);
         check(events.size() == 3 * size(plan) + plan->activations.size() + stop.activations.size() + 1,
@@ -2767,6 +2825,41 @@ sub _tool_change[#tool_number] {
             }
         }
         check(next == plan->activations.size() + stop.activations.size(), "dense route marker count");
+
+        check(plan->hasItemCoverage() && stop.completesThrough.size() == stop.chunks.size(), "separate route coverage");
+        const auto replay = [&](const Plan &candidate, unsigned expectedPackets) {
+            WindowExecutionDiagnostics stats;
+            WindowExecutionAccounting accounting(stats);
+            accounting.stage(candidate, h, identity(candidate));
+            PreparedCommandId through = 0;
+            for (const auto &event : events) {
+                const bool accepted = accounting.observe(event, [&](const SelectedExecutionEffect &effect) {
+                    if (effect.completed) {
+                        check(std::holds_alternative<ChunkRetired>(event.effect) && effect.completed > through,
+                            "only selected retirement advances completion");
+                        through = effect.completed;
+                    }
+                });
+                if (!accepted) {
+                    check(std::holds_alternative<ChunkRetired>(event.effect) && expectedPackets < size(plan),
+                        "malformed coverage rejected at retirement");
+                    break;
+                }
+            }
+            check(stats.completedChunks == expectedPackets, "credit only covered packets");
+
+            return through;
+        };
+        const auto last = [](const auto &coverage) { return std::ranges::max(coverage); };
+        check(replay(plan, size(plan)) == std::max(last(plan->completesThrough), last(stop.completesThrough)),
+            "selected alternative completes through its own final covered command");
+        auto malformed = std::make_shared<PlannedExecution>(*plan);
+        std::ranges::fill(malformed->window->alternative->completesThrough, 0);
+        check(replay(malformed, size(plan)) == last(plan->completesThrough), "zero coverage retires without advancing completion");
+        malformed->window->alternative->completesThrough.pop_back();
+        check(replay(malformed, plan->items.size()) == last(plan->completesThrough), "short alternative earns no credit");
+        malformed->completesThrough.push_back(0);
+        check(!replay(malformed, 0), "oversized normal coverage earns no credit");
     }
 
     void resident(const Fixture &f) {
@@ -2860,7 +2953,7 @@ sub _tool_change[#tool_number] {
             const auto &end = continuation ? (f.remaining.empty() ? f.second : f.remaining.back())->window->normalExit : f.first->window->alternative->rest;
             check((continuation || pool.returned(a)) && s.phase == (continuation ? WindowPhase::Terminal : WindowPhase::SupplyHeld)
                 && (s.execution.commanded.position - end.position).length() < 1e-8
-                && s.execution.commanded.velocity.length() == 0 && s.execution.commanded.acceleration.length() == 0,
+                && stationary(s.execution.commanded),
                 "real rolling endpoint");
             const auto events = effects(*core);
             const auto rest = std::get<WindowRest>(events.back().effect);
@@ -4739,6 +4832,16 @@ sub _tool_change[#tool_number] {
         return {first, next};
     }
 
+    void checkSelectedMarker(const ExecutionMarkerReached &actual, const PlanChunk &chunk, const ExecutionMarker &marker) {
+        check(actual.epoch == chunk.epoch && actual.chunk == chunk.id && actual.marker == marker.id
+            && actual.span == chunk.normalMotion[marker.span].id && actual.parameter == marker.parameter, "selected marker identity");
+    }
+
+    void checkSelectedRetirement(const WindowDecision &decision, const ChunkRetired &retired, const PlanChunk &chunk, WindowChoice choice) {
+        check(decision.choice == choice && decision.branch == chunk.branch && decision.successor == (choice == WindowChoice::Successor ? 2 : 0)
+            && retired.epoch == chunk.epoch && retired.chunk == chunk.id, "ordered choice and retirement");
+    }
+
     void checkSeam(const Plan &first, const Plan &next, const std::vector<WindowEvent> &events, const WindowSnapshot &snapshot, bool accepted) {
         auto selected = route(first, !accepted);
         if (accepted) {
@@ -4750,24 +4853,19 @@ sub _tool_change[#tool_number] {
             check(std::get<ChunkAccepted>(events.at(index++).effect).chunk == chunk->id, "ordered chunk entry");
             for (const auto &marker : chunk->markers) {
                 const auto &actual = std::get<ExecutionMarkerReached>(events.at(index++).effect);
-                check(actual.marker == marker.id && actual.chunk == chunk->id && actual.parameter == marker.parameter
-                    && actual.span == chunk->normalMotion[marker.span].id, "ordered coincident marker");
+                checkSelectedMarker(actual, *chunk, marker);
             }
             const auto &decision = std::get<WindowDecision>(events.at(index++).effect);
             const auto choice = chunk == selected.back() ? WindowChoice::Complete
                 : chunk == selected.front() && accepted ? WindowChoice::Successor
                 : chunk == selected[selected.size() - 2] ? WindowChoice::Alternative : WindowChoice::Internal;
-            check(decision.branch == chunk->branch && decision.choice == choice && decision.successor == (choice == WindowChoice::Successor ? 2 : 0)
-                && std::get<ChunkRetired>(events.at(index++).effect).chunk == chunk->id, "ordered choice and retirement");
+            checkSelectedRetirement(decision, std::get<ChunkRetired>(events.at(index++).effect), *chunk, choice);
         }
         const auto &rest = std::get<WindowRest>(events.at(index++).effect);
-        const auto zero = [](const MotionState &state) {
-            return !state.position.length() && !state.velocity.length() && !state.acceleration.length();
-        };
-        check(index == events.size() && index == (accepted ? 281 : 11) && rest.supply && zero(rest.commanded)
+        check(index == events.size() && index == (accepted ? 281 : 11) && rest.supply && stationaryAtOrigin(rest.commanded)
             && snapshot.phase == WindowPhase::SupplyHeld && snapshot.window == (accepted ? 2 : 1)
             && snapshot.execution.state == BackendState::Held && !snapshot.execution.faultCode
-            && snapshot.execution.lastBranch == selected.back()->branch && zero(snapshot.execution.commanded), "one stationary supply rest");
+            && snapshot.execution.lastBranch == selected.back()->branch && stationaryAtOrigin(snapshot.execution.commanded), "one stationary supply rest");
     }
 
     void traversalSeam(const Fixture &f, Seam scenario) {
@@ -5016,6 +5114,8 @@ sub _tool_change[#tool_number] {
             stop.activations.push_back(activation);
             stop.geometry.commands.emplace_back();
         }
+        plan->window->alternative->completesThrough.resize(count - normal);
+        plan->completesThrough.resize(normal);
         plan->items.resize(normal);
         plan->inputs.erase(plan->inputs.begin() + first, plan->inputs.end());
         plan->activations.resize(first);
@@ -5282,12 +5382,11 @@ sub _tool_change[#tool_number] {
             }
             for (const auto &marker : chunk.markers) {
                 const auto &reached = std::get<ExecutionMarkerReached>(take().effect);
-                check(reached.chunk == chunk.id && reached.marker == marker.id && reached.span == chunk.normalMotion[0].id
-                    && reached.parameter == marker.parameter, "dense marker identity");
+                check(marker.span == 0, "dense marker on first execution span");
+                checkSelectedMarker(reached, chunk, marker);
             }
             const auto &decision = std::get<WindowDecision>(take().effect);
-            check(decision.choice == choice && decision.branch == chunk.branch && decision.successor == (choice == WindowChoice::Successor ? 2 : 0)
-                && std::get<ChunkRetired>(take().effect).chunk == chunk.id, "dense branch and retirement");
+            checkSelectedRetirement(decision, std::get<ChunkRetired>(take().effect), chunk, choice);
         };
         for (const auto &item : first->items) {
             const auto &chunk = std::get<PlanChunk>(item);
@@ -5302,17 +5401,14 @@ sub _tool_change[#tool_number] {
             }
         }
         const auto &rest = std::get<WindowRest>(events.at(index++).effect);
-        const auto stationary = [](const MotionState &s) {
-            return s.position.length() == 0 && s.velocity.length() == 0 && s.acceleration.length() == 0;
-        };
-        check(index == events.size() && rest.supply == supply && stationary(rest.commanded) && stationary(snapshot.execution.commanded),
+        check(index == events.size() && rest.supply == supply && stationaryAtOrigin(rest.commanded) && stationaryAtOrigin(snapshot.execution.commanded),
             "dense stationary PVA");
         if (failed) {
             WindowFailureReply failure;
             ExecutionEpochFence fence;
             check(writer.pollFailure(failure) && failure.status == WindowFailureStatus::Latched && failure.request == 1
                 && writer.pollFailure(failure) && failure.status == WindowFailureStatus::AtRest && failure.request == 1
-                && stationary(failure.commanded) && !writer.pollFailure(failure) && writer.pollFence(fence)
+                && stationaryAtOrigin(failure.commanded) && !writer.pollFailure(failure) && writer.pollFence(fence)
                 && fence.result == EpochResult::PlanningFailed && fence.failureRequest == 1 && !writer.pollFence(fence)
                 && core->outputState().safeOutputsRequired, "dense protected fence");
         }
@@ -5719,6 +5815,8 @@ int main(int argc, char **argv) {
         }
         traversalPreflight(true);
         traversalPreflight(false);
+        modalCompletionOrder(SimulationWindowMode::Legacy);
+        modalCompletionOrder(SimulationWindowMode::Shared);
         sessionFenceOrder();
         overrideSealedIdle(false);
         overrideSealedIdle(true);
@@ -5865,6 +5963,7 @@ int main(int argc, char **argv) {
         protectedOverride(fixture);
         sealedUpload(fixture);
         sharedShutdown(fixture);
+        individualCoverage();
         denseMotion();
         resident(fixture);
         decisionTick(fixture);

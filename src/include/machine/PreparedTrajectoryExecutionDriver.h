@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <concepts>
+#include <deque>
 #include <format>
 #include <functional>
 #include <memory>
@@ -48,7 +49,6 @@ namespace ngc {
         std::optional<PreparedStreamMessage> m_deferredMessage;
         std::optional<TrajectoryCommandPresentation> m_presentationUpdate;
         std::optional<std::string> m_error;
-        std::size_t m_outstandingChunks = 0;
         bool m_forwardComplete = false;
         bool m_probePending = false;
         std::optional<std::uint64_t> m_probeFence;
@@ -140,8 +140,8 @@ namespace ngc {
                 fail("prepared trajectory planner produced an empty execution packet batch");
                 return false;
             }
-            if (planned->window && planned->completesThrough.size() != planned->items.size()) {
-                fail("continuous packet batch has incomplete command coverage");
+            if (!planned->hasItemCoverage()) {
+                fail("execution packet count does not match command coverage");
                 return false;
             }
             m_pending = std::move(planned);
@@ -190,7 +190,7 @@ namespace ngc {
                             if (m_planner.windowSize()) {
                                 return planWindow();
                             }
-                            if (!m_outstandingChunks && !m_probePending && m_demand.mode() == ExecutorDemandMode::Run) {
+                            if (m_legacyCommands.empty() && !m_probePending && m_demand.mode() == ExecutorDemandMode::Run) {
                                 m_entering = m_windows->requestWindows(m_epoch);
                             }
                             return false;
@@ -294,8 +294,9 @@ namespace ngc {
             if (m_windows && (m_abandoning || m_fence || m_error)) {
                 return true;
             }
-            if(!m_synchronizationFence || windowOutstanding() || m_pending || m_outstandingChunks != 0
-               || m_planner.windowSize() != 0) return true;
+            if (!m_synchronizationFence || windowOutstanding() || m_pending || !m_legacyCommands.empty() || m_planner.windowSize() != 0) {
+                return true;
+            }
             if(!m_feedback.tryPush(std::make_unique<const GeometryFeedback>(
                     ReleaseSynchronization{m_epoch, *m_synchronizationFence}))) {
                 fail("geometry feedback queue is full while releasing synchronization");
@@ -349,7 +350,6 @@ namespace ngc {
             m_reportedCause.reset();
             m_failedPosition.reset();
             m_observedCancellation = false;
-            m_outstandingChunks = 0;
             m_stationaryClosure = false;
             m_forwardComplete = false;
             m_probePending = false;
@@ -398,7 +398,7 @@ namespace ngc {
         }
 
         std::optional<TrajectoryCommandPresentation> takePresentationUpdate() {
-            if (m_abandoning || windowOutstanding() || m_outstandingChunks != 0 || m_pending
+            if (m_abandoning || windowOutstanding() || !m_legacyCommands.empty() || m_pending
                 || m_planner.windowSize() != 0 || m_synchronizationFence
                 || m_probePending) {
                 return std::nullopt;
@@ -494,9 +494,7 @@ namespace ngc {
                 // Legacy continuous motion can finish a command several packets
                 // after its activation. Only the selected normal route is published.
                 const auto id = std::visit([](const auto &item) { return item.id; }, m_pending->items[m_pendingItem]);
-                const auto through = m_pending->window ? m_pending->completesThrough[m_pendingItem] : m_pending->inputs.front().commandId;
-                m_legacyCommands.emplace_back(id, through);
-                ++m_outstandingChunks;
+                m_legacyCommands.emplace_back(id, m_pending->completesThrough[m_pendingItem]);
                 ++m_pendingItem;
                 if(m_pendingItem == m_pending->items.size()) {
                     m_pending.reset();
@@ -588,7 +586,6 @@ namespace ngc {
                         m_probePending = false;
                     }
                 } else if(const auto *retired = std::get_if<ChunkRetired>(&event)) {
-                    if(retired->epoch == m_epoch && m_outstandingChunks > 0) --m_outstandingChunks;
                     if (retired->epoch == m_epoch && !m_legacyCommands.empty()) {
                         const auto [chunk, command] = m_legacyCommands.front();
                         m_legacyCommands.pop_front();
@@ -722,7 +719,6 @@ namespace ngc {
                         fail("unmatched abandoned execution cursor");
                     }
                     m_legacyCommands.clear();
-                    m_outstandingChunks = 0;
                     m_pending.reset();
                     m_deferredMessage.reset();
                     m_presentationUpdate.reset();
@@ -754,7 +750,7 @@ namespace ngc {
             if (m_error) {
                 return PreparedDriverState::Error;
             }
-            if (windowOutstanding() || m_pending || m_deferredMessage || m_planner.windowSize() != 0 || m_outstandingChunks != 0
+            if (windowOutstanding() || m_pending || m_deferredMessage || m_planner.windowSize() != 0 || !m_legacyCommands.empty()
                 || m_probePending || m_synchronizationFence || m_presentationUpdate) {
                 return PreparedDriverState::Running;
             }
@@ -798,11 +794,11 @@ namespace ngc {
             if(m_waitingForHeld) return std::format(
                 "waiting for backend held event: outstanding={} retained_commands={} "
                 "retained_pieces={} retained_nominal={:.3f}s rolling_continuation={}",
-                m_outstandingChunks,m_planner.windowSize(),m_planner.preparedPieceCount(),
+                m_legacyCommands.size(),m_planner.windowSize(),m_planner.preparedPieceCount(),
                 m_planner.preparedNominalDuration(),m_planner.hasRollingContinuation());
             if(m_pending) return std::format(
                 "publishing planned packet batch: packet={}/{} outstanding={} forward_queue={}",
-                m_pendingItem+1,m_pending->items.size(),m_outstandingChunks,m_forward.size());
+                m_pendingItem+1,m_pending->items.size(),m_legacyCommands.size(),m_forward.size());
             if(m_planner.windowSize()!=0) return std::format(
                 "retaining prepared work: commands={} pieces={} nominal={:.3f}s "
                 "chain_ended={} rolling_ready={} rolling_continuation={} "
@@ -814,15 +810,15 @@ namespace ngc {
                 m_planner.diagnostics().rollingBoundaryCandidates,
                 m_planner.diagnostics().rollingSuffixProbeFailures,
                 m_planner.diagnostics().rollingPrefixProbeFailures,
-                m_outstandingChunks,m_forward.size(),
+                m_legacyCommands.size(),m_forward.size(),
                 m_planner.lastRollingFailure());
             if(m_forwardComplete) return std::format(
                 "forward stream complete; outstanding={} probe_pending={} synchronization={}",
-                m_outstandingChunks,m_probePending,m_synchronizationFence.has_value());
+                m_legacyCommands.size(),m_probePending,m_synchronizationFence.has_value());
             return std::format(
                 "waiting for prepared stream: forward_queue={} outstanding={} deferred={} "
                 "probe_pending={} synchronization={}",
-                m_forward.size(),m_outstandingChunks,m_deferredMessage.has_value(),
+                m_forward.size(),m_legacyCommands.size(),m_deferredMessage.has_value(),
                 m_probePending,m_synchronizationFence.has_value());
         }
     };

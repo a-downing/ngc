@@ -1012,8 +1012,4 @@ namespace ngc {
 
         return true;
     }
-
-    void MachineSession::completeProgramPresentation() {
-        m_presentationTracker.completeDeferredBlocks();
-    }
 }

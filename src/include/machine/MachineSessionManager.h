@@ -2072,8 +2072,6 @@ private:
                     m_running = false;
                     m_programRunning = false;
                     m_snapshot.activity = ngc::SimulationActivity::Idle;
-                } else if(operation.state == ngc::ProgramOperationState::Completed) {
-                    m_machineSession.completeProgramPresentation();
                 }
                 if ((operation.state == ngc::ProgramOperationState::Completed
                      || operation.state == ngc::ProgramOperationState::Error)

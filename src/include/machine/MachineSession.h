@@ -276,7 +276,6 @@ namespace ngc {
         [[nodiscard]] bool executionEpochActive() const noexcept;
         [[nodiscard]] GeometryEpoch nextEpoch() noexcept;
         [[nodiscard]] bool applyProgramPresentationUpdate();
-        void completeProgramPresentation();
 
         template<typename BackendWorkAllowed, typename WithPresentationLock,
                  typename PrepareCommand>
@@ -314,8 +313,6 @@ namespace ngc {
                     } else if (const auto *marker =
                                    std::get_if<ExecutionMarkerReached>(&event)) {
                         m_presentationTracker.observeMarkerReached(*marker);
-                    } else if (const auto *retired = std::get_if<ChunkRetired>(&event)) {
-                        m_presentationTracker.observeChunkRetired(*retired);
                     }
                 });
             }, [&](const SelectedExecutionEffect &effect) {

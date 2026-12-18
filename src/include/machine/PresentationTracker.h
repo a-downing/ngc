@@ -46,7 +46,6 @@ namespace ngc {
 
         struct ChunkPresentation {
             TrajectoryCommandPresentation active{};
-            std::vector<BlockExecution> completedBlocks;
             std::optional<MachineCommand> command;
         };
 
@@ -56,15 +55,6 @@ namespace ngc {
         std::map<SpanKey, PresentationExecutionSpanDiagnostic> m_executionSpans;
         std::set<ChunkKey> m_chunksWithMarkers;
         std::set<ChunkKey> m_indexedDiagnosticChunks;
-        std::map<std::uint64_t, ChunkKey> m_blockChunks;
-        // Lookup by block ID during publication, preserving completion
-        // order independently of nesting and source order.
-        std::map<std::uint64_t, BlockExecution> m_deferredCompletedBlocks;
-        std::unordered_map<std::uint64_t, std::uint64_t> m_completionOrder;
-        std::uint64_t m_nextCompletion = 0;
-        std::set<ChunkKey> m_retiredChunks;
-        std::vector<BlockExecution> m_interpretedBlocks;
-
         PreparedCommandId m_completedThrough = 0;
         std::deque<std::pair<PreparedCommandId, BlockExecution>> m_orderedClosures;
         std::deque<std::pair<ChunkKey, std::vector<SpanKey>>> m_selectedDiagnostics;
@@ -83,16 +73,13 @@ namespace ngc {
         void clearActiveTool();
         void observeOrderedLifecycle(const InterpreterBlockLifecycle &lifecycle, PreparedCommandId through);
         void observeSelected(const SelectedExecutionEffect &effect);
-        void observeLifecycle(const InterpreterBlockLifecycle &lifecycle);
         void observeCommand(const MachineCommand &command, const ExecutionItem &item,
                             const TrajectoryCommandPresentation &captured,
                             ExecutionMarkerId activationMarker);
         void observeChunkAccepted(const ChunkAccepted &accepted);
         void observeMarkerReached(const ExecutionMarkerReached &marker);
-        void observeChunkRetired(const ChunkRetired &retired);
         bool orderedCommandsComplete() const { return m_orderedClosures.empty(); }
         void finishOrderedProgram();
-        void completeDeferredBlocks();
         std::optional<position_t> toolOffsetForChunk(EpochId epoch, ChunkId chunk) const;
         std::optional<PresentationExecutionSpanDiagnostic> executionSpanDiagnostic(
             EpochId epoch, SpanId span) const;
