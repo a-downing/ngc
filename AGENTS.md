@@ -147,7 +147,8 @@ branch while feed-hold braking or resume retiming is active. For axis-space
 triggered moves, feed hold generates a constrained stop while retaining the
 target and input condition, continues sampling during braking, and regenerates
 the remaining approach on Resume. A sampled trigger during braking supersedes
-the feed hold and completes through the ordinary triggered-stop result.
+only the Feed Hold generation that initiated braking. A delayed probe result
+must preserve a newer Hold.
 Homing joint moves carry executor-checked absolute position envelopes derived
 from each phase's actual starting position and resolved target. After the
 fixed backoff, homing samples the opposite switch level at zero motion before
@@ -344,7 +345,10 @@ command queues. The GUI request and executor-owned
 latched status use the same block for in-process Simulation and external
 Machine runtimes, while the physical external-enable circuit contributes a
 local executor source to the same latch. Any source faults an On session and
-establishes safe outputs. Releasing a source does not clear the latch: Reset is
+establishes safe outputs. While E-stop or a persistent I/O fault inhibits
+normal ticks, the host must still service bounded window cleanup and
+ownership handoff so the faulted epoch can drain before Reset.
+Releasing a source does not clear the latch. Reset is
 accepted only after every source is inactive, stops the backend runtime, and
 returns the session to Off; a separate On action starts it again. Each program
 or MDI epoch copies the latest stationary backend commanded position into the
@@ -572,7 +576,7 @@ private cancellation releases an upload without a disposition. Apply ordered
 proxy deliveries before the next service pass and require transport drain
 in addition to the epoch fence.
 
-Linux Machine IPC uses ABI 14. Both the configured Mesa backend and the
+Linux Machine IPC uses ABI 15. Both the configured Mesa backend and the
 hardware-free peer bind a fresh connection session, configuration fingerprints
 and independently resolved servo period and trajectory limits. Reject
 incompatible peers. The explicit `MachinePeerForTesting` constructor selects

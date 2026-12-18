@@ -2388,14 +2388,22 @@ sub _tool_change[#tool_number] {
         check(writer.requestWindows(1) && writer.ownership() == Owner::Entering, "request while queued");
         check(sim.tryPublish(serviceItem) == PublishResult::Invalid && !writer.requestWindows(1), "pending handoff excludes publication");
         sim.advanceTick();
-        check(writer.ownership() == Owner::Service && sim.currentSnapshot().activeChunk == 1, "service work wins");
+        check(writer.ownership() == Owner::Service && !sim.currentSnapshot().activeChunk, "zero-distance service move finished before handoff");
         sim.advanceTick();
         sim.advanceTick();
         check(sim.currentSnapshot().state == BackendState::Held, "service stationary boundary");
         check(writer.requestWindows(1), "request before event drain");
         sim.serviceImmediate();
         check(writer.ownership() == Owner::Service, "service effects precede window");
-        sim.discardPendingEvents();
+        ExecutionEvent serviceEvent;
+        bool completed = false;
+        while (sim.tryTakeEvent(serviceEvent)) {
+            if (const auto *move = std::get_if<TriggeredMoveCompleted>(&serviceEvent)) {
+                check(!completed && move->move == serviceItem.moveId && move->status == TriggeredMoveStatus::ReachedTarget, "service completion");
+                completed = true;
+            }
+        }
+        check(completed, "service work wins");
         check(writer.requestWindows(1), "request windows");
         sim.serviceImmediate();
         check(writer.ownership() == Owner::Windows, "window ownership acknowledged");
@@ -3413,13 +3421,9 @@ sub _tool_change[#tool_number] {
     };
 
     using Proxy = transport::FrontendProxy;
-    struct RemoteRuntime : BackendRuntime {
-        static constexpr transport::Connection connection{17, 0.001};
-        std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
+    struct CoreRuntime : BackendRuntime {
         std::unique_ptr<Core> core = std::make_unique<Core>(0.001, productionExecutorConfiguration(MachineConfiguration{}, 0.001), 17, Core::WindowMode::Session);
-        transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
-        transport::FrontendBackend backend{*core, *channels, connection, {connection}};
-        MotionBackend &endpoint() noexcept override { return backend; }
+        MotionBackend &endpoint() noexcept override { return *core; }
         void start() override { }
         BackendStopResult stop() noexcept override { return core->currentSnapshot(); }
         BackendCapabilities capabilities() const noexcept override { return {}; }
@@ -3428,6 +3432,99 @@ sub _tool_change[#tool_number] {
         std::uint64_t advanceServiceMotionPeriod() override { return 0; }
         void waitForServiceMotion() override { }
     };
+
+    struct RemoteRuntime : CoreRuntime {
+        static constexpr transport::Connection connection{17, 0.001};
+        std::unique_ptr<transport::Channels> channels = std::make_unique<transport::Channels>();
+        transport::PeerBridge bridge{*core, *channels, {connection}, TrajectoryLimits{}};
+        transport::FrontendBackend backend{*core, *channels, connection, {connection}};
+        MotionBackend &endpoint() noexcept override { return backend; }
+    };
+
+    enum class ProbeControl { Stop, HoldAfterContact, ContactDuringHold };
+
+    template<typename Runtime>
+    void probeHandoff(bool worker, ProbeControl action) {
+        Runtime runtime;
+        auto &core = *runtime.core;
+        MachineSession session(MachineConfiguration{}.unit, InterpretationMode::MachineRun, runtime, {});
+        session.driver().configureWindowWorker({.enabled = worker});
+        check(session.powerOn(), "probe handoff power");
+        const auto program = "G20 G90\nM3 S500\nG38.3 X1 F60\nG64 P0.001\nG1 X2\nM5\nM2\n";
+        check(session.beginExecutionEpoch(StartProgram{.programs = {{program, "probe-handoff.ngc"}}}, {}).has_value(), "probe handoff epoch");
+        unsigned items = 0;
+        const auto service = [&] {
+            const auto result = session.serviceProgramOperation(core.currentSnapshot(), false, 64, [] { return true; },
+                [](auto update) { update(); }, [&](const auto &, const auto &, const auto &, auto) { ++items; });
+            if (result.update.error) {
+                throw std::runtime_error(*result.update.error);
+            }
+
+            return result.update.state;
+        };
+        const auto tick = [&] {
+            if constexpr (std::same_as<Runtime, RemoteRuntime>) {
+                check(runtime.bridge.service({items, 0}), "probe handoff bridge");
+            }
+            core.servoTick();
+        };
+
+        for (unsigned i = 0; i < 50000 && core.currentSnapshot().commanded.position.x < 0.1; ++i) {
+            tick();
+            service();
+            std::this_thread::yield();
+        }
+        check(items == 1 && core.outputState().spindle.enabled && core.currentSnapshot().commanded.velocity.x > 0,
+            "probe owns motion after spindle entry");
+
+        auto &commands = session.coordinator().commands();
+        const bool stop = action == ProbeControl::Stop;
+        if (stop) {
+            check(commands.tryPush(Stop{}), "Stop during probe");
+            service();
+        } else {
+            if (action == ProbeControl::ContactDuringHold) {
+                check(commands.tryPush(FeedHold{}), "hold moving probe");
+                service();
+                tick();
+                check(core.currentSnapshot().state == BackendState::Holding, "probe braking before contact");
+            }
+            core.setDigitalInputSample(0, true);
+        }
+
+        // Withhold the frontend through the first stationary snapshot.
+        for (unsigned i = 0; i < 2000 && core.currentSnapshot().state != BackendState::Held; ++i) {
+            tick();
+        }
+        const auto rest = core.currentSnapshot();
+        check(rest.state == BackendState::Held && stationary(rest.commanded) && rest.commanded.position.x < 1, "probe reached early rest");
+        if (stop) {
+            check(core.outputState().safeOutputsRequired && !core.outputState().spindle.enabled, "probe Stop sealed with unsafe spindle output");
+        } else if (action == ProbeControl::HoldAfterContact) {
+            check(commands.tryPush(FeedHold{}), "hold before reading completed contact");
+            service();
+            tick();
+            check(core.currentSnapshot().demandedMode == ExecutorDemandMode::FeedHold && service() == ProgramOperationState::Paused,
+                "delayed probe completion cancelled a newer Feed Hold");
+            check(commands.tryPush(Resume{}), "explicit Resume after contact");
+        }
+        check(!rest.activeChunk && !rest.spanProgress, "completed probe still advertised as active");
+
+        for (unsigned i = 0; i < 50000; ++i) {
+            const auto state = service();
+            if (state == (stop ? ProgramOperationState::StopComplete : ProgramOperationState::Completed)) {
+                check(session.driver().epochDrained() && !core.outputState().spindle.enabled, "probe handoff drain");
+                check(stop ? session.driver().epochFence()->partial.chunk != 0 : std::abs(core.currentSnapshot().commanded.position.x - 2) < 1e-8,
+                    "probe partial cursor or resumed endpoint");
+                (void)session.finishExecutionEpoch(stop ? ExecutionEpochOutcome::Stopped : ExecutionEpochOutcome::Completed);
+                check(session.powerOff(), "probe handoff shutdown");
+                return;
+            }
+            tick();
+            std::this_thread::yield();
+        }
+        throw std::runtime_error(session.driver().activity());
+    }
 
     void remoteSession() {
         RemoteRuntime runtime;
@@ -5875,6 +5972,12 @@ int main(int argc, char **argv) {
         modalCompletionOrder(false);
         modalCompletionOrder(true);
         sessionFenceOrder();
+        for (bool worker : {false, true}) {
+            for (auto action : {ProbeControl::Stop, ProbeControl::HoldAfterContact, ProbeControl::ContactDuringHold}) {
+                probeHandoff<CoreRuntime>(worker, action);
+                probeHandoff<RemoteRuntime>(worker, action);
+            }
+        }
         overrideSealedIdle(false);
         overrideSealedIdle(true);
         sessionWindows();

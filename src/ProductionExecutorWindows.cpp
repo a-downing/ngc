@@ -95,6 +95,9 @@ namespace ngc {
             return;
         } else if (m_demand.mode == ExecutorDemandMode::Stop) {
             result = EpochResult::Stopped;
+            // Probe braking can finish during advancement, after the last
+            // demand convergence. Sealing prevents another convergence pass.
+            m_outputState = {};
             discardExecution();
         } else if (w.phase == WindowPhase::FailedRest && w.failedEpoch == epoch) {
             result = EpochResult::PlanningFailed;
@@ -193,6 +196,22 @@ namespace ngc {
         }
 
         return pool.reserve(std::move(plan), id);
+    }
+
+    void ProductionExecutorCore::serviceFaultedWindows() noexcept {
+        if (!m_sessionManaged || m_snapshot.state != BackendState::Faulted) {
+            return;
+        }
+
+        // The host inhibits normal ticks while protection is latched. A
+        // registration, failure request or upload can race the first fault.
+        // Drain only window traffic and never process reset or motion here.
+        sealProgram();
+        serviceWindowOwnership();
+        if (m_windows) {
+            serviceWindowFailure();
+            m_windows->pool.admit({});
+        }
     }
 
     void ProductionExecutorCore::serviceWindowOwnership() noexcept {

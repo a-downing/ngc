@@ -443,6 +443,7 @@ namespace ngc {
         TriggeredMoveStatus status;
         MotionState triggerState;
         MotionState stoppedState;
+        DemandGeneration supersededFeedHold = 0;
     };
     struct TriggeredJointMoveCompleted {
         EpochId epoch;

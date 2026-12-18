@@ -187,6 +187,7 @@ namespace ngc {
 
         if (const auto *move = std::get_if<TriggeredMoveCompleted>(&event);
             move && move->epoch == m_epoch && move->status == TriggeredMoveStatus::Triggered
+            && m_demand.mode() == ExecutorDemandMode::FeedHold && move->supersededFeedHold == m_demand.lastGeneration()
             && (m_feedHoldInProgress || m_feedHoldHeld)) {
             m_feedHoldInProgress = false;
             m_feedHoldHeld = false;

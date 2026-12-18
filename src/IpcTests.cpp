@@ -1215,7 +1215,9 @@ sub _tool_change[#tool_number] {
                 "Unavailable Machine session must reject motion admission");
     }
 
-    void testInterruptedStaging(bool emergency) {
+    enum class Interruption { Disable, EmergencyStop, IoFault };
+
+    void testInterruptedStaging(Interruption interruption) {
         using namespace ngc;
         using namespace ngc::window_transport;
         using Status = Pool::Status;
@@ -1224,7 +1226,16 @@ sub _tool_change[#tool_number] {
         auto &wire = region->windows;
         HostedExecutorRuntimeConfiguration config{};
         config.windowSession = 17;
-        HostedExecutorRuntime runtime(config);
+        struct FaultIo final : ProductionExecutorIo {
+            std::uint32_t code = 0;
+            void sampleDigitalInputs(const ProductionExecutorMotionContext &, ProductionExecutorDigitalInputs &) noexcept override { }
+            void applyOutputs(const ProductionExecutorOutputState &) noexcept override { }
+            std::uint32_t establishSafeOutputs() noexcept override { return 0; }
+            std::uint32_t faultCode() const noexcept override { return code; }
+        };
+        auto io = std::make_unique<FaultIo>();
+        auto &source = *io;
+        HostedExecutorRuntime runtime(config, std::move(io));
         runtime.attachEmergencyStopControl(region->emergencyStop);
         auto &core = runtime.endpoint();
         PeerBridge windows(core, wire, region->offer, TrajectoryLimits{});
@@ -1276,7 +1287,10 @@ sub _tool_change[#tool_number] {
         for (unsigned i = 0; i < IPC_EVENT_CAPACITY; ++i) {
             require(ipcTryPush(region->events, ExecutionEvent{ChunkRejected{9, i}}), "fill service outputs");
         }
-        if (emergency) {
+        const bool faulted = interruption != Interruption::Disable;
+        if (interruption == Interruption::IoFault) {
+            source.code = 1234;
+        } else if (interruption == Interruption::EmergencyStop) {
             EmergencyStopInterface(region->emergencyStop).request(EmergencyStopSource::Gui);
         } else {
             demand.publish({2, 1, ExecutorDemandMode::Disabled});
@@ -1286,12 +1300,12 @@ sub _tool_change[#tool_number] {
         service();
         ExecutionSnapshot snapshot;
         WindowSnapshot observation;
-        const auto state = emergency ? BackendState::Faulted : BackendState::Disabled;
+        const auto state = faulted ? BackendState::Faulted : BackendState::Disabled;
         require(ipcPending(wire.uploads) && !ipcPending(wire.replies) && snapshots.consumeLatest(snapshot)
             && observations.consumeLatest(observation) && snapshot.state == state && observation.execution.state == state
             && core.outputState().safeOutputsRequired, "protection or observation blocked behind Finish");
         Ordered<ExecutionEpochFence> seal;
-        require(ipcTryPop(wire.fences, seal) && seal.value.result == (emergency ? EpochResult::Faulted : EpochResult::Disabled)
+        require(ipcTryPop(wire.fences, seal) && seal.value.result == (faulted ? EpochResult::Faulted : EpochResult::Disabled)
             && !seal.through.routes && !seal.through.dispositions, "interrupted transfer earned motion credit");
         for (unsigned i = 0; i < 8; ++i) {
             service();
@@ -1305,10 +1319,16 @@ sub _tool_change[#tool_number] {
             require(ipcTryPop(region->events, event) && std::get<ChunkRejected>(event).chunk == i, "service event overwritten");
         }
         service();
-        if (emergency) {
+        if (faulted) {
             require(seal.through.serviceEvents == 1 && ipcTryPop(region->events, event)
-                && std::get<BackendFault>(event).code == EMERGENCY_STOP_FAULT, "pending fault missing from fence");
+                && std::get<BackendFault>(event).code == (source.code ? source.code : EMERGENCY_STOP_FAULT), "pending fault missing from fence");
         }
+        post(Leave{});
+        require(runtime.advanceServiceMotionPeriod() == 1, "hosted handoff tick");
+        service();
+        require(core.planningWindows()->ownership() == WindowOwnership::Service && core.currentSnapshot().state == state
+            && core.outputState().safeOutputsRequired, "interruption stranded window ownership or cleared protection");
+        reply(Status::Ok);
         windows.quiesce();
         require(windows.drained(), "interrupted writer leaked");
     }
@@ -2297,8 +2317,9 @@ int main(const int argc, char **argv) {
             return 0;
         }
         if (argc == 3 && std::string_view(argv[2]) == "--windows-only") {
-            testInterruptedStaging(false);
-            testInterruptedStaging(true);
+            testInterruptedStaging(Interruption::Disable);
+            testInterruptedStaging(Interruption::EmergencyStop);
+            testInterruptedStaging(Interruption::IoFault);
             testWindowHandshake(argv[1]);
             testWindowStopOvertakesService(argv[1]);
             testWindowSession(argv[1]);

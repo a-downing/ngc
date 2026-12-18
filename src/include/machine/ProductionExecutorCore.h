@@ -164,6 +164,7 @@ namespace ngc {
             const LogicalDigitalInputImage &inputs) noexcept;
         void servoTick(bool publishSnapshot = true, bool advanceExecution = true) noexcept;
         void reportHostFault(std::uint32_t code) noexcept;
+        void serviceFaultedWindows() noexcept;
         void latchEmergencyStop(std::uint32_t code = EMERGENCY_STOP_FAULT) noexcept;
         void resetEmergencyStop() noexcept;
         [[nodiscard]] double servoPeriod() const noexcept;
@@ -320,6 +321,7 @@ namespace ngc {
             double elapsed = 0.0;
             bool stopping = false;
             bool feedHoldStopping = false;
+            DemandGeneration feedHoldGeneration = 0;
             TriggeredMoveStatus completionStatus =
                 TriggeredMoveStatus::ReachedTarget;
             MotionState stopOrigin{};

@@ -12,7 +12,7 @@ namespace ngc::window_transport {
     using Pool = PlanningWindowPool;
     using Sequence = std::uint64_t;
 
-    inline constexpr std::uint32_t ABI = 14;
+    inline constexpr std::uint32_t ABI = 15;
 
     struct Connection {
         Sequence session;

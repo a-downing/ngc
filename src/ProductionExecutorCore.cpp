@@ -1722,6 +1722,7 @@ namespace ngc {
         m_triggered.completionStatus = status;
         m_triggered.stopping = true;
         m_triggered.feedHoldStopping = feedHold;
+        m_triggered.feedHoldGeneration = feedHold && m_demand.mode == ExecutorDemandMode::FeedHold ? m_demand.generation : 0;
         m_triggered.elapsed = 0.0;
         const auto scalarVelocity =
             dot(m_snapshot.commanded.velocity, m_triggered.direction);
@@ -1903,6 +1904,7 @@ namespace ngc {
             ? m_triggered.triggerState : stopped;
         emit(TriggeredMoveCompleted{
             move.epoch, move.moveId, status, trigger, stopped,
+            status == TriggeredMoveStatus::Triggered ? m_triggered.feedHoldGeneration : 0,
         });
         emit(BranchSelected{
             move.epoch, move.branch, BranchChoice::Stop, 0,
@@ -1923,6 +1925,8 @@ namespace ngc {
         resetFeedRetiming();
         release(*m_active);
         m_active.reset();
+        m_snapshot.activeChunk = 0;
+        m_snapshot.spanProgress = 0;
     }
 
     void ProductionExecutorCore::faultTriggered() noexcept {

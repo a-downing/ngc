@@ -400,6 +400,8 @@ namespace ngc {
                     localEmergencyStopSources != 0
                         ? m_io->emergencyStopFaultCode()
                         : EMERGENCY_STOP_FAULT);
+            } else {
+                m_core->serviceFaultedWindows();
             }
         } else if (wasEmergencyStopped) {
             m_core->resetEmergencyStop();
@@ -423,6 +425,7 @@ namespace ngc {
                 m_ioFaultTimingPublished = true;
             }
             m_core->reportHostFault(fault);
+            m_core->serviceFaultedWindows();
         } else {
             m_core->setDigitalInputSamples(m_inputs);
             m_core->servoTick(publishSnapshot, m_io->executionReady());
